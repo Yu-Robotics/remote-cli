@@ -170,7 +170,7 @@ describe('managed conversation recovery', () => {
     expect(await fs.readFile(history, 'utf8')).toBe('original');
   });
 
-  it('retains unresolved Worker lanes across deletion, retry and same-name replacement', async () => {
+  it.each(['pending', 'waiting-exit'] as const)('retains %s Worker lanes across deletion, retry and same-name replacement', async state => {
     const target = await manager.createThread('old-workers', home, 'codex');
     const lanes = [];
     for (const backend of ['codex', 'claude'] as const) {
@@ -179,14 +179,10 @@ describe('managed conversation recovery', () => {
       await delegation.laneStore.markRunning(lane.id);
       lanes.push(lane);
     }
-    await delegation.laneStore.requestNativeDeletion(target.id, 0);
-    for (const lane of lanes) await delegation.laneStore.recordNativeDeletion(lane.id, 0,
-      { state: 'waiting-exit', reason: 'Owned worker process-group exit is unconfirmed' });
     const historyDir = path.join(home, '.remote-cli', 'claude-sessions');
     await fs.mkdir(historyDir, { recursive: true });
     const history = path.join(historyDir, lanes[1].executorThreadId + '.json');
     await fs.writeFile(history, 'retained history');
-    const before = await delegation.laneStore.lanesForThread(target.id);
     const deleteTaskRecords = vi.spyOn(delegation.store, 'deleteThread');
     const taskId = '11111111-1111-4111-8111-111111111111';
     await delegation.store.write({ id: taskId, threadId: target.id, parentMessageId: 'synthetic', backend: 'codex',
@@ -197,7 +193,8 @@ describe('managed conversation recovery', () => {
     await expect(delegation.assertThreadContextResettable(target.id)).rejects.toThrow('shutdown is unconfirmed');
     await command('/clear', 'clear-old-workers', target.id);
     expect(response('clear-old-workers')).toMatchObject({ success: true });
-    expect(await delegation.laneStore.lanesForThread(target.id)).toEqual(before);
+    if (state === 'waiting-exit') await delegation.reconcileNativeSessionDeletions();
+    const before = await delegation.laneStore.lanesForThread(target.id);
     vi.spyOn(manager, 'deleteThread').mockRejectedValueOnce(new Error('Synthetic catalog failure'));
     await command('/thread delete old-workers', 'delete-failed');
     expect(response('delete-failed')).toMatchObject({ success: false });
@@ -209,7 +206,7 @@ describe('managed conversation recovery', () => {
 
     await command('/thread delete old-workers', 'delete-retry');
     expect(response('delete-retry')).toMatchObject({ success: true });
-    expect(response('delete-retry').output).toContain('Worker recovery records and native history were retained');
+    expect(response('delete-retry').output).toContain('Worker cleanup is unresolved');
     expect(deleteTaskRecords).not.toHaveBeenCalled();
     expect(await fs.readFile(taskFile, 'utf8')).toBe(taskRecord);
     const replacement = await manager.createThread('old-workers', home, 'codex');
@@ -222,7 +219,7 @@ describe('managed conversation recovery', () => {
     expect(await fs.readFile(history, 'utf8')).toBe('retained history');
     for (const lane of before) {
       expect(lane).toMatchObject({ state: 'dirty', nativeDeleteRequested: true, cleanupPending: false,
-        nativeDeletion: { state: 'waiting-exit' } });
+        nativeDeletion: { state } });
       expect(lane.nativeGroupExitGeneration).toBeUndefined();
       expect(lane.shutdownConfirmedGeneration).toBeUndefined();
       await expect(restarted.remove(lane.id)).rejects.toThrow('retained');
@@ -236,6 +233,24 @@ describe('managed conversation recovery', () => {
     await handler.handleMessage({ type: 'worker_context_reset', messageId: 'stale-worker', threadId: target.id,
       laneId: lanes[0].id, generation: 0 } as any);
     expect(send).toHaveBeenCalledWith(expect.objectContaining({ type: 'worker_context_reset_result', messageId: 'stale-worker', success: false }));
+  });
+
+  it('deletes task records when only a completed native deletion receipt remains', async () => {
+    const target = await manager.createThread('completed-cleanup', home, 'codex');
+    const lane = (await delegation.laneStore.acquire({ threadId: target.id, workingDirectory: home,
+      backend: 'codex', workspaceGeneration: 0 })).lane;
+    await delegation.laneStore.markShutdownConfirmed(lane.id, 0, true);
+    await delegation.laneStore.requestNativeDeletion(target.id, 0);
+    await delegation.laneStore.recordNativeDeletion(lane.id, 0, { state: 'deleted', reason: 'Native deletion confirmed' });
+    const taskId = '22222222-2222-4222-8222-222222222222';
+    await delegation.store.write({ id: taskId, threadId: target.id, parentMessageId: 'synthetic', backend: 'codex',
+      objective: 'Synthetic task', state: 'succeeded', acceptedAt: Date.now() });
+
+    await command('/thread delete completed-cleanup', 'delete-completed');
+
+    expect(response('delete-completed')).toMatchObject({ success: true, output: '✅ Thread "completed-cleanup" deleted.' });
+    await expect(fs.stat(path.join(home, '.remote-cli', 'delegation', taskId + '.json'))).rejects.toMatchObject({ code: 'ENOENT' });
+    expect(await delegation.laneStore.lanesForThread(target.id)).toMatchObject([{ id: lane.id, nativeDeletion: { state: 'deleted' } }]);
   });
 
   it('keeps task records for a retired held Worker while cleaning a ready lane', async () => {
@@ -255,7 +270,7 @@ describe('managed conversation recovery', () => {
     await command('/thread delete held-worker', 'delete-held');
 
     expect(response('delete-held')).toMatchObject({ success: true });
-    expect(response('delete-held').output).toContain('Worker recovery records and native history were retained');
+    expect(response('delete-held').output).toContain('Worker cleanup is unresolved');
     expect(deleteTaskRecords).not.toHaveBeenCalled();
     const retained = await delegation.laneStore.lanesForThread(target.id);
     expect(retained).toHaveLength(1);

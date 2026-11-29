@@ -2556,11 +2556,12 @@ You can also use natural language commands to control Claude Code CLI.`,
     await this.threadPool.destroyThread(id, { forThreadDeletion: true });
     await this.delegationBridges.get(id)?.close();
     this.delegationBridges.delete(id);
-    const retainedWorkers = await this.delegation.laneStore.lanesForThread(id);
-    if (!retainedWorkers.length) await this.delegation.store.deleteThread(id);
+    const remainingLanes = await this.delegation.laneStore.lanesForThread(id);
+    const hasPendingWorkerDeletion = remainingLanes.some(lane => lane.nativeDeleteRequested && lane.nativeDeletion?.state !== 'deleted');
+    if (!hasPendingWorkerDeletion) await this.delegation.store.deleteThread(id);
     await this.threadManager.deleteThread(id);
     const warnings: string[] = [];
-    if (retainedWorkers.length) warnings.push('Worker recovery records and native history were retained on this device. Task records remain subject to their normal retention period.');
+    if (hasPendingWorkerDeletion) warnings.push('Worker cleanup is unresolved. Task records were retained on this device for their normal retention period.');
     try { await this.fileInbox?.deleteThread(id); }
     catch { warnings.push('Local attachment cleanup is incomplete. Some files may still be on this device.'); }
     return warnings.length ? warnings.join('\n') : undefined;

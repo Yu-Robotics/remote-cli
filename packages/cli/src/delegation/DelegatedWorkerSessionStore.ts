@@ -601,7 +601,8 @@ export class DelegatedWorkerSessionStore {
       const lanes = [...this.lanes.values()].filter(lane => lane.threadId === threadId);
       const retained = (lane: DelegatedWorkerLane) => lane.backend !== 'agy'
         && lane.state === 'dirty' && lane.cleanupPending === false
-        && lane.nativeDeleteRequested === true && lane.nativeDeletion?.state === 'waiting-exit'
+        && lane.nativeDeleteRequested === true
+        && (lane.nativeDeletion?.state === 'pending' || lane.nativeDeletion?.state === 'waiting-exit')
         && !lane.nativeSession && !lane.nativeSessionHistory?.length && !lane.initializedPrompt
         && !lane.nativeHistoryExitUnconfirmed && !lane.nativeMaintenanceExitUnconfirmed && !lane.nativeSessionConflict;
       if (lanes.some(lane => !retained(lane) && !contextResettable(lane))) {

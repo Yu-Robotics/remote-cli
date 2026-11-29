@@ -1700,9 +1700,9 @@ the old lanes. `/delegation reset` discards every lane in the current thread,
 while `/delegation reset <backend>` discards only that backend's lanes.
 `/thread delete` removes eligible worker lanes. For an idle thread, historical
 non-AGY lanes already awaiting native deletion without a recorded session identity
-can be retained instead. Their task records and native history remain on the
-device, and the deletion response reports the retained records. Task records
-remain subject to their normal retention period. This does not confirm that a
+can be retained immediately after a parent reset. While worker deletion remains
+unresolved, the thread's task records are kept for their normal retention period.
+Completed deletion receipts alone do not retain task records or trigger a warning. This does not confirm that a
 worker exited or authorize reusing or deleting its history.
 
 如果通道清理失败，重置或删除线程会报告错误，并保留待清理记录以便重试。CLI 启动时会重试明确标记为待清理的通道；对于无法确认进程已退出的 worker，不会自动删除其通道。这种情况应先确认 worker 已停止，再重试清理。
