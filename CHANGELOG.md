@@ -13,6 +13,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 - Corrected deployment, protocol, security, backend-switching, and release instructions; marked superseded plans and test reports as historical.
 
+## [1.6.301] - 2026-11-29
+
+### Fixed
+- Accept catalog-validated offline AGY model preferences for saved main conversations with clean scheduling checkpoints. Preserve the original selection and schedule eligibility, and confirm the model before the next admitted prompt. Migrate verified legacy checkpoint hashes before persistence, confirm recorded native defaults on cold reset, allow corrective preferences after startup rejection, and report post-persistence uncertainty explicitly.
+
 ## [1.6.300] - 2026-11-29
 
 ### Fixed

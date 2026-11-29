@@ -160,7 +160,7 @@ describe('immutable settings menus and acknowledged mutations', () => {
     const menu = await f.service.open('model', 'thread-a', 'owner-a', 'agy');
     vi.mocked(f.dependencies.preference).mockResolvedValueOnce({ success: true, modelPendingConfirmation: true });
     const result = await f.service.action(f.action(menu));
-    expect(result).toMatchObject({ success: true, notice: expect.stringContaining('pending the next authenticated message'),
+    expect(result).toMatchObject({ success: true, notice: expect.stringContaining('pending the next admitted prompt'),
       menu: { effectiveSource: 'configured' } });
   });
 

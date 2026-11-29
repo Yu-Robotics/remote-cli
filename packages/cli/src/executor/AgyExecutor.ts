@@ -18,7 +18,7 @@ import { configuredExecutionMetadata } from './ExecutionMetadata';
 import { COMPACT_HANDOFF_PROMPT, seedPromptWithHandoff } from './compactHandoff';
 import { stripAnsi } from '../utils/stripAnsi';
 import { delegationSessionServers, delegationEnvironment, sameConnection, type DelegationConnection } from '../delegation/contract';
-import { parseAgyModels } from './agy/AgyModels';
+import { isValidModelSlug, parseAgyModels } from './agy/AgyModels';
 import { isWorkerLaneExecutorId, type AgyWorkerAssignment } from '../delegation/DelegatedWorkerSessionStore';
 import type { AgyDeletionTarget } from '../delegation/AgySessionDeletion';
 import type { NativeDirectoryIdentity } from '../delegation/NativeSessionDeletion';
@@ -421,10 +421,10 @@ export class AgyExecutor implements IExecutor {
     catch (error) { return error instanceof AgyCheckpointHistoryChanged; }
     return false;
   }
-  private manualSelection(id: string) {
-    const pointer = this.hostSelection(id);
+  private manualSelection(id: string, cleanCheckpoint = false) {
+    const pointer = cleanCheckpoint ? this.cleanHostSelection(id) : this.hostSelection(id);
     if (!this.threadId || path.basename(this.threadId) !== this.threadId || isWorkerLaneExecutorId(this.threadId) || this.delegationWorker || this.legacy
-      || pointer.retired !== false || Object.hasOwn(pointer, 'hostScheduleCheckpoint') && !this.historyChangedOnBoundDatabase(id, pointer)
+      || pointer.retired !== false || Object.hasOwn(pointer, 'hostScheduleCheckpoint') && !cleanCheckpoint && !this.historyChangedOnBoundDatabase(id, pointer)
       || typeof pointer.hostGeneration !== 'string' || !/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(pointer.hostGeneration)
       || Object.hasOwn(pointer, 'manualResumeConsumedGeneration') && pointer.manualResumeConsumedGeneration !== pointer.hostGeneration
       || fs.lstatSync(this.sessionFilePath + '.worker-policy', { throwIfNoEntry: false })) {
@@ -604,7 +604,9 @@ export class AgyExecutor implements IExecutor {
     };
     let firstManualPrompt = !!manual;
     this.acp = new AgyAcpRuntime({ command: this.agyCommand, home: this.agyHome, cwd: this.currentWorkingDirectory,
-      threadId: this.threadId, env, model: this.model, effort: this.effort, autoApprove: this.autoApprove,
+      threadId: this.threadId, env,
+      model: this.model ?? (original && !this.delegationWorker ? this.nativeDefaultModel(this.hostSelection(original)) : undefined),
+      effort: this.effort, autoApprove: this.autoApprove,
       sessionId: original ?? undefined, worker: this.delegationWorker,
       managedCoordinator: !!this.delegationConnection && this.delegationConnection.groups?.includes('delegation') !== false,
       hostScheduleChat, commandCheckpoint: savedCheckpoint?.commands, toolErrorDigest: savedCheckpoint?.toolErrorDigest,
@@ -688,7 +690,7 @@ export class AgyExecutor implements IExecutor {
         }
         this.writeNativeState(this.sessionFilePath + '.allocation-unconfirmed', { kind: 'agy-acp-allocation' });
       },
-      saveSession: async id => {
+      saveSession: async (id, initialModel) => {
         if (original && this.delegationWorker) {
           if (id !== original) throw new Error('AGY loaded identity changed.');
           if (target) verifyWorkerBinding(original);
@@ -699,7 +701,8 @@ export class AgyExecutor implements IExecutor {
         this.conversationId = id; this.acpLeaseUnconfirmed = true; this.awaitingManualRecovery = false;
         this.hostGeneration = priorHostHistories && !priorHostHistories.has(id.toLowerCase()) ? randomUUID() : undefined;
         this.writeNativeState(this.sessionFilePath, { id, transport: 'acp', retired: false, savedAt: new Date().toISOString(),
-          hostGeneration: this.hostGeneration });
+          hostGeneration: this.hostGeneration,
+          ...(!this.delegationWorker && initialModel && isValidModelSlug(initialModel) ? { nativeDefaultModel: initialModel } : {}) });
         fs.rmSync(this.sessionFilePath + '.allocation-unconfirmed', { force: true });
         if (this.delegationWorker) {
           binding = this.workerBinding(id);
@@ -1050,7 +1053,10 @@ export class AgyExecutor implements IExecutor {
           this.nativeCaptureUnconfirmed = true;
           await this.nativeCaptureFailure?.();
         }
-        if (!runtime.running) this.acp = undefined;
+        if (!runtime.running) {
+          this.acp = undefined;
+          if (this.conversationId && !this.delegationWorker && !this.allocationUnconfirmed) this.awaitingManualRecovery = true;
+        }
         throw error;
       }
       if (this.pendingContextSeed) {
@@ -1183,30 +1189,54 @@ export class AgyExecutor implements IExecutor {
     }
     finally { this.transitioning = false; }
   }
+  private nativeDefaultModel(pointer: ReturnType<AgyExecutor['hostSelection']>): string | undefined {
+    return typeof pointer.nativeDefaultModel === 'string' && isValidModelSlug(pointer.nativeDefaultModel)
+      ? pointer.nativeDefaultModel : undefined;
+  }
   /** Record only the preference. Foreground recovery retains ownership of loading the pointer. */
   async configureAgyRecoveryModel(model: string | undefined, persist?: () => Promise<void>): Promise<ExecuteResult | undefined> {
     const id = this.conversationId;
     if (!id || this.delegationWorker || this.legacy || this.resumeCurrent || this.acp && !this.acp.exitedBetweenTurns) return;
     if (!this.acp && this.ownedPointer && !this.awaitingManualRecovery) return;
     const pointer = this.hostSelection(id);
-    // Clean checkpoints may authorize bound timers; consuming them belongs to conversation recovery.
-    // Only the authenticated recovery path can consume this deferred preference.
-    if (Object.hasOwn(pointer, 'hostScheduleCheckpoint') || !pointer.hostGeneration) return;
+    // Preference writes must not consume clean checkpoints or change timer admission.
+    const cleanCheckpoint = Object.hasOwn(pointer, 'hostScheduleCheckpoint');
+    if (!pointer.hostGeneration) return;
     if (this.isBusy()) throw new Error('AGY is busy.');
     this.assertHostScheduleOwner(id);
     if (this.acp) this.verifyLiveMainSelection(id);
-    const original = this.manualSelection(id);
+    let original = this.manualSelection(id, cleanCheckpoint);
+    if (model === undefined && !this.nativeDefaultModel(pointer)) {
+      throw new Error('The original AGY native model default was not recorded. Select an explicit model; the saved preference was not changed.');
+    }
     this.transitioning = true;
     try {
       if (model !== undefined && !(await this.listModels()).some(entry => entry.id === model)) {
         return { success: false, error: 'The requested model is unavailable in the current AGY model catalog.' };
       }
       this.assertHostScheduleOwner(id, true);
-      if (!isDeepStrictEqual(this.manualSelection(id), original)) throw new Error('The selected AGY conversation changed.');
+      if (!isDeepStrictEqual(this.manualSelection(id, cleanCheckpoint), original)) throw new Error('The selected AGY conversation changed.');
+      if (cleanCheckpoint && !Object.hasOwn(original.pointer.hostScheduleCheckpoint, 'configurationVersion')) {
+        // Migrate only after full legacy configuration, history and ownership validation.
+        // This write does not claim a native host or consume recovery admission.
+        const checkpoint = original.pointer.hostScheduleCheckpoint;
+        const migrated = { ...original.pointer, hostScheduleCheckpoint: { ...checkpoint, configurationVersion: 2,
+          configuration: this.checkpointConfiguration({ id, generation: checkpoint.generation, history: checkpoint.history,
+            commands: checkpoint.commands, digest: checkpoint.toolErrorDigest, verified: checkpoint.verifiedHistory }) } };
+        const owned = this.ownedPointer;
+        try { this.writeNativeState(this.sessionFilePath, migrated); } finally { this.ownedPointer = owned; }
+        original = this.manualSelection(id, true);
+      }
       await persist?.();
+      try {
+        this.assertHostScheduleOwner(id, true);
+        if (!isDeepStrictEqual(this.manualSelection(id, cleanCheckpoint), original)) throw new Error('Selection changed.');
+      } catch {
+        throw new Error('AGY model preference may already be saved, but the conversation changed during persistence. Reopen settings to inspect the saved preference; native confirmation is still pending.');
+      }
       this.model = model;
       return { success: true, modelPendingConfirmation: true,
-        output: `AGY model configured: ${model ?? 'backend default'}. Native confirmation is pending the next authenticated message in this thread.` };
+        output: `AGY model configured: ${model ?? 'original native default'}. Native confirmation is pending the next admitted prompt in this thread.` };
     } finally { this.transitioning = false; }
   }
   async setModel(model: string): Promise<ExecuteResult> {
@@ -1220,7 +1250,10 @@ export class AgyExecutor implements IExecutor {
     await this.settings({ mode });
     return { success: true, output: `AGY mode confirmed: ${mode}.` };
   }
-  async clearModel(): Promise<void> { await this.settings({ resetModel: true }); this.model = undefined; }
+  async clearModel(): Promise<void> {
+    if (await this.configureAgyRecoveryModel(undefined)) return;
+    await this.settings({ resetModel: true }); this.model = undefined;
+  }
   async setEffort(effort: string): Promise<ExecuteResult> {
     const value = effort.trim().toLowerCase();
     if (value !== 'auto' && !SUPPORTED_EFFORTS.includes(value as typeof SUPPORTED_EFFORTS[number])) return { success: false, error: 'Supported AGY efforts: auto, low, medium, high.' };

@@ -52,7 +52,7 @@ export interface AgyAcpRuntimeOptions {
   workerClosed?(prefix?: AgyVerifiedHistory, interrupted?: boolean): void;
   consumeManualConfirmation?(): void;
   beforeManualLoad?(): void;
-  saveSession(id: string): void | Promise<void>;
+  saveSession(id: string, initialModel?: string): void | Promise<void>;
   beforeAllocation?(): void;
   beforePrompt?(): void;
   settledPrompt?(reusable: boolean): void;
@@ -488,7 +488,13 @@ export class AgyAcpRuntime {
       if (typeof session?.sessionId !== 'string' || !/^[a-zA-Z0-9_-]{1,128}$/.test(session.sessionId)) throw new Error('AGY ACP returned no valid session identity.');
       this.allocatedSessionId = session.sessionId;
       setStage('session-save');
-      try { await this.options.saveSession(session.sessionId); }
+      try {
+        if (!this.options.sessionId && !this.options.worker) {
+          const models = session.configOptions?.filter(o => o.category === 'model' || o.id === 'model');
+          const initialModel = models?.length === 1 && models[0].type === 'select' ? models[0].currentValue : undefined;
+          await this.options.saveSession(session.sessionId, initialModel);
+        } else await this.options.saveSession(session.sessionId);
+      }
       catch { throw new Error('AGY ACP session identity could not be persisted. No prompt was sent.'); }
       if (this.closing) throw new Error('AGY startup was retired.');
       setStage('session-settings');

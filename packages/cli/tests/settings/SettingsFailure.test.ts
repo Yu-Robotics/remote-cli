@@ -95,6 +95,11 @@ describe('failed settings mutations never leave dead controls', () => {
 });
 
 describe('precise, privacy-safe AGY failure reasons', () => {
+  it('distinguishes a post-persistence race from rollback', () => {
+    const rule = AGY_FAILURE_RULES.find(rule => rule.message.includes('may already be saved'))!;
+    expect(settingsFailureReason('agy', rule.message)).toContain('inspect the saved preference');
+    expect(settingsFailureReason('agy', rule.message)).toContain('native confirmation is still pending');
+  });
   it.each(AGY_FAILURE_RULES.map(rule => [rule.message, rule.reason]))('maps the thrown AGY error %# to its fixed reason', async (message, reason) => {
     const f = fixture();
     const menu = await f.service.open('model', 'thread-a', 'owner-a');

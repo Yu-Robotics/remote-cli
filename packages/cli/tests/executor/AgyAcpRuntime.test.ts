@@ -869,7 +869,8 @@ describe('AGY production fresh-session entry (synthetic native records)', () => 
       await fs.writeFile(transcriptPath(client.launch.env.HOME, id), client.rows.map((row: TranscriptRecord) => JSON.stringify(row)).join('\n'));
       await executor.destroy();
       executor = make();
-      await expect(executor.setModel('synthetic-model')).rejects.toThrow();
+      vi.spyOn(executor, 'listModels').mockResolvedValue([{ id: 'synthetic-model', displayName: 'Original' }]);
+      await expect(executor.setModel('synthetic-model')).resolves.toMatchObject({ success: true, modelPendingConfirmation: true });
       await expect(executor.execute('resume once')).resolves.toMatchObject({ success: true });
       expect(executor.getSessionId()).toBe(id);
       expect(last().prompts).toEqual(['resume once']);
@@ -1202,7 +1203,8 @@ describe('AGY production fresh-session entry (synthetic native records)', () => 
           expect(JSON.parse(await fs.readFile(pointer, 'utf8')).hostScheduleCheckpoint).toEqual(saved);
           return;
         }
-        await expect(executor.setModel('synthetic-model')).rejects.toThrow('Send a normal message');
+        vi.spyOn(executor, 'listModels').mockResolvedValue([{ id: 'synthetic-model', displayName: 'Original' }]);
+        await expect(executor.setModel('synthetic-model')).resolves.toMatchObject({ success: true, modelPendingConfirmation: true });
         expect(JSON.parse(await fs.readFile(pointer, 'utf8')).hostScheduleCheckpoint).toEqual(saved);
         const prompt = 'ordinary restart ' + restart;
         await expect(executor.execute(prompt)).resolves.toMatchObject({ success: true });
@@ -1657,6 +1659,144 @@ describe('AGY production fresh-session entry (synthetic native records)', () => 
     expect(last().prompts).toEqual(['first timed task']);
     expect(last().session).toBe(id);
   });
+  it.each(['chat', 'timer', 'native failure', 'legacy', 'reset'])('defers a cold checkpoint model until the next admitted prompt: %s', async scenario => {
+    const { id } = await captureTimedSession();
+    await executor.destroy();
+    const file = path.join(home, '.remote-cli', 'agy-sessions', 'synthetic-thread.json');
+    if (scenario === 'legacy') {
+      const pointer = JSON.parse(await fs.readFile(file, 'utf8'));
+      pointer.hostScheduleCheckpoint.configuration = createHash('sha256').update(JSON.stringify([
+        'synthetic-thread', path.join(home, '.remote-cli', 'agy-homes', 'synthetic-thread'), cwd,
+        'agy', 'synthetic-model', 'high', true,
+      ])).digest('hex');
+      delete pointer.hostScheduleCheckpoint.configurationVersion;
+      await fs.writeFile(file, JSON.stringify(pointer));
+      legacyModelCatalog.mockReturnValue('synthetic-model   Original model');
+    }
+    const original = await fs.readFile(file, 'utf8');
+    executor = make();
+    vi.spyOn(executor, 'listModels').mockResolvedValue([{ id: 'next-model', displayName: 'Next' }]);
+    await expect(executor.setModel('missing')).resolves.toMatchObject({ success: false });
+    await expect(executor.setModel('next-model')).resolves.toMatchObject({ success: true, modelPendingConfirmation: true });
+    if (scenario === 'reset') await executor.clearModel();
+    if (scenario === 'legacy') expect(JSON.parse(await fs.readFile(file, 'utf8')).hostScheduleCheckpoint.configurationVersion).toBe(2);
+    else expect(await fs.readFile(file, 'utf8')).toBe(original);
+    expect(native.clients).toHaveLength(1);
+    executor.checkHostScheduleSession(id);
+    native.settingFailure = scenario === 'native failure';
+    const next = executor.execute('actual objective', scenario === 'timer' ? { hostScheduleSessionId: id } : {});
+    if (native.settingFailure) {
+      await expect(next).rejects.toThrow('stage=session-settings');
+      expect(last().prompts).toEqual([]);
+    } else {
+      await expect(next).resolves.toMatchObject({ success: true });
+      expect(last().prompts).toEqual(['actual objective']);
+      if (scenario !== 'reset') expect(last().controls).toContainEqual(['model', 'next-model']);
+      executor.checkHostScheduleSession(id);
+    }
+    expect(last().session).toBe(id);
+  });
+  it.each(['agy', 'custom-agy'])('migrates verified legacy evidence before saving a model for %s, without the old catalog on restart', async command => {
+    const { id } = await captureTimedSession();
+    await executor.destroy();
+    const file = path.join(home, '.remote-cli', 'agy-sessions', 'synthetic-thread.json');
+    const pointer = JSON.parse(await fs.readFile(file, 'utf8'));
+    pointer.hostScheduleCheckpoint.configuration = createHash('sha256').update(JSON.stringify([
+      'synthetic-thread', path.join(home, '.remote-cli', 'agy-homes', 'synthetic-thread'), cwd,
+      command, 'synthetic-model', 'high', true,
+    ])).digest('hex');
+    delete pointer.hostScheduleCheckpoint.configurationVersion;
+    // The old fixture's binding used a different command; legacy pointers need no binding.
+    delete pointer.mainContextBinding;
+    await fs.writeFile(file, JSON.stringify(pointer));
+    const create = (model: string) => new AgyExecutor(new DirectoryGuard([cwd]), {
+      threadId: 'synthetic-thread', initialWorkingDirectory: cwd, agyCommand: command, model, effort: 'high',
+    });
+    executor = create('synthetic-model');
+    vi.spyOn(executor, 'listModels').mockResolvedValue([{ id: 'next-model', displayName: 'Next' }]);
+    const persist = vi.fn(async () => {
+      expect(JSON.parse(await fs.readFile(file, 'utf8')).hostScheduleCheckpoint.configurationVersion).toBe(2);
+    });
+    await expect(executor.configureAgyRecoveryModel('next-model', persist)).resolves.toMatchObject({ success: true });
+    expect(persist).toHaveBeenCalledOnce();
+    executor = create('next-model');
+    legacyModelCatalog.mockImplementation(() => { throw new Error('Catalog offline; old model delisted'); });
+    executor.checkHostScheduleSession(id);
+    await expect(executor.execute('next actual input')).resolves.toMatchObject({ success: true });
+    expect(last().session).toBe(id);
+    expect(last().controls).toContainEqual(['model', 'next-model']);
+    expect(legacyModelCatalog).not.toHaveBeenCalled();
+  });
+
+  it.each(['changed configuration', 'persistence failure'])('keeps legacy migration fail-closed on %s', async fault => {
+    const { id } = await captureTimedSession();
+    await executor.destroy();
+    const file = path.join(home, '.remote-cli', 'agy-sessions', 'synthetic-thread.json');
+    const pointer = JSON.parse(await fs.readFile(file, 'utf8'));
+    pointer.hostScheduleCheckpoint.configuration = createHash('sha256').update(JSON.stringify([
+      'synthetic-thread', path.join(home, '.remote-cli', 'agy-homes', 'synthetic-thread'), cwd,
+      'agy', 'synthetic-model', fault === 'changed configuration' ? 'low' : 'high', true,
+    ])).digest('hex');
+    delete pointer.hostScheduleCheckpoint.configurationVersion;
+    await fs.writeFile(file, JSON.stringify(pointer));
+    executor = make();
+    vi.spyOn(executor, 'listModels').mockResolvedValue([{ id: 'next-model', displayName: 'Next' }]);
+    const persist = vi.fn(async () => { throw new Error('Synthetic persistence failure'); });
+    await expect(executor.configureAgyRecoveryModel('next-model', persist)).rejects.toThrow();
+    const saved = JSON.parse(await fs.readFile(file, 'utf8'));
+    expect(saved.id).toBe(id);
+    expect(saved.hostScheduleCheckpoint.history).toBe(pointer.hostScheduleCheckpoint.history);
+    if (fault === 'changed configuration') {
+      expect(persist).not.toHaveBeenCalled();
+      expect(saved).toEqual(pointer);
+    } else {
+      expect(persist).toHaveBeenCalledOnce();
+      expect(saved.hostScheduleCheckpoint.configurationVersion).toBe(2);
+      executor = make();
+      executor.checkHostScheduleSession(id);
+      expect(executor.getExecutionMetadata().model).toBe('synthetic-model');
+    }
+    expect(native.clients).toHaveLength(1);
+  });
+
+  it('confirms the recorded original default even when load retains the old native model', async () => {
+    const { id } = await captureTimedSession();
+    await executor.destroy();
+    executor = make();
+    await executor.clearModel();
+    executor = new AgyExecutor(new DirectoryGuard([cwd]), { threadId: 'synthetic-thread', initialWorkingDirectory: cwd, effort: 'high' });
+    native.duringLoad = async () => { last().model = 'retained-old-model'; };
+    await expect(executor.execute('reset objective')).resolves.toMatchObject({ success: true });
+    expect(last().session).toBe(id);
+    expect(last().controls).toContainEqual(['model', 'synthetic-default']);
+    expect(last().model).toBe('synthetic-default');
+  });
+
+  it('refuses an unproven cold default without saving or loading', async () => {
+    await savedManualChat();
+    const persist = vi.fn();
+    await expect(executor.configureAgyRecoveryModel(undefined, persist)).rejects.toThrow('default was not recorded');
+    expect(persist).not.toHaveBeenCalled();
+    expect(native.clients).toHaveLength(0);
+  });
+
+  it('allows a corrective preference and authenticated recovery after native model rejection consumes a checkpoint', async () => {
+    const { id } = await captureTimedSession();
+    native.loadedRows = structuredClone(last().rows);
+    await saveTranscript(last(), id);
+    await executor.destroy();
+    executor = make();
+    vi.spyOn(executor, 'listModels').mockResolvedValue([{ id: 'next-model', displayName: 'Next' }]);
+    await executor.setModel('next-model');
+    native.settingFailure = true;
+    await expect(executor.execute('rejected objective')).rejects.toThrow('stage=session-settings');
+    expect(last().prompts).toEqual([]);
+    native.settingFailure = false;
+    await expect(executor.setModel('next-model')).resolves.toMatchObject({ success: true, modelPendingConfirmation: true });
+    await expect(resume('corrected objective')).resolves.toMatchObject({ success: true });
+    expect(last().session).toBe(id);
+    expect(last().prompts).toEqual(['corrected objective']);
+  });
   it.each(['new chat', 'new timer', 'native failure', 'legacy current', 'legacy default', 'legacy catalog',
     'legacy recorded model', 'legacy unknown', 'legacy changed permission', 'legacy changed command', 'removed version', 'unknown version'])(
     'validates the checkpoint independently of the requested native model: %s', async scenario => {
@@ -1714,7 +1854,7 @@ describe('AGY production fresh-session entry (synthetic native records)', () => 
       executor = make();
       for (const change of [
         () => executor.setEffort('low'), () => executor.setEffort('auto'),
-        () => executor.setModel('another-model'), () => executor.clearModel(), () => executor.setMode('plan'),
+        () => executor.setMode('plan'),
       ]) {
         await expect(change()).rejects.toThrow('Send a normal message');
       }
@@ -1959,11 +2099,18 @@ describe('AGY production fresh-session entry (synthetic native records)', () => 
     expect(last().prompts).toEqual(['new input']);
   });
 
-  it('saves a catalog model without loading ACP and confirms it on the original authenticated recovery after restart', async () => {
+  it.each([false, true])('saves a catalog model through settings without loading ACP (checkpoint=%s)', async checkpoint => {
     const threads = await ThreadManager.initialize(home);
     const thread = threads.getDefaultThread();
     await threads.updateThread(thread.id, { workingDirectory: cwd });
     const { id, pointer } = await savedManualChat(thread.id);
+    if (checkpoint) {
+      executor = new AgyExecutor(new DirectoryGuard([cwd]), { threadId: thread.id, initialWorkingDirectory: cwd });
+      await resume('establish checkpoint');
+      native.loadedRows = structuredClone(last().rows);
+      await executor.destroy();
+      native.clients = [];
+    }
     const original = await fs.readFile(pointer, 'utf8');
     const config = { type: 'agy' as const };
     const guard = new DirectoryGuard([cwd]);
@@ -1989,10 +2136,12 @@ describe('AGY production fresh-session entry (synthetic native records)', () => 
       expect(loaded.getThread(thread.id)?.models?.agy).toBe('next-model');
       const restarted = new ThreadExecutorPool(loaded, guard, config);
       executor = restarted.getExecutor(thread.id) as AgyExecutor;
-      await expect(executor.execute('unauthenticated')).rejects.toThrow('pending work is unconfirmed');
-      await expect(executor.execute('timer', { hostScheduleSessionId: id })).rejects.toThrow();
+      if (!checkpoint) {
+        await expect(executor.execute('unauthenticated')).rejects.toThrow('pending work is unconfirmed');
+        await expect(executor.execute('timer', { hostScheduleSessionId: id })).rejects.toThrow();
+      } else executor.checkHostScheduleSession(id);
       expect(native.clients).toHaveLength(0);
-      await expect(resume('fresh authenticated objective')).resolves.toMatchObject({ success: true });
+      await expect(checkpoint ? executor.execute('fresh authenticated objective') : resume('fresh authenticated objective')).resolves.toMatchObject({ success: true });
       expect(last().session).toBe(id);
       expect(last().controls).toContainEqual(['model', 'next-model']);
       expect(last().prompts).toEqual(['fresh authenticated objective']);
@@ -2000,19 +2149,36 @@ describe('AGY production fresh-session entry (synthetic native records)', () => 
     } finally { await cli.destroy(); }
   });
 
-  it('keeps the previous preference when cold model persistence fails or the selection changes during discovery', async () => {
+  it.each([false, true])('withholds native confirmation on cold persistence failure or selection races (checkpoint=%s)', async checkpoint => {
     const { pointer } = await savedManualChat();
+    if (checkpoint) {
+      await resume('establish checkpoint');
+      await executor.destroy();
+      executor = make();
+      native.clients = [];
+    }
     const original = executor.getExecutionMetadata();
     const catalog = vi.spyOn(executor, 'listModels').mockResolvedValue([{ id: 'next-model', displayName: 'Next' }]);
     const persist = vi.fn(async () => { throw new Error('Synthetic settings write failure'); });
     await expect(executor.configureAgyRecoveryModel('next-model', persist)).rejects.toThrow('settings write failure');
     expect(executor.getExecutionMetadata()).toEqual(original);
+    const saved = await fs.readFile(pointer, 'utf8');
+    let durablePreference = 'synthetic-model';
+    const racedPersist = vi.fn(async () => {
+      durablePreference = 'next-model';
+      const previous = JSON.parse(saved);
+      await fs.writeFile(pointer, JSON.stringify({ ...previous, savedAt: 'synthetic concurrent replacement' }));
+    });
+    await expect(executor.configureAgyRecoveryModel('next-model', racedPersist)).rejects.toThrow('may already be saved');
+    expect(durablePreference).toBe('next-model');
+    expect(executor.getExecutionMetadata()).toEqual(original);
+    await fs.writeFile(pointer, saved);
     catalog.mockImplementationOnce(async () => {
       const previous = JSON.parse(await fs.readFile(pointer, 'utf8'));
       await fs.writeFile(pointer, JSON.stringify({ ...previous, hostGeneration: randomUUID() }));
       return [{ id: 'next-model', displayName: 'Next' }];
     });
-    await expect(executor.configureAgyRecoveryModel('next-model', persist)).rejects.toThrow('conversation changed');
+    await expect(executor.configureAgyRecoveryModel('next-model', persist)).rejects.toThrow(checkpoint ? 'checkpoint is missing or changed' : 'conversation changed');
     expect(persist).toHaveBeenCalledTimes(1);
     expect(executor.getExecutionMetadata()).toEqual(original);
     expect(native.clients).toHaveLength(0);

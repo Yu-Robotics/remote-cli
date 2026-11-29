@@ -231,7 +231,7 @@ export class SettingsService {
         try { fresh = await this.open(menu.kind, menu.threadId, request.openId,
           menu.kind === 'backend' ? undefined : menu.targetBackend); } catch { /* Preserve the positive acknowledgement. */ }
         return { ...failure(''), success: true, error: undefined,
-          notice: result.modelPendingConfirmation ? 'AGY model preference saved. Native confirmation is pending the next authenticated message in this thread.'
+          notice: result.modelPendingConfirmation ? 'AGY model preference saved. Native confirmation is pending the next admitted prompt in this thread.'
             : menu.kind === 'delegation' ? 'Delegation setting applied to this thread. Future commands will use the updated setting.'
             : 'Setting applied. Future commands and worker launches will use the updated preference.', menu: fresh };
       } catch (error) {

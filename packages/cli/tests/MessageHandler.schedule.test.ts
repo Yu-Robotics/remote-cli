@@ -977,6 +977,33 @@ describe('MessageHandler schedule management and delivery', () => {
     expect(admit).not.toHaveBeenCalled(); expect(f.executor.execute).not.toHaveBeenCalled();
   });
 
+  it('queues a due AGY occurrence through cold model discovery and dispatches it once after persistence', async () => {
+    f.setBackend('agy');
+    const { dispatch } = await dispatchFixture();
+    let release!: () => void;
+    const discovered = new Promise<void>(resolve => { release = resolve; });
+    const configure = vi.fn(async (_model: string, persist: () => Promise<void>) => {
+      f.setExecutorBusy(true);
+      try { await discovered; await persist(); return { success: true, modelPendingConfirmation: true }; }
+      finally { f.setExecutorBusy(false); }
+    });
+    Object.assign(f.executor, { configureAgyRecoveryModel: configure, setModel: vi.fn(), listModels: vi.fn(async () => [{ id: 'next-model', displayName: 'Next' }]) });
+    const settings = f.send('/model next-model');
+    await vi.waitFor(() => expect(configure).toHaveBeenCalledOnce());
+    f.executor.checkHostScheduleSession.mockClear();
+    const admit = vi.fn(async () => true);
+    const due = dispatch(admit);
+    await Promise.resolve();
+    expect(f.executor.checkHostScheduleSession).not.toHaveBeenCalled();
+    expect(admit).not.toHaveBeenCalled();
+    release();
+    await settings;
+    expect(await due).toMatchObject({ success: true });
+    expect(admit).toHaveBeenCalledOnce();
+    expect(f.executor.execute).toHaveBeenCalledOnce();
+    expect(f.manager.updateThread).toHaveBeenCalledWith('thread-a', expect.objectContaining({ models: { agy: 'next-model' } }));
+  });
+
   it.each(['session', 'backend', 'generation', 'guard', 'cancelled'])('rechecks %s after durable host admission', async reason => {
     const { dispatch } = await dispatchFixture();
     const result = await dispatch(async () => {

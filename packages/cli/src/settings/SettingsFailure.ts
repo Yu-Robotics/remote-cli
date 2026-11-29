@@ -14,6 +14,10 @@ const AGY_EXECUTOR = 'src/executor/AgyExecutor.ts';
 const AGY_RUNTIME = 'src/executor/agy/AgyAcpRuntime.ts';
 
 export const AGY_FAILURE_RULES: readonly FailureRule[] = [
+  { source: AGY_EXECUTOR, message: 'The original AGY native model default was not recorded. Select an explicit model; the saved preference was not changed.',
+    reason: 'The original AGY native model default was not recorded. Select an explicit model; the saved preference was not changed.' },
+  { source: AGY_EXECUTOR, message: 'AGY model preference may already be saved, but the conversation changed during persistence. Reopen settings to inspect the saved preference; native confirmation is still pending.',
+    reason: 'AGY model preference may already be saved, but the conversation changed during persistence. Reopen settings to inspect the saved preference; native confirmation is still pending.' },
   { source: AGY_RUNTIME, message: 'AGY settings require idle chat without retained native schedules or uncertain work.',
     reason: 'AGY settings need an idle chat with no retained native schedules or uncertain work. Wait for it to finish or inspect /schedule list, then retry.' },
   { source: AGY_EXECUTOR, message: 'AGY native notifications remain owned and unconfirmed. Settings and transport changes are unavailable; inspect /schedule list.',
