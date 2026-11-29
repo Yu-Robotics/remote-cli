@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { agyHistoryDigest, isAgyVerifiedHistory, nativeEfficiencyReminder, restoreAgyVerifiedHistory,
-  verifyAgyTerminalHistory } from '../../src/executor/agy/AgyRecoveredHistory';
+  verifyAgyContextHistory, verifyAgyTerminalHistory } from '../../src/executor/agy/AgyRecoveredHistory';
 import { NOTIFICATION_PREFIX, type TranscriptRecord } from '../../src/scheduling/agy/transcript';
 import { created, syntheticHistory, tool, when } from './agyRecoveredHistoryFixture';
 
@@ -79,8 +79,35 @@ describe('AGY recovered terminal history', () => {
     expect(() => restoreAgyVerifiedHistory(history.slice(1), saved)).toThrow('changed');
     expect(() => restoreAgyVerifiedHistory(mutate(history, 3, { content: 'tampered' }), saved)).toThrow('changed');
     expect(() => restoreAgyVerifiedHistory(history, { ...saved, lastStep: 0 })).toThrow('changed');
-    const unsafe = mutate(history, 3, { status: 'RUNNING' });
+    const unsafe = mutate(history, 9, { status: 'RUNNING' });
     expect(() => restoreAgyVerifiedHistory(unsafe, { ...saved, digest: agyHistoryDigest(unsafe) })).toThrow('unverified work');
+  });
+
+  it('accepts an exact native cancellation notice as retired context', () => {
+    const notice = rows.at(-1)!;
+    const cancelled = mutate(rows, notice.step_index, { content: notice.content!.replace('server restart', 'user force cancellation') });
+    expect(() => verifyAgyContextHistory(cancelled)).not.toThrow();
+    expect(() => verifyAgyContextHistory(mutate(cancelled, notice.step_index, { tool_calls: [{ name: 'schedule', args: {} }] }))).toThrow();
+  });
+
+  it('never derives a legacy binding from a failed create or treats a foreign task notice as an archived command', () => {
+    const failure = mutate(rows, 9, receipt({ status: 'failed', scheduleId: created.scheduleId }));
+    expect(() => verifyAgyContextHistory(failure)).not.toThrow();
+    expect(() => verifyAgyContextHistory(failure, created.scheduleId)).toThrow();
+    const foreign = mutate(failure, 13, { content: NOTIFICATION_PREFIX +
+      '[Message] timestamp=2026-01-01T00:00:00Z sender=other/task-2 priority=MESSAGE_PRIORITY_HIGH content=done\n</SYSTEM_MESSAGE>' });
+    expect(() => verifyAgyContextHistory(foreign, undefined, 'original')).toThrow();
+  });
+
+  it('accepts missing ordinary tool slots without hiding gaps outside their planner', () => {
+    const rows: TranscriptRecord[] = [
+      { step_index: 0, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE',
+        tool_calls: [{ name: 'ordinary_tool', args: {} }] },
+      { step_index: 2, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', content: 'Next turn' },
+    ];
+    expect(() => verifyAgyContextHistory(rows)).not.toThrow();
+    expect(() => verifyAgyContextHistory(mutate(rows, 2, { step_index: 3 }))).toThrow();
+    expect(() => verifyAgyContextHistory(mutate(rows, 0, { tool_calls: [{ name: 'schedule', args: {} }] }))).toThrow();
   });
 
   it.each([

@@ -573,6 +573,19 @@ describe('MessageHandler schedule management and delivery', () => {
       expect(await readFile(file, 'utf8')).toBe(saved);
     });
 
+  it('checks the original durable AGY schedule receipt before admitting a cold timer', async () => {
+    f.setBackend('agy');
+    const { record, dispatch } = await dispatchFixture();
+    Object.assign(record, { execution: { command: 'fixture-agy' } });
+    const prepare = vi.fn(async () => { throw new Error('Original conversation changed.'); });
+    Object.assign(f.executor, { prepareAgyHostSchedule: prepare });
+    const admit = vi.fn(async () => true);
+    expect(await dispatch(admit)).toMatchObject({ success: false, stopSchedule: true });
+    expect(prepare).toHaveBeenCalledWith(record.sessionId, record.id, 'fixture-agy');
+    expect(admit).not.toHaveBeenCalled();
+    expect(f.executor.execute).not.toHaveBeenCalled();
+  });
+
   it('does not classify an admitted AGY slot as skipped if the checkpoint disappears before dispatch', async () => {
     f.setBackend('agy');
     const { dispatch } = await dispatchFixture();
@@ -583,6 +596,31 @@ describe('MessageHandler schedule management and delivery', () => {
     expect(result).toMatchObject({ success: false, stopSchedule: true });
     expect(result.skippedBeforeAdmission).toBeUndefined();
     expect(f.executor.execute).not.toHaveBeenCalled();
+  });
+
+  it('rechecks an unavailable AGY cron host at the next slot and stops if its session is replaced', async () => {
+    f.setBackend('agy');
+    await f.bind();
+    await f.send('/schedule cron "* * * * *" --tz UTC -- Check the original session');
+    const [job] = await records();
+    const service = f.handler['schedules']!;
+    const now = vi.spyOn(service as any, 'now').mockReturnValue(job.nextDueAt);
+    f.executor.checkHostScheduleSession.mockImplementationOnce(() => { throw new AgyHostScheduleUnavailable('Host not ready'); });
+    await service['wakeHosts']();
+    await vi.waitFor(() => expect(f.scheduledResults()).toHaveLength(1));
+    expect(f.executor.execute).not.toHaveBeenCalled();
+    expect(await records()).toMatchObject([{ state: 'active', lastOccurrence: { status: 'skipped' } }]);
+    now.mockReturnValue(job.nextDueAt! + 60_000);
+    await service['wakeHosts']();
+    await vi.waitFor(() => expect(f.scheduledResults()).toHaveLength(2));
+    expect(f.executor.execute).toHaveBeenCalledOnce();
+    expect(await records()).toMatchObject([{ state: 'active', lastOccurrence: { status: 'succeeded' } }]);
+    f.executor.getSessionId.mockReturnValue('replacement');
+    now.mockReturnValue(job.nextDueAt! + 120_000);
+    await service['wakeHosts']();
+    await vi.waitFor(() => expect(f.scheduledResults()).toHaveLength(3));
+    expect(await records()).toMatchObject([{ state: 'failed', lastOccurrence: { status: 'failed' } }]);
+    expect(f.executor.execute).toHaveBeenCalledOnce();
   });
 
   it.each(backends)('limits deferral for an observed AGY command to the AGY backend (%s)', async backend => {
@@ -625,14 +663,16 @@ describe('MessageHandler schedule management and delivery', () => {
     expect(f.executor.execute).toHaveBeenCalledOnce();
   });
 
-  it('delivers the native AGY failure and output and retires its recurring schedule', async () => {
+  it('delivers a confirmed native AGY failure and executes the next cron slot on the same conversation', async () => {
     f.setBackend('agy');
     vi.spyOn(hooks, 'installAgyScheduleHooks').mockImplementation(syntheticAgyHooks.installAgyScheduleHooks);
     vi.spyOn(hooks, 'AgyHookRelay').mockImplementation((home, accept) =>
       new syntheticAgyHooks.AgyHookRelay(home, accept) as unknown as hooks.AgyHookRelay);
+    const runs: string[] = [];
     class Client extends SyntheticAgyActivityClient {
-      async prompt(_session: string, blocks: { text: string }[]) {
-        const failed = blocks[0].text === 'Synthetic scheduled task';
+      async prompt(session: string, blocks: { text: string }[]) {
+        if (blocks[0].text === 'Synthetic scheduled task') runs.push(session);
+        const failed = runs.length === 1;
         this.hook('SessionStart');
         const invocation = { initialNumSteps: this.rows.length, invocationNum: 0 };
         this.hook('PreInvocation', invocation);
@@ -655,13 +695,20 @@ describe('MessageHandler schedule management and delivery', () => {
       await f.send('/schedule cron "0 9 * * *" --tz UTC -- Synthetic scheduled task');
       const [job] = await records();
       const service = f.handler['schedules']!;
-      vi.spyOn(service as any, 'now').mockReturnValue(job.nextDueAt);
+      const now = vi.spyOn(service as any, 'now').mockReturnValue(job.nextDueAt);
       await service['wakeHosts']();
       await vi.waitFor(() => expect(f.scheduledResults()).toMatchObject([
         { success: false, error: 'Provider failure', output: 'Partial report' },
       ]));
-      expect(await service.list(job)).toMatchObject([{ state: 'failed', lastOccurrence: {
+      expect(await service.list(job)).toMatchObject([{ state: 'active', lastOccurrence: {
         dueAt: job.nextDueAt, status: 'failed', error: 'Provider failure' } }]);
+      const nextDue = job.nextDueAt! + 24 * 60 * 60 * 1000;
+      expect((await service.list(job))[0].nextDueAt).toBe(nextDue);
+      now.mockReturnValue(nextDue);
+      await service['wakeHosts']();
+      await vi.waitFor(() => expect(f.scheduledResults()).toHaveLength(2));
+      expect(f.scheduledResults()[1]).toMatchObject({ success: true, output: 'Ready' });
+      expect(runs).toEqual([job.sessionId, job.sessionId]);
     } finally { await executor.destroy(); }
   });
 

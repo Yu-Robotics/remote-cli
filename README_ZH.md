@@ -653,7 +653,8 @@ The new assignment receives the earlier conversation as context and starts
 with its own objective. The old assignment keeps its recorded outcome.
 A missing terminal receipt or a denied tool in that history does not require
 the user to clear the worker. Commands and permissions from the previous
-assignment are not replayed or carried forward. Nonforeground permission
+assignment are not replayed or carried forward. A late receipt or an exit notice
+for an archived command can arrive as the next assignment loads. Nonforeground permission
 requests are denied; only the current foreground turn uses approval cards/text.
 No automatic native schedule recovery, replay, checkpoint restoration or exit-time model
 handoff is used.
@@ -725,14 +726,21 @@ and hook lease are released. When the thread is busy, an eligible text message
 can join the confirmed queue. Recovery rechecks its original route at dispatch.
 During that foreground reply, you can also ask to see this thread’s managed schedules.
 
-A timer cannot initiate this recovery. If a timer comes due while the chat
-is waiting for your next message, the CLI skips that occurrence and keeps
-future recurring slots. From 1.6.290, the result card labels a skipped occurrence.
-After your message restores the original chat, a bound timer can run again once AGY
-confirms the chat is idle and remote-cli can verify that past tool calls finished.
-This includes a completed read-only schedule query that returned an error. Unknown
-background work or unresolved ownership keeps the timer waiting. Missed slots stay
-skipped. If AGY asks a question during recovery, reply in the original Feishu thread.
+From CLI 1.6.297, a bound timer can load the original AGY main conversation
+after a restart and send the new occurrence. Older timers can use a matching
+creation receipt. When the binding cannot be verified, send a regular message
+in the original thread. After foreground recovery, that thread can create managed
+schedules even when old tool calls failed or have no final result.
+Missed occurrences stay skipped.
+
+From CLI 1.6.297, a changed model preference can be applied when resuming an
+AGY conversation from a new clean checkpoint. The CLI still verifies the
+original session, working directory, permissions and native history. For an
+older checkpoint, the CLI must reproduce its original configuration hash.
+It can use the model recorded on the timer or an available model from the
+AGY catalog. A recurring timer keeps its next slot after a confirmed, idle AGY task failure.
+If the original host is temporarily unavailable, each future slot checks it
+again before dispatch. The CLI never replays the failed or skipped slot.
 
 From CLI 1.6.291, if you change the model, effort or mode before the first
 turn after a clean restart, the CLI keeps the saved conversation ready for
@@ -927,8 +935,8 @@ sessions. Missing legacy attribution stays unknown. Historical AGY/DSH cleanup
 obligations without a management route do not consume the live task quota; list and
 purge remain catalog-only and retain unresolved cleanup evidence. On CLI and Router
 1.6.286 or later, an ordinary Feishu message can resume an eligible saved AGY main
-conversation, including one missing its clean checkpoint. A timer cannot start that
-recovery. Native schedule ownership and deletion checks still apply.
+conversation, including one missing its clean checkpoint. From CLI 1.6.297 a bound
+timer can also restore the original conversation when its binding can be verified. Native schedule ownership and deletion checks still apply.
 
 The schedule recovery experiment has been removed, including its admission server,
 journals, DSH controller and startup reconstruction. Native create/list/cancel,

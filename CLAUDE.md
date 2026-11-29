@@ -426,7 +426,9 @@ or schedule ownership instead of reporting success while leaving execution block
 With CLI and Router 1.6.286, an ordinary message from the bound Feishu user
 can resume the same saved main ACP conversation after host loss, including
 when the clean checkpoint is missing. Verify the original session and message
-route. A timer or worker cannot initiate this recovery. Explicit `/clear`
+route. From CLI 1.6.297, a bound timer may also reload the same verified native
+session for its new occurrence. An old timer lacking verifiable binding or a
+matching creation receipt still requires an authenticated message. Explicit `/clear`
 may archive a selection when ownership guards permit,
 without executing or erasing its native history. Unconfirmed allocation and schedule
 ownership remain blockers; use a new thread when guided to do so. Thread data erasure

@@ -180,8 +180,10 @@ export interface IExecutor {
   // Optional — MessageHandler uses 'method' in executor checks for these
   /** Enable tools for future turns without changing the native conversation. */
   configureDelegation?(connection?: DelegationConnection): Promise<void>;
+  /** Match a durable managed timer to an older main pointer before admitting its due slot. */
+  prepareAgyHostSchedule?(sessionId: string, scheduleId: string, command?: string): Promise<void>;
   /** Validate the original session without allocating one. May run inside its creating turn. */
-  checkHostScheduleSession?(sessionId: string): void;
+  checkHostScheduleSession?(sessionId: string, recordedModel?: string, boundHostSchedule?: boolean): void;
   /** AGY can temporarily wait for an observed command in the original live session. */
   isHostScheduleWaitingForCommand?(sessionId: string, cwd: string): boolean;
   /** Exact retained cancellation only; never restores execution or starts a host. */

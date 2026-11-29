@@ -1,5 +1,5 @@
 import { createHash } from 'crypto';
-import { MAX_RECORDS, NOTIFICATION_PREFIX, nativeRestartNotice, receiptText, type TranscriptRecord } from '../../scheduling/agy/transcript';
+import { MAX_RECORDS, NOTIFICATION_PREFIX, nativeWake, nativeRestartNotice, receiptText, type TranscriptRecord } from '../../scheduling/agy/transcript';
 
 /** Exact transcript prefix whose terminal history was verified before host timing resumed. */
 export interface AgyVerifiedHistory { count: number; lastStep: number; digest: string }
@@ -70,6 +70,9 @@ function terminalReceipt(name: string, args: Record<string, unknown>, receipt: T
   }
   if (name === 'read_file') return !text.startsWith('Tool is running as a background task');
   if (name === 'ask_question') return liveRecovery && Array.isArray(args.questions);
+  if (liveRecovery && !name.startsWith(scheduleTool) && !['schedule', 'manage_task'].includes(name)) {
+    return !text.startsWith('Tool is running as a background task');
+  }
   const result = parse(text);
   if (!result || !settled(result)) return false;
   if (name === scheduleTool + 'capabilities') {
@@ -115,6 +118,54 @@ export function verifyAgyTerminalHistory(rows: TranscriptRecord[], start = 0, li
   }
 }
 
+/** Validate a retired process's transcript as context. Ordinary tool results can be
+ * incomplete. Native scheduling, management, and system messages still need their
+ * original evidence because they can represent autonomous work on session load. */
+export function verifyAgyContextHistory(rows: TranscriptRecord[], scheduleId?: string, sessionId?: string): void {
+  const archivedCommands = new Set<string>();
+  let foundSchedule = false;
+  if (rows.length > MAX_RECORDS) throw new Error(unverified);
+  let nextStep = 0;
+  for (let i = 0; i < rows.length;) {
+    const row = rows[i];
+    if (row.step_index !== nextStep++) throw new Error(unverified);
+    const wake = nativeWake(row);
+    if (plainRow(row) || !row.tool_calls?.length && (nativeRestartNotice(row, 'user force cancellation')
+      || row.source === 'SYSTEM' && row.type === 'CHECKPOINT' && row.status === 'DONE'
+      || wake && archivedCommands.has(wake.sender))) { i++; continue; }
+    const calls = row.tool_calls;
+    if (row.type !== 'PLANNER_RESPONSE' || row.source !== 'MODEL' || !calls?.length || calls.length > maxBatch) throw new Error(unverified);
+    i++;
+    for (const call of calls) {
+      if (!record(call) || !exactKeys(call, ['name', 'args']) || typeof call.name !== 'string' || !record(call.args)
+        || call.name === 'schedule' || call.name === 'manage_task' && call.args.Action !== 'list') throw new Error(unverified);
+      const receipt = rows[i];
+      if (sessionId && call.name === 'run_command') archivedCommands.add(sessionId + '/task-' + nextStep);
+      if (call.name.startsWith(scheduleTool)) {
+        // Archived management output never grants new authority. Only an exact
+        // successful creation receipt can establish a legacy timer binding.
+        if (!receipt || !['DONE', 'ERROR'].includes(receipt.status)) throw new Error(unverified);
+        const result = parse(receiptText(receipt) ?? '');
+        if (result && !settled(result)) throw new Error(unverified);
+        if (scheduleId && call.name === scheduleTool + 'create' && result?.scheduleId === scheduleId) {
+          const { toolSummary, ...args } = call.args;
+          if ((toolSummary === undefined || typeof toolSummary === 'string') && terminalReceipt(call.name, args, receipt, false)) foundSchedule = true;
+        }
+      } else if (receipt?.type !== 'GENERIC' || receipt.step_index > nextStep) {
+        // The retired process never wrote this ordinary result. Do not
+        // reconstruct it, execute the call, or register it as pending.
+        if (receipt && receipt.step_index > nextStep) nextStep++;
+        continue;
+      }
+      if (call.name !== 'run_command' && receiptText(receipt)?.startsWith('Tool is running as a background task')) throw new Error(unverified);
+      if (!receipt || receipt.step_index !== nextStep++ || receipt.type !== 'GENERIC' || receipt.source !== 'MODEL'
+        || receipt.tool_calls?.length) throw new Error(unverified);
+      i++;
+    }
+  }
+  if (scheduleId && !foundSchedule) throw new Error(unverified);
+}
+
 export function isAgyVerifiedHistory(value: unknown, allowGaps = false): value is AgyVerifiedHistory {
   return record(value) && exactKeys(value, ['count', 'lastStep', 'digest']) && Number.isSafeInteger(value.count)
     && (value.count as number) >= 0 && (value.count as number) <= MAX_RECORDS
@@ -124,11 +175,12 @@ export function isAgyVerifiedHistory(value: unknown, allowGaps = false): value i
 }
 
 /** Revalidate a checkpointed prefix in a fresh process before excluding it from live controls. */
-export function restoreAgyVerifiedHistory(rows: TranscriptRecord[], saved: AgyVerifiedHistory): AgyVerifiedHistory {
+export function restoreAgyVerifiedHistory(rows: TranscriptRecord[], saved: AgyVerifiedHistory, sessionId?: string): AgyVerifiedHistory {
   const prefix = rows.slice(0, saved.count);
-  if (!isAgyVerifiedHistory(saved) || prefix.length !== saved.count || agyHistoryDigest(prefix) !== saved.digest) {
+  if (!isAgyVerifiedHistory(saved, true) || prefix.length !== saved.count || (prefix.at(-1)?.step_index ?? -1) !== saved.lastStep
+    || agyHistoryDigest(prefix) !== saved.digest) {
     throw new Error('AGY verified history changed.');
   }
-  verifyAgyTerminalHistory(prefix);
+  verifyAgyContextHistory(prefix, undefined, sessionId);
   return { count: saved.count, lastStep: saved.lastStep, digest: saved.digest };
 }

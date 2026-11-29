@@ -3971,13 +3971,17 @@ You can also use natural language commands to control Claude Code CLI.`,
           if (this.threadPool.getExistingExecutor(threadId) !== executor) throw new Error('Scheduled executor changed.');
           if (allowPendingCommand && record.backend === 'agy' && executor.getSessionId?.() === sessionId
             && executor.getCurrentWorkingDirectory() === cwd && executor.isHostScheduleWaitingForCommand?.(sessionId, cwd)) return false;
-          try { this.checkHostSession(executor, sessionId, cwd); }
+          try { this.checkHostSession(executor, sessionId, cwd, record.execution?.model, true); }
           catch (error) {
             stopSchedule = true;
             throw error;
           }
           return true;
         };
+        if (record.backend === 'agy') {
+          try { await executor.prepareAgyHostSchedule?.(sessionId, record.id, record.execution?.command); }
+          catch (error) { stopSchedule = true; throw error; }
+        }
         if (!check(false, true)) return undefined;
         assertWorkingDirectoryExists(cwd);
         await this.delegation.assertExecutionSafe(cwd, threadId);
@@ -4057,10 +4061,11 @@ You can also use natural language commands to control Claude Code CLI.`,
         }
         try { check(true, true); }
         catch (error) {
-          // An admission refusal stops future slots. A verified terminal still belongs to this occurrence.
+          // A verified failure belongs to this slot. Recheck the original host at the next cron slot.
           if (record.backend !== 'agy' || result.success || outcomeUnknown || !stopSchedule
             || !('confirmedHostScheduleFailure' in result && result.confirmedHostScheduleFailure === true)
             || !(error instanceof AgyHostScheduleUnavailable)) throw error;
+          if (record.rule.kind === 'cron') stopSchedule = false;
         }
         // Prefer the public display stream, but preserve the executor's final
         // output when a backend only returns its answer at turn completion.
@@ -4069,11 +4074,12 @@ You can also use natural language commands to control Claude Code CLI.`,
         return { success: result.success, output: display || result.output, error,
           ...(outcomeUnknown && { outcomeUnknown: true }), ...(stopSchedule ? { stopSchedule: true } : {}) };
       } catch (error) {
-        if (!admitted && stopSchedule && record.backend === 'agy' && error instanceof AgyManualResumeScheduleSkip) {
+        const unavailableCron = record.backend === 'agy' && record.rule.kind === 'cron' && error instanceof AgyHostScheduleUnavailable;
+        if (!admitted && stopSchedule && (unavailableCron || record.backend === 'agy' && error instanceof AgyManualResumeScheduleSkip)) {
           return { success: false, skippedBeforeAdmission: true, error: 'Scheduled occurrence skipped without execution. ' + error.message };
         }
         return { success: false, error: error instanceof Error ? error.message : 'Scheduled execution failed.',
-          ...(executionStarted && { outcomeUnknown: true }), ...(stopSchedule ? { stopSchedule: true } : {}) };
+          ...(executionStarted && { outcomeUnknown: true }), ...(stopSchedule && !unavailableCron ? { stopSchedule: true } : {}) };
       } finally {
         for (const [id, pending] of this.pendingApprovalCards) {
           if (pending.request.taskMessageId === messageId) this.resolveApprovalCard(id, 'expired');
@@ -4168,7 +4174,7 @@ You can also use natural language commands to control Claude Code CLI.`,
         const sessionId = executor.getSessionId?.();
         if (!sessionId) throw new Error('Send an ordinary message in this thread to establish its native conversation, then retry scheduling.');
         assertWorkingDirectoryExists(cwd);
-        this.checkHostSession(executor, sessionId, cwd);
+        this.checkHostSession(executor, sessionId, cwd, undefined, true);
         captured = { executor, sessionId, cwd, bindingEpoch };
       }
       const service = await this.initializeSchedules();
@@ -4199,7 +4205,7 @@ You can also use natural language commands to control Claude Code CLI.`,
       const { executor, sessionId, cwd, bindingEpoch } = captured!;
       this.requireHostBinding(owner, bindingEpoch);
       if (this.threadPool.getExistingExecutor(threadId) !== executor) throw new Error('Scheduling executor changed.');
-      this.checkHostSession(executor, sessionId, cwd);
+      this.checkHostSession(executor, sessionId, cwd, undefined, true);
       this.scheduleOwners.set(threadId, owner);
       const config = context?.config ?? this.executorConfiguration();
       const input = { id, threadId, backend, cwd, engine: 'host' as const, sessionId, bindingEpoch,
@@ -4211,7 +4217,7 @@ You can also use natural language commands to control Claude Code CLI.`,
         check();
         this.checkHostRecordBinding(record);
         if (this.threadPool.getExistingExecutor(threadId) !== executor) throw new Error('Scheduling executor changed.');
-        this.checkHostSession(executor, sessionId, cwd);
+        this.checkHostSession(executor, sessionId, cwd, undefined, true);
       } catch (error) {
         await service.cancel(owner, record.id);
         throw error;
@@ -4223,11 +4229,11 @@ You can also use natural language commands to control Claude Code CLI.`,
     }
   }
 
-  private checkHostSession(executor: IExecutor, sessionId: string, cwd: string): void {
+  private checkHostSession(executor: IExecutor, sessionId: string, cwd: string, recordedModel?: string, boundHostSchedule = false): void {
     if (!sessionId || executor.getSessionId?.() !== sessionId || executor.getCurrentWorkingDirectory() !== cwd) {
       throw new Error('Scheduled task requires the original native session and working directory.');
     }
-    executor.checkHostScheduleSession?.(sessionId);
+    executor.checkHostScheduleSession?.(sessionId, recordedModel, boundHostSchedule);
   }
 
   /** Purge shares native operation admission with cancellation; only the service

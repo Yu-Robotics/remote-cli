@@ -358,7 +358,8 @@ export class AgyChatHost {
       }
       if (!result || this.blocked) throw new Error(this.blocked ?? 'AGY foreground hook terminal is missing.');
       if (!this.reusable && !settled && this.policyFailure) throw new Error(this.policyFailure);
-      if (this.ordinaryMain && !completed) {
+      const confirmedFailure = this.nativeErrorStop && terminal.stopReason === 'end_turn' && this.reusable;
+      if (this.ordinaryMain && !completed && !confirmedFailure) {
         this.fence('AGY native foreground did not complete successfully.');
         return { ...result, success: false, stopReason: terminal.stopReason };
       }

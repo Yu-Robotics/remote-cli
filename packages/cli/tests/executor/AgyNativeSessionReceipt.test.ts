@@ -4,9 +4,11 @@ import os from 'os';
 import path from 'path';
 import { createHash } from 'crypto';
 import { AgyExecutor, type AgyExecutorOptions } from '../../src/executor/AgyExecutor';
+import { workerBoundary } from '../../src/executor/agy/AgyWorkerAbortHistory';
+import { syntheticHistory } from './agyRecoveredHistoryFixture';
 import { DirectoryGuard } from '../../src/security/DirectoryGuard';
 import type { AgyDeletionTarget } from '../../src/delegation/AgySessionDeletion';
-const state = vi.hoisted(() => ({ home: '', id: '11111111-1111-4111-8111-111111111111', clients: [] as any[], captureError: undefined as string | undefined, lostReply: false, failBeforeTerminal: false, group: true, promptWait: undefined as Promise<void> | undefined, promptStarted: undefined as (() => void) | undefined }));
+const state = vi.hoisted(() => ({ home: '', id: '11111111-1111-4111-8111-111111111111', clients: [] as any[], captureError: undefined as string | undefined, lostReply: false, closedPrefix: undefined as ReturnType<typeof workerBoundary> | undefined, failBeforeTerminal: false, group: true, promptWait: undefined as Promise<void> | undefined, promptStarted: undefined as (() => void) | undefined }));
 vi.mock('os', async load => { const actual = await load<typeof import('os')>(); return { ...actual, homedir: () => state.home, default: { ...actual, homedir: () => state.home } }; });
 // Keep real capture/verification. Expose only known path-free error categories in
 // this fixture; production deliberately suppresses nested filesystem messages.
@@ -47,7 +49,7 @@ vi.mock('../../src/executor/agy/AgyAcpRuntime', () => ({ AgyAcpRuntime: class {
     if (state.failBeforeTerminal) throw new Error('Synthetic missing terminal');
     this.options.settledPrompt?.(true); return { success: true, output: 'Synthetic terminal' };
   }
-  async close() { if (this.closed) return; if (!state.group) throw new Error('Unconfirmed group'); if (this.running) this.options.workerClosed?.(); this.running = false; this.closed = true; this.options.ownedSessionClosed(this.options.sessionId ?? state.id); }
+  async close() { if (this.closed) return; if (!state.group) throw new Error('Unconfirmed group'); if (this.running) this.options.workerClosed?.(state.closedPrefix, !!state.closedPrefix); this.running = false; this.closed = true; this.options.ownedSessionClosed(this.options.sessionId ?? state.id); }
   async waitForManagedProcessGroupExit() { if (!state.group) throw new Error('Unconfirmed group'); }
 } }));
 const lane = 'delegate-lane-33333333-3333-4333-8333-333333333333';
@@ -59,7 +61,7 @@ beforeEach(async () => {
   // The native realpath API also resolves Windows directory spelling/aliases.
   // The JS realpathSync walker only resolves links and can retain that spelling.
   state.home = await fs.promises.realpath(fs.mkdtempSync(path.join(os.tmpdir(), 'agy-receipt-'))); vi.stubEnv('HOME', state.home); vi.stubEnv('USERPROFILE', state.home);
-  state.failBeforeTerminal = false;
+  state.failBeforeTerminal = false; state.closedPrefix = undefined;
   state.clients = []; state.captureError = undefined; state.lostReply = false; state.group = true; state.promptWait = undefined; state.promptStarted = undefined;
   targets = []; failures = vi.fn(async () => {}); executor = make();
 });
@@ -128,6 +130,40 @@ describe('ACP worker creation receipts before dispatch', () => {
     expect(loadedObserver).not.toHaveBeenCalled(); expect(fs.readFileSync(pointer(), 'utf8')).toBe(original);
     expect(targets).toHaveLength(1);
   });
+  it('captures clean settled history only on a new manager-owned assignment', async () => {
+    observe(); await executor.execute('old assignment'); await executor.destroy();
+    executor = make({ target: targets[0], generation: 1 });
+    expect((await executor.execute('new assignment')).success).toBe(true);
+    expect(state.clients[1].options).toMatchObject({ sessionId: state.id, recoverWorkerAssignment: true });
+    expect(state.clients[1].prompts).toEqual(['new assignment']);
+  });
+  it.each([true, false])('requires a new managed assignment for post-close transcript appends (manager=%s)', async managed => {
+    observe(); await executor.execute('old assignment');
+    const target = targets[0], client = state.clients[0];
+    const file = path.join(client.options.home, '.gemini', 'antigravity-cli', 'brain', state.id, '.system_generated', 'logs', 'transcript_full.jsonl');
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    const history = syntheticHistory();
+    fs.writeFileSync(file, JSON.stringify(history[0]) + '\n');
+    state.closedPrefix = workerBoundary([history[0]]);
+    await executor.destroy();
+    expect(JSON.parse(fs.readFileSync(pointer() + '.worker-policy', 'utf8')).policy).toBe('worker-abort-v1');
+    const notice = { ...history.at(-1)!, step_index: 1 };
+    fs.appendFileSync(file, JSON.stringify(notice) + '\n');
+    executor = make(managed ? { target, generation: 1 } : undefined);
+    if (managed) {
+      expect((await executor.execute('new assignment')).success).toBe(true);
+      expect(state.clients[1].options).toMatchObject({ sessionId: state.id, workerHistory: state.closedPrefix, recoverWorkerAssignment: true });
+      expect(state.clients[1].prompts).toEqual(['new assignment']);
+      state.closedPrefix = workerBoundary([history[0], notice]);
+      await executor.destroy(); executor = make({ target, generation: 1 });
+      await expect(executor.execute('duplicate assignment')).rejects.toThrow('assignment');
+      expect(state.clients).toHaveLength(2);
+    } else {
+      await expect(executor.execute('unproven')).rejects.toThrow('proof changed');
+      expect(state.clients[1].prompts).toEqual([]);
+    }
+  });
+
   async function closeUnsettledWorker() {
     observe();
     state.failBeforeTerminal = true;

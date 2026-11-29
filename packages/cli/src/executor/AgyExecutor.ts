@@ -4,9 +4,10 @@ import { agyHostScheduleHistory, agyOwnershipReview, agySavedSelectionDeletion, 
 import { createHash, randomUUID } from 'crypto';
 import { isDeepStrictEqual } from 'util';
 import type { AgyCommandCheckpoint } from './agy/AgyCommandTasks';
-import { isAgyVerifiedHistory, type AgyVerifiedHistory } from './agy/AgyRecoveredHistory';
+import { readAgyScheduleTranscript } from '../scheduling/agy/AgyHookRelay';
+import { verifyAgyContextHistory, isAgyVerifiedHistory, type AgyVerifiedHistory } from './agy/AgyRecoveredHistory';
 import { kernelGate, syncDirectory } from '../delegation/OwnershipRuntime';
-import { execFile } from 'child_process';
+import { execFile, execFileSync } from 'child_process';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
@@ -103,9 +104,20 @@ function hostCheckpointPolicy(idleHistory?: string, digest?: string, verified?: 
     : digest !== undefined ? 'host-timed-chat-v2' : 'host-timed-chat-v1';
 }
 
+interface HostCheckpointEvidence {
+  id: string;
+  generation: string;
+  history: string;
+  commands?: AgyCommandCheckpoint;
+  digest?: string;
+  verified?: AgyVerifiedHistory;
+}
+
 export function agyTokenStorageEnv(forceFileTokenStorage?: boolean): Record<string, string> {
   return forceFileTokenStorage === true ? { AGY_CLI_FORCE_FILE_TOKEN_STORAGE: 'true' } : {};
 }
+
+class AgyCheckpointHistoryChanged extends Error {}
 
 /** ACP is the sole conversation transport. Legacy metadata remains readable only
  * for explicit selection reset and exact history cleanup. */
@@ -193,35 +205,126 @@ export class AgyExecutor implements IExecutor {
     if (pointer.id !== id || pointer.transport !== 'acp') throw new Error('The original AGY conversation changed.');
     return pointer;
   }
-  private checkpointConfiguration(errors?: { id: string; generation: string; history: string; commands?: AgyCommandCheckpoint; digest?: string; verified?: AgyVerifiedHistory }): string {
-    return createHash('sha256').update(JSON.stringify([this.threadId, this.agyHome, this.currentWorkingDirectory,
-      this.agyCommand, this.model, this.effort, this.autoApprove, ...(errors ? [errors] : [])])).digest('hex');
+  private checkpointConfiguration(evidence: HostCheckpointEvidence): string {
+    const configuration = ['agy-host-checkpoint-v2', this.threadId, this.agyHome, this.currentWorkingDirectory,
+      this.agyCommand, this.effort, this.autoApprove, evidence];
+    return 'v2:' + createHash('sha256').update(JSON.stringify(configuration)).digest('hex');
   }
-  private cleanHostSelection(id: string) {
+
+  private previousCheckpointModel?: string;
+  private matchesLegacyConfiguration(configuration: string, evidence: HostCheckpointEvidence, recordedModel?: string): boolean {
+    const bound = evidence.digest !== undefined || evidence.commands?.idleDenialHistory !== undefined || evidence.verified !== undefined;
+    const matches = (model?: string) => {
+      const fields = [this.threadId, this.agyHome, this.currentWorkingDirectory, this.agyCommand, model,
+        this.effort, this.autoApprove, ...(bound ? [evidence] : [])];
+      return createHash('sha256').update(JSON.stringify(fields)).digest('hex') === configuration;
+    };
+    if (matches(this.model) || matches(undefined) || (this.previousCheckpointModel && matches(this.previousCheckpointModel))) return true;
+    if (recordedModel && matches(recordedModel)) {
+      this.previousCheckpointModel = recordedModel;
+      return true;
+    }
+    // A changed command is itself a possible cause of the mismatch. Do not launch
+    // a configured override to discover model names before verifying the old hash.
+    if (this.agyCommand !== 'agy') return false;
+    // Admission is synchronous, including the final check under the hook lease. Only
+    // legacy hashes need this bounded catalog lookup. Cache the matching input, never admission.
+    try {
+      const stdout = execFileSync(this.agyCommand, ['models'], {
+        cwd: this.currentWorkingDirectory, env: { ...process.env, ...this.tokenStorageEnv, HOME: this.agyHome, USERPROFILE: this.agyHome },
+        timeout: 3000, killSignal: 'SIGKILL', maxBuffer: 1024 * 1024, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      const previous = parseAgyModels(stdout).find(entry => matches(entry.id));
+      if (!previous) return false;
+      this.previousCheckpointModel = previous.id;
+      return true;
+    } catch { return false; }
+  }
+  private cleanHostSelection(id: string, recordedModel?: string) {
     const pointer = this.hostSelection(id);
     const checkpoint = pointer.hostScheduleCheckpoint;
     const digest = checkpoint?.toolErrorDigest;
     const idleHistory = checkpoint?.commands?.idleDenialHistory;
     const verified = checkpoint?.verifiedHistory;
-    const bound = digest !== undefined || idleHistory !== undefined || verified !== undefined;
+    const evidence = { id, generation: checkpoint?.generation, history: checkpoint?.history, commands: checkpoint?.commands, digest, verified };
     const policy = hostCheckpointPolicy(idleHistory, digest, verified);
     if (!this.agyHome || !checkpoint || checkpoint.policy !== policy
       || [digest, idleHistory].some(hash => hash !== undefined && (typeof hash !== 'string' || !/^[a-f0-9]{64}$/.test(hash)))
-      || verified !== undefined && !isAgyVerifiedHistory(verified)
-      || typeof pointer.hostGeneration !== 'string' || checkpoint.generation !== pointer.hostGeneration
-      || checkpoint.configuration !== this.checkpointConfiguration(bound ? { id, generation: checkpoint.generation,
-        history: checkpoint.history, commands: checkpoint.commands, digest, verified } : undefined)
-      || checkpoint.history !== agyHostScheduleHistory(this.agyHome, id)) {
+      || verified !== undefined && !isAgyVerifiedHistory(verified, true)
+      || typeof pointer.hostGeneration !== 'string' || checkpoint.generation !== pointer.hostGeneration) {
       throw new Error('Saved AGY ACP chat cannot safely resume: the clean host-timed checkpoint is missing or changed.');
+    }
+    if (Object.hasOwn(checkpoint, 'configurationVersion')) {
+      if (checkpoint.configurationVersion !== 2 || checkpoint.configuration !== this.checkpointConfiguration(evidence)) {
+        throw new Error('Saved AGY ACP chat cannot safely resume: the clean host-timed checkpoint is missing or changed.');
+      }
+    } else if (typeof checkpoint.configuration === 'string' && /^[a-f0-9]{64}$/.test(checkpoint.configuration)) {
+      if (!this.matchesLegacyConfiguration(checkpoint.configuration, evidence, recordedModel)) {
+        // An older hash does not identify which setting changed. Keep the slot unadmitted;
+        // a later slot can verify the full proof again when the prior model is known.
+        throw new AgyHostScheduleUnavailable('The original AGY session is present, but its legacy checkpoint configuration could not be verified.');
+      }
+    } else throw new Error('Saved AGY ACP chat cannot safely resume: the clean host-timed checkpoint is missing or changed.');
+    if (checkpoint.history !== agyHostScheduleHistory(this.agyHome, id)) {
+      throw new AgyCheckpointHistoryChanged('Saved AGY ACP chat cannot safely resume: the clean host-timed checkpoint is missing or changed.');
     }
     return pointer;
   }
-  checkHostScheduleSession(id: string): void {
+  private mainContextBinding(id: string, generation: string): string | undefined {
+    if (!this.agyHome || !this.threadId || this.delegationWorker) return;
+    const file = path.join(this.agyHome, '.gemini', 'antigravity-cli', 'conversations', id + '.db');
+    const stat = fs.lstatSync(file, { bigint: true, throwIfNoEntry: false });
+    if (!stat?.isFile() || !stat.ino || stat.nlink !== 1n || fs.realpathSync(file) !== file) return;
+    return createHash('sha256').update(JSON.stringify(['agy-main-context-v1', this.threadId, this.agyHome,
+      this.currentWorkingDirectory, this.agyCommand, this.autoApprove, id, generation, String(stat.dev), String(stat.ino)])).digest('hex');
+  }
+  private legacyMainContext?: { binding: string; history: string; pointer: ReturnType<AgyExecutor['manualSelection']> };
+  async prepareAgyHostSchedule(id: string, scheduleId: string, command?: string): Promise<void> {
+    this.legacyMainContext = undefined;
+    if (this.acp || !this.agyHome || !/^managed-[a-f0-9]{48}$/.test(scheduleId)) return;
+    this.assertHostScheduleOwner(id);
+    const selected = this.hostSelection(id);
+    if (Object.hasOwn(selected, 'hostScheduleCheckpoint') || Object.hasOwn(selected, 'mainContextBinding')) return;
+    if ((command ?? 'agy') !== this.agyCommand) return;
+    const pointer = this.manualSelection(id);
+    const binding = this.mainContextBinding(id, selected.hostGeneration);
+    if (!binding) return;
+    const history = agyHostScheduleHistory(this.agyHome, id);
+    try {
+      verifyAgyContextHistory(await readAgyScheduleTranscript(this.agyHome, id), scheduleId, id);
+    } catch { return; }
+    if (isDeepStrictEqual(pointer, this.manualSelection(id)) && history === agyHostScheduleHistory(this.agyHome, id)) {
+      this.legacyMainContext = { binding, history, pointer };
+    }
+  }
+  private pinnedContextCandidate(id: string, pointer: ReturnType<AgyExecutor['hostSelection']>): boolean {
+    return !Object.hasOwn(pointer, 'hostScheduleCheckpoint') || (!pointer.hostScheduleCheckpoint?.commands?.idleDenialHistory
+      && this.historyChangedOnBoundDatabase(id, pointer));
+  }
+  private pinnedContextSelection(id: string) {
+    const selection = this.manualSelection(id);
+    const binding = this.mainContextBinding(id, selection.pointer.hostGeneration);
+    if (!binding) throw new AgyManualResumeScheduleSkip('required');
+    if (binding !== selection.pointer.mainContextBinding && !(this.legacyMainContext?.binding === binding
+      && isDeepStrictEqual(selection, this.legacyMainContext.pointer)
+      && this.legacyMainContext.history === agyHostScheduleHistory(this.agyHome!, id))) throw new AgyManualResumeScheduleSkip('required');
+    return selection;
+  }
+  checkHostScheduleSession(id: string, recordedModel?: string, boundHostSchedule = false): void {
     this.assertHostScheduleOwner(id);
     const pointer = this.hostSelection(id);
     const mainGeneration = this.threadId && this.agyHome && pointer.retired === false
       && typeof pointer.hostGeneration === 'string' && (!this.hostGeneration || this.hostGeneration === pointer.hostGeneration)
       && /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(pointer.hostGeneration);
+    if (boundHostSchedule && (!this.acp || this.acp.exitedBetweenTurns && this.acp.sessionId === id) && mainGeneration
+      && this.pinnedContextCandidate(id, pointer) && (pointer.mainContextBinding || this.legacyMainContext) && this.ownedPointerCurrent()) {
+      this.pinnedContextSelection(id);
+      agyHostScheduleHistory(this.agyHome!, id);
+      return;
+    }
+    if (this.acp && pointer.mainContextBinding && pointer.mainContextBinding !== this.mainContextBinding(id, pointer.hostGeneration)) {
+      throw new Error('The original AGY conversation changed.');
+    }
     if (Object.hasOwn(pointer, 'manualResumeConsumedGeneration')) {
       if (mainGeneration && this.ownedPointerCurrent() && pointer.manualResumeConsumedGeneration === pointer.hostGeneration
         && !Object.hasOwn(pointer, 'hostScheduleCheckpoint')
@@ -236,7 +339,7 @@ export class AgyExecutor implements IExecutor {
       throw new AgyManualResumeScheduleSkip('required');
     }
     if (!this.acp) {
-      if (this.cleanHostSelection(id).hostScheduleCheckpoint.commands?.idleDenialHistory) {
+      if (this.cleanHostSelection(id, recordedModel).hostScheduleCheckpoint.commands?.idleDenialHistory) {
         throw new Error('AGY idle denial checkpoint permits ordinary chat only.');
       }
       return;
@@ -312,14 +415,23 @@ export class AgyExecutor implements IExecutor {
     if (this.scheduleOwner && this.scheduleOwner.sessionId !== this.conversationId) throw new Error(`AGY schedule owner does not match the original conversation. ${agyOwnershipReview}`);
     if (this.scheduleOwner && !this.scheduleOwner.retired && !(allowOwnedRetirement && this.acp?.canRetireForContextReset)) throw new Error(`AGY native notifications have unresolved ownership. ${agyOwnershipReview}`);
   }
+  private historyChangedOnBoundDatabase(id: string, pointer: ReturnType<AgyExecutor['hostSelection']>): boolean {
+    if (!pointer.mainContextBinding || pointer.mainContextBinding !== this.mainContextBinding(id, pointer.hostGeneration)) return false;
+    try { this.cleanHostSelection(id); }
+    catch (error) { return error instanceof AgyCheckpointHistoryChanged; }
+    return false;
+  }
   private manualSelection(id: string) {
     const pointer = this.hostSelection(id);
     if (!this.threadId || path.basename(this.threadId) !== this.threadId || isWorkerLaneExecutorId(this.threadId) || this.delegationWorker || this.legacy
-      || pointer.retired !== false || Object.hasOwn(pointer, 'hostScheduleCheckpoint')
+      || pointer.retired !== false || Object.hasOwn(pointer, 'hostScheduleCheckpoint') && !this.historyChangedOnBoundDatabase(id, pointer)
       || typeof pointer.hostGeneration !== 'string' || !/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(pointer.hostGeneration)
       || Object.hasOwn(pointer, 'manualResumeConsumedGeneration') && pointer.manualResumeConsumedGeneration !== pointer.hostGeneration
       || fs.lstatSync(this.sessionFilePath + '.worker-policy', { throwIfNoEntry: false })) {
       throw new Error('AGY recovery requires the original checkpoint-less main chat.');
+    }
+    if (Object.hasOwn(pointer, 'mainContextBinding') && pointer.mainContextBinding !== this.mainContextBinding(id, pointer.hostGeneration)) {
+      throw new Error('The selected AGY database or its execution configuration changed.');
     }
     const configRoot = path.join(fs.realpathSync(os.homedir()), '.remote-cli');
     if (fs.realpathSync(this.sessionFilePath) !== path.join(configRoot, 'agy-sessions', this.threadId + '.json')
@@ -370,7 +482,7 @@ export class AgyExecutor implements IExecutor {
     if (this.acp?.needsHumanContinuation) return true;
     if ((this.acp && !this.acp.exitedBetweenTurns) || this.resumeCurrent || !this.conversationId || this.legacy || this.delegationWorker) return false;
     const pointer = this.hostSelection(this.conversationId);
-    return !Object.hasOwn(pointer, 'hostScheduleCheckpoint');
+    return !Object.hasOwn(pointer, 'hostScheduleCheckpoint') || this.historyChangedOnBoundDatabase(this.conversationId, pointer);
   }
 
   /** Runs under the thread HOME lease. The device-wide gate also serializes different threads and resets. */
@@ -394,7 +506,7 @@ export class AgyExecutor implements IExecutor {
     } finally { gate.close(); }
   }
 
-  private async runtime(legacyNativeScheduling = false, manual?: { selection: ReturnType<AgyExecutor['manualSelection']>; history: string; source: AgyHumanConfirmation }): Promise<AgyAcpRuntime> {
+  private async runtime(legacyNativeScheduling = false, manual?: { selection: ReturnType<AgyExecutor['manualSelection']>; history: string; source: AgyHumanConfirmation }, recoverPinned = false): Promise<AgyAcpRuntime> {
     if (this.acp) return this.acp;
     this.applyPendingDelegationConnection();
     if (this.allocationUnconfirmed) throw new Error('AGY allocation reply was lost. Native ownership is unconfirmed; do not retry this worker or conversation automatically.');
@@ -419,24 +531,27 @@ export class AgyExecutor implements IExecutor {
       await verifyAgyDeletionTarget(assignment.target, false, false);
     }
     // A later clean turn does not remove older unfinished rows from the native history.
-    const recoverWorkerAssignment = !!target && this.workerProof?.policy === 'hook-denial-v2'
-      && this.workerProof.closed === true && !this.workerProof.interrupted
-      && (this.workerProof.settled === false || recoveredGeneration !== undefined)
+    const recoverWorkerAssignment = !!target && this.workerProof?.closed === true
+      && (this.workerProof.policy === 'hook-denial-v2' && !this.workerProof.interrupted && typeof this.workerProof.settled === 'boolean'
+        || this.workerProof.policy === 'worker-abort-v1' && !!this.workerProof.interrupted && this.workerProof.settled === true)
       && (this.workerProof.claim === undefined && recoveredGeneration === undefined
         || typeof this.workerProof.claim === 'string' && /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(this.workerProof.claim));
     let cleanGeneration: string | undefined;
     let savedCheckpoint: { commands?: AgyCommandCheckpoint; toolErrorDigest?: string; verifiedHistory?: AgyVerifiedHistory } | undefined;
+    const pinnedContext = recoverPinned && this.conversationId && this.pinnedContextCandidate(this.conversationId, this.hostSelection(this.conversationId))
+      ? this.pinnedContextSelection(this.conversationId) : undefined;
+    const pinnedHistory = pinnedContext ? agyHostScheduleHistory(this.agyHome!, this.conversationId!) : undefined;
     if (this.conversationId) {
       if (this.scheduleOwner) throw new Error('AGY saved chat cannot safely resume: native notifications remain unconfirmed. Use a new thread.');
       const proof = this.workerProof;
-      if (!manual && !this.delegationWorker && this.hostSelection(this.conversationId).hostScheduleCheckpoint) {
+      if (!manual && !pinnedContext && !this.delegationWorker && this.hostSelection(this.conversationId).hostScheduleCheckpoint) {
         const pointer = this.cleanHostSelection(this.conversationId);
         cleanGeneration = pointer.hostGeneration;
         savedCheckpoint = pointer.hostScheduleCheckpoint;
       }
-      if (!manual && !cleanGeneration && (!this.resumeCurrent || this.delegationWorker) && !(this.delegationWorker && proof?.sessionId === this.conversationId
+      if (!manual && !pinnedContext && !cleanGeneration && (!this.resumeCurrent || this.delegationWorker) && !(this.delegationWorker && proof?.sessionId === this.conversationId
         && (proof.policy === 'hook-denial-v2' && !proof.interrupted || proof.policy === 'worker-abort-v1' && !!proof.interrupted)
-        && (proof.settled === true && recoveredGeneration === undefined || recoverWorkerAssignment) && proof.closed === true)) {
+        && (recoverWorkerAssignment || !target && proof.settled === true && recoveredGeneration === undefined) && proof.closed === true)) {
         const guidance = this.delegationWorker ? 'Use the worker card Clear action or explicit /clear after task closeout.'
           : 'Send a fresh Feishu message to the original thread from an authenticated device. Use explicit /clear only to start fresh.';
         throw new Error(`Saved AGY ACP chat cannot safely resume: pending work is unconfirmed. ${guidance} Original history is retained.`);
@@ -458,7 +573,7 @@ export class AgyExecutor implements IExecutor {
     const original = this.conversationId;
     const firstSetup = this.resumeCurrent && original && this.unpromptedReconnect?.sessionId === original
       ? this.unpromptedReconnect : undefined;
-    const hostScheduleChat = !this.delegationWorker && (!!manual || !!cleanGeneration || !!firstSetup || !original
+    const hostScheduleChat = !this.delegationWorker && (!!manual || !!pinnedContext || !!cleanGeneration || !!firstSetup || !original
       && (!legacyNativeScheduling || this.delegationConnection?.groups?.includes('scheduling') === true));
     let priorHostHistories: Set<string> | undefined;
     // A controlled reconnect is single-use; a failed load cannot authorize retries.
@@ -468,6 +583,7 @@ export class AgyExecutor implements IExecutor {
     const interrupted = savedWorker?.interrupted;
     let binding: string | undefined;
     let workerDatabase: string | undefined;
+    let workerLoadStore: string | undefined;
     const databaseIdentity = (id: string): string | undefined => {
       const file = path.join(fs.realpathSync.native(this.agyHome!), '.gemini', 'antigravity-cli', 'conversations', id + '.db');
       const stat = fs.lstatSync(file, { bigint: true, throwIfNoEntry: false });
@@ -492,17 +608,20 @@ export class AgyExecutor implements IExecutor {
       sessionId: original ?? undefined, worker: this.delegationWorker,
       managedCoordinator: !!this.delegationConnection && this.delegationConnection.groups?.includes('delegation') !== false,
       hostScheduleChat, commandCheckpoint: savedCheckpoint?.commands, toolErrorDigest: savedCheckpoint?.toolErrorDigest,
-      verifiedHistory: savedCheckpoint?.verifiedHistory,
-      validatedChatLoad: !!cleanGeneration,
+      verifiedHistory: savedCheckpoint?.verifiedHistory ?? pinnedContext?.pointer.hostScheduleCheckpoint?.verifiedHistory,
+      validatedChatLoad: !!cleanGeneration || !!pinnedContext, recoverPinnedContext: !!pinnedContext,
       workerHistory: interrupted?.prefix,
       ...(recoverWorkerAssignment && { recoverWorkerAssignment: true }),
       claimWorkerLoad: original && this.delegationWorker ? () => {
         binding = this.workerBinding(original);
         workerDatabase = databaseIdentity(original);
         verifyAssignmentFiles();
+        // A manager-authorized assignment may observe a later passive append. Pin the
+        // current store through load admission, then let the runtime verify the saved prefix.
+        if (interrupted) workerLoadStore = agyHostScheduleHistory(this.agyHome!, original);
         if (!savedWorker || !savedWorker.closed || (!savedWorker.settled && !recoverWorkerAssignment) || !isDeepStrictEqual(this.readWorkerProof(), savedWorker)
           || interrupted && (!isWorkerLaneExecutorId(this.threadId!) || !isAgyVerifiedHistory(interrupted.prefix, true) || interrupted.binding !== binding
-            || interrupted.store !== agyHostScheduleHistory(this.agyHome!, original))) throw new Error('AGY worker continuation proof changed.');
+            || !/^[a-f0-9]{64}$/.test(interrupted.store) || !recoverWorkerAssignment && interrupted.store !== workerLoadStore)) throw new Error('AGY worker continuation proof changed.');
         this.agyAssignment = undefined;
         this.workerProof = { sessionId: original, policy: 'hook-denial-v2', settled: false, closed: false, claim: randomUUID(),
           ...(recoverWorkerAssignment && { recoveredGeneration: assignment!.generation }) };
@@ -510,7 +629,7 @@ export class AgyExecutor implements IExecutor {
       } : undefined,
       verifyWorkerLoad: original && this.delegationWorker ? () => {
         verifyWorkerBinding(original);
-        if (interrupted && interrupted.store !== agyHostScheduleHistory(this.agyHome!, original)) throw new Error('AGY worker history changed.');
+        if (interrupted && workerLoadStore !== agyHostScheduleHistory(this.agyHome!, original)) throw new Error('AGY worker history changed.');
       } : undefined,
       consumeManualConfirmation: manual ? () => this.consumeConfirmation(manual.source) : undefined,
       beforeManualLoad: manual && original ? () => {
@@ -521,21 +640,27 @@ export class AgyExecutor implements IExecutor {
         }
         // Claim this generation under the hook lease. Another waiting confirmation cannot reuse it.
         this.hostGeneration = randomUUID();
-        this.writeNativeState(this.sessionFilePath, { ...selection.pointer, hostGeneration: this.hostGeneration,
-          manualResumeConsumedGeneration: this.hostGeneration });
+        const pointer = { ...selection.pointer };
+        delete pointer.hostScheduleCheckpoint;
+        this.writeNativeState(this.sessionFilePath, { ...pointer, hostGeneration: this.hostGeneration,
+          manualResumeConsumedGeneration: this.hostGeneration, mainContextBinding: this.mainContextBinding(original, this.hostGeneration) });
         this.acpLeaseUnconfirmed = true;
         this.awaitingManualRecovery = false;
       } : undefined,
-      beforeSessionLoad: original && (cleanGeneration || firstSetup) ? () => {
-        const pointer = firstSetup ? this.hostSelection(original) : this.cleanHostSelection(original);
-        if (pointer.hostGeneration !== (firstSetup?.generation ?? cleanGeneration)
+      beforeSessionLoad: original && (cleanGeneration || firstSetup || pinnedContext) ? () => {
+        const pointer = firstSetup || pinnedContext ? this.hostSelection(original) : this.cleanHostSelection(original);
+        if (pinnedContext && (!isDeepStrictEqual(pinnedContext, this.pinnedContextSelection(original))
+          || pinnedHistory !== agyHostScheduleHistory(this.agyHome!, original))
+          || pointer.hostGeneration !== (firstSetup?.generation ?? cleanGeneration ?? pinnedContext?.pointer.hostGeneration)
           || cleanGeneration && !isDeepStrictEqual(pointer.hostScheduleCheckpoint, savedCheckpoint)
           || firstSetup && firstSetup.history !== agyHostScheduleHistory(this.agyHome!, original, true)) {
           throw new Error('AGY host-timed checkpoint was replaced.');
         }
         delete pointer.hostScheduleCheckpoint;
+        delete pointer.manualResumeConsumedGeneration;
         this.hostGeneration = randomUUID();
-        this.writeNativeState(this.sessionFilePath, { ...pointer, hostGeneration: this.hostGeneration });
+        this.writeNativeState(this.sessionFilePath, { ...pointer, hostGeneration: this.hostGeneration,
+          mainContextBinding: this.mainContextBinding(original, this.hostGeneration) });
         this.acpLeaseUnconfirmed = true;
         this.awaitingManualRecovery = false;
       } : undefined,
@@ -598,6 +723,14 @@ export class AgyExecutor implements IExecutor {
         }
       },
       beforePrompt: () => {
+        if (pinnedContext && original) this.verifyLiveMainSelection(original);
+        if (hostScheduleChat && this.hostGeneration && this.conversationId && this.ownedPointerCurrent()) {
+          const pointer = this.hostSelection(this.conversationId);
+          if (pointer.hostGeneration !== this.hostGeneration) throw new Error('AGY main conversation generation changed.');
+          const binding = this.mainContextBinding(this.conversationId, this.hostGeneration);
+          if (pointer.mainContextBinding && pointer.mainContextBinding !== binding) throw new Error('AGY main conversation database changed.');
+          if (binding && !pointer.mainContextBinding) this.writeNativeState(this.sessionFilePath, { ...pointer, mainContextBinding: binding });
+        }
         if (manual && original) {
           if (firstManualPrompt) {
             this.checkConfirmation(manual.source);
@@ -625,7 +758,6 @@ export class AgyExecutor implements IExecutor {
         if (prefix && (aborted || proof.settled)) {
           try {
             if (!isWorkerLaneExecutorId(this.threadId!) || !workerDatabase || databaseIdentity(proof.sessionId) !== workerDatabase) throw new Error('Original AGY worker database is unavailable.');
-            delete proof.recoveredGeneration;
             proof.policy = 'worker-abort-v1';
             proof.interrupted = { binding: binding!, store: agyHostScheduleHistory(this.agyHome!, proof.sessionId), prefix };
             proof.settled = true;
@@ -646,8 +778,9 @@ export class AgyExecutor implements IExecutor {
             delete pointer.manualResumeConsumedGeneration;
             this.writeNativeState(this.sessionFilePath, { ...pointer, hostScheduleCheckpoint: {
               policy: hostCheckpointPolicy(commands?.idleDenialHistory, toolErrorDigest, verifiedHistory), generation: this.hostGeneration,
-              configuration: this.checkpointConfiguration(toolErrorDigest || commands?.idleDenialHistory || verifiedHistory ? { id, generation: this.hostGeneration,
-                history: cleanHistory, commands, digest: toolErrorDigest, verified: verifiedHistory } : undefined),
+              configurationVersion: 2,
+              configuration: this.checkpointConfiguration({ id, generation: this.hostGeneration,
+                history: cleanHistory, commands, digest: toolErrorDigest, verified: verifiedHistory }),
               history: cleanHistory, commands, toolErrorDigest, verifiedHistory,
             } });
           } else if (unpromptedHistory && this.transitioning) {
@@ -896,11 +1029,20 @@ export class AgyExecutor implements IExecutor {
   async execute(prompt: string, options: ExecuteOptions = {}): Promise<ExecuteResult> {
     if (this.isBusy() || this.isDestroyed) throw new Error('AGY executor is busy or destroyed.');
     const pinned = options.hostScheduleSessionId;
-    if (pinned !== undefined) this.checkHostScheduleSession(pinned);
-    if (this.acp?.exitedBetweenTurns) throw new Error('AGY exited between turns. Send a fresh Feishu message to resume the original conversation.');
+    const recoverPinned = pinned !== undefined && !!options.beforeHostScheduleDispatch && !!options.resolvePrompt;
+    if (pinned !== undefined) this.checkHostScheduleSession(pinned, undefined, recoverPinned);
+    if (this.acp?.exitedBetweenTurns && !recoverPinned) throw new Error('AGY exited between turns. Send a fresh Feishu message to resume the original conversation.');
     this.isProcessing = true;
     try {
-      const runtime = await this.runtime();
+      if (this.acp?.exitedBetweenTurns && pinned !== undefined) {
+        const selected = this.pinnedContextSelection(pinned);
+        await this.acp.close();
+        if (!isDeepStrictEqual(selected, this.pinnedContextSelection(pinned))) throw new Error('The exited AGY selection changed during retirement.');
+        this.acp = undefined;
+        this.applyPendingDelegationConnection();
+        options.beforeHostScheduleDispatch?.();
+      }
+      const runtime = await this.runtime(false, undefined, recoverPinned);
       try { await runtime.start(); }
       catch (error) {
         if (runtime.allocationUnconfirmed) {
@@ -1047,7 +1189,7 @@ export class AgyExecutor implements IExecutor {
     if (!id || this.delegationWorker || this.legacy || this.resumeCurrent || this.acp && !this.acp.exitedBetweenTurns) return;
     if (!this.acp && this.ownedPointer && !this.awaitingManualRecovery) return;
     const pointer = this.hostSelection(id);
-    // Clean checkpoints bind the old model and can authorize pinned timers.
+    // Clean checkpoints may authorize bound timers; consuming them belongs to conversation recovery.
     // Only the authenticated recovery path can consume this deferred preference.
     if (Object.hasOwn(pointer, 'hostScheduleCheckpoint') || !pointer.hostGeneration) return;
     if (this.isBusy()) throw new Error('AGY is busy.');
