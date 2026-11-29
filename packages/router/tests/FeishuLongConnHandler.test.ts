@@ -12,6 +12,7 @@ import os from 'os';
 import path from 'path';
 import { outputFileEntryCard } from '../src/output/OutputFileCards';
 import { OutputTransfers } from '../src/output/OutputTransfers';
+import { RETIRED_MACHINE_COMMAND_MESSAGE } from '../src/feishu/RetiredCommands';
 
 // Mock dependencies
 vi.mock('../src/binding/BindingManager');
@@ -2458,17 +2459,69 @@ describe('FeishuLongConnHandler', () => {
   });
 
   describe('handleMessageEvent', () => {
-    it('rejects retired machine commands before logging or forwarding their arguments', async () => {
+    it.each([
+      '/PrOxY', '/MACHINE', '/MaChInEs', '/CONTAINERS', '/SeArCh',
+      '/VIEW', '/RePlAcE', '/RESTORE', '/Backups', '/CANCEL',
+    ])('rejects retired text command %s before logging, binding, or forwarding its arguments', async command => {
+      const sensitive = 'synthetic-sensitive-argument';
       const reply = vi.spyOn(handler as any, 'replyToMessage').mockResolvedValue(undefined);
       const route = vi.spyOn(handler as any, 'handleCommand');
-      const log = vi.spyOn(console, 'log').mockImplementation(() => {});
-      try {
-        await (handler as any).handleMessageEvent({ sender: { sender_id: { open_id: 'owner' } },
-          message: { message_id: 'retired', message_type: 'text', content: JSON.stringify({ text: '/proxy set obsolete-argument' }) } });
-        expect(reply).toHaveBeenCalledWith('retired', expect.stringContaining('direct SSH destination'));
-        expect(route).not.toHaveBeenCalled();
-        expect(JSON.stringify(log.mock.calls)).not.toContain('obsolete-argument');
-      } finally { log.mockRestore(); }
+      const regular = vi.spyOn(handler as any, 'handleRegularCommand');
+
+      await (handler as any).handleMessageEvent({ sender: { sender_id: { open_id: 'owner' } },
+        message: { message_id: 'retired', message_type: 'text',
+          content: JSON.stringify({ text: command + ' ' + sensitive }) } });
+
+      expect(reply).toHaveBeenCalledWith('retired', RETIRED_MACHINE_COMMAND_MESSAGE);
+      expect(route).not.toHaveBeenCalled();
+      expect(regular).not.toHaveBeenCalled();
+      expect(mockBindingManager.getUserBinding).not.toHaveBeenCalled();
+      expect(mockBindingManager.getActiveDevice).not.toHaveBeenCalled();
+      expect(mockConnectionHub.sendToDevice).not.toHaveBeenCalled();
+      const output = [console.log, console.info, console.warn, console.error].flatMap(log => vi.mocked(log).mock.calls);
+      expect(JSON.stringify([...output, ...reply.mock.calls])).not.toContain(sensitive);
+    });
+
+    it('refuses retired commands at direct command, slash, and regular dispatch layers', async () => {
+      const sensitive = 'synthetic-sensitive-argument';
+      const reply = vi.spyOn(handler as any, 'replyToMessage').mockResolvedValue(undefined);
+
+      await (handler as any).handleCommand('owner', 'direct-command', '/cancel ' + sensitive);
+      await (handler as any).handleSlashCommandPassthrough('owner', 'direct-slash', '/restore ' + sensitive, '/restore');
+      await (handler as any).handleRegularCommand('owner', 'direct-regular', '/replace ' + sensitive);
+
+      expect(reply.mock.calls).toEqual([
+        ['direct-command', RETIRED_MACHINE_COMMAND_MESSAGE],
+        ['direct-slash', RETIRED_MACHINE_COMMAND_MESSAGE],
+        ['direct-regular', RETIRED_MACHINE_COMMAND_MESSAGE],
+      ]);
+      expect(mockBindingManager.getUserBinding).not.toHaveBeenCalled();
+      expect(mockBindingManager.getActiveDevice).not.toHaveBeenCalled();
+      expect(mockConnectionHub.sendToDevice).not.toHaveBeenCalled();
+      const output = [console.log, console.info, console.warn, console.error].flatMap(log => vi.mocked(log).mock.calls);
+      expect(JSON.stringify([...output, ...reply.mock.calls])).not.toContain(sensitive);
+    });
+
+    it('refuses a stale interactive machine menu action without exposing its arguments', async () => {
+      const sensitive = 'synthetic-sensitive-argument';
+      (handler as any).commandMenus.set('stale-menu', {
+        openId: 'owner', expires: Date.now() + 60_000, topLevel: false, deviceEpochs: new Map(),
+        menu: { click: async (_action: unknown, _form: unknown, _update: unknown, execute: (command: string) => Promise<void>) => {
+          await execute('/SeArCh ' + sensitive);
+        } },
+      });
+
+      const result = await handler.handleCardAction({ operator: { open_id: 'owner' }, context: { open_message_id: 'stale-menu' },
+        action: { value: { action: 'command_menu', rev: 0, op: 'run' }, form_value: { pattern: sensitive } } });
+
+      expect(result).toEqual({ toast: { type: 'error', content: RETIRED_MACHINE_COMMAND_MESSAGE } });
+      expect(JSON.stringify(result)).not.toContain(sensitive);
+      expect(mockBindingManager.getUserBinding).not.toHaveBeenCalled();
+      expect(mockBindingManager.getActiveDevice).not.toHaveBeenCalled();
+      expect(mockConnectionHub.isDeviceOnline).not.toHaveBeenCalled();
+      expect(mockConnectionHub.sendToDevice).not.toHaveBeenCalled();
+      const output = [console.log, console.info, console.warn, console.error].flatMap(log => vi.mocked(log).mock.calls);
+      expect(JSON.stringify(output)).not.toContain(sensitive);
     });
 
     it('uploads generated images for card rendering', async () => {
@@ -2734,6 +2787,22 @@ describe('FeishuLongConnHandler', () => {
       const spy = vi.spyOn(handler as any, 'handleSlashCommandPassthrough').mockResolvedValue(undefined);
       await (handler as any).handleCommand('ou_123', 'msg_1', '/unknown arg1');
       expect(spy).toHaveBeenCalledWith('ou_123', 'msg_1', '/unknown arg1', '/unknown', undefined, undefined, undefined, false);
+    });
+
+    it.each([
+      ['/abort', '/abort'],
+      ['/ABORT', '/abort'],
+      ['/machine-learning', '/machine-learning'],
+      ['/containers-status', '/containers-status'],
+      ['/schedule cancel synthetic-schedule', '/schedule'],
+    ])('preserves non-retired command %s', async (content, command) => {
+      const pass = vi.spyOn(handler as any, 'handleSlashCommandPassthrough').mockResolvedValue(undefined);
+      const reply = vi.spyOn(handler as any, 'replyToMessage').mockResolvedValue(undefined);
+
+      await (handler as any).handleCommand('owner', 'active-command', content);
+
+      expect(pass).toHaveBeenCalledWith('owner', 'active-command', content, command, undefined, undefined, undefined, false);
+      expect(reply).not.toHaveBeenCalled();
     });
   });
 

@@ -23,6 +23,7 @@ import type { SelectionFence } from '../binding/ThreadSelectionManager';
 import type { WorkerContextCards } from './WorkerContextCards';
 import type { SettingsCards } from './SettingsCards';
 import { CommandMenu, commandMenuHeader } from './CommandMenu';
+import { isRetiredMachineCommand, RETIRED_MACHINE_COMMAND_MESSAGE } from './RetiredCommands';
 import { CARD_TABLE_LIMIT, countCardTables, isCardMarkdownParseError, isCardTableLimitError, limitCardTables, plainTextCard, prepareTableElements } from '../utils/CardTables';
 
 /**
@@ -295,8 +296,8 @@ export class FeishuLongConnHandler {
       // Abort must remain responsive while file admission/download is pending.
       const commandText = this.parseMessageContent(message).trim();
       // Reject old client commands before preview logging or backend passthrough.
-      if (/^\/proxy(?:\s|$)/i.test(commandText)) {
-        await this.replyToMessage(messageId, 'Machine proxy settings were removed. Use /machine add with a direct SSH destination.');
+      if (isRetiredMachineCommand(commandText)) {
+        await this.replyToMessage(messageId, RETIRED_MACHINE_COMMAND_MESSAGE);
         return;
       }
       if (commandText !== '/abort') await this.fileAdmissions.get(openId)?.catch(() => {});
@@ -436,6 +437,10 @@ export class FeishuLongConnHandler {
    */
   private async handleCommand(openId: string, messageId: string, content: string, threadId?: string, threadName?: string,
     sourceDeviceId?: string, useActiveThread = false): Promise<void> {
+    if (isRetiredMachineCommand(content)) {
+      await this.replyToMessage(messageId, RETIRED_MACHINE_COMMAND_MESSAGE);
+      return;
+    }
     const parts = content.trim().split(/\s+/);
     const command = parts[0].toLowerCase();
 
@@ -501,6 +506,7 @@ export class FeishuLongConnHandler {
       if (fromMenu) return message;
       await this.replyToMessage(messageId, message);
     };
+    if (isRetiredMachineCommand(content)) return fail(RETIRED_MACHINE_COMMAND_MESSAGE);
     try {
       // Find user binding
       const binding = await this.bindingManager.getUserBinding(openId);
@@ -936,6 +942,7 @@ export class FeishuLongConnHandler {
         data: { content: JSON.stringify({ schema: '2.0', header: commandMenuHeader, body: { elements } }) } });
       if (result.code) throw new Error('Menu update failed.');
     }, async content => {
+      if (isRetiredMachineCommand(content)) throw new Error(RETIRED_MACHINE_COMMAND_MESSAGE);
       const [command, operation, target] = content.split(/\s+/);
       validate();
       if (command === '/device' && (operation === 'switch' || operation === 'unbind')) {
@@ -1021,6 +1028,10 @@ Examples:
    * Handle regular command (non-slash commands)
    */
   private async handleRegularCommand(openId: string, messageId: string, content: string, threadId?: string, pendingNewThread = false, threadName?: string, attachments?: Attachment[], fileReference?: { id: string; deviceId: string }, sourceDeviceId?: string, useActiveThread = false, selectionIntent?: SelectionFence, human?: { createdAt: number; parentId?: string }): Promise<void> {
+    if (isRetiredMachineCommand(content)) {
+      await this.replyToMessage(messageId, RETIRED_MACHINE_COMMAND_MESSAGE);
+      return;
+    }
     let unsent: { commandId: string; cardId: string | null } | undefined;
     try {
       // Find user binding

@@ -687,7 +687,7 @@ export class DelegationManager {
           });
           task.lane = acquired.lane;
           task.workspacePreparationStarted = false;
-          task.preserveUnstartedLane = Boolean(source && acquired.reused);
+          task.preserveUnstartedLane = Boolean(acquired.reused && (source || backend === 'agy' && acquired.lane.nativeSession));
           if (task.settled || task.quarantineWorkspace) {
             // Setup can finish after its deadline, but must never start a late
             // worker or leave that acquisition resumable.
@@ -715,11 +715,18 @@ export class DelegationManager {
           const workerGuard = task.workspace ? new DirectoryGuard([...this.guard.getAllowedDirectories(), executionCwd]) : this.guard;
           // Invalidate inherited exit evidence before the factory can launch
           // any native process, including a constructor that later throws.
-          await this.laneStore.markRunning(task.lane.id);
+          // Older shared-directory lanes only recorded transport shutdown. Their existing
+          // clean-session path remains available without granting historical recovery.
+          const sharedExitRecorded = task.lane.nativeGroupExitGeneration === task.lane.contextGeneration
+            && task.lane.nativeGroupExitGeneration !== undefined && !task.lane.nativeHistoryExitUnconfirmed;
+          const agyAssignment = backend === 'agy' && task.lane.nativeSession && (source || sharedExitRecorded)
+            ? await this.laneStore.claimAgyAssignment(task.lane.id, task.lane.contextGeneration ?? 0) : undefined;
+          if (!agyAssignment) await this.laneStore.markRunning(task.lane.id);
           assertStartable();
           worker = this.factory(workerGuard, configuration, executionCwd, task.lane.executorThreadId,
             resolveThreadModel(parent.thread, configuration), parent.thread.efforts?.[backend],
             { lifecycleHooks: false, delegationWorker: true,
+              ...(agyAssignment && { agyAssignment }),
               ...(backend === 'agy' && task.workspace?.disposalPolicy === 1 && { disposableWorkerCheckout: task.workspace.directory }),
               ...(parent.thread.speeds?.[backend] !== undefined ? { speed: parent.thread.speeds[backend] } : {}) });
           task.executor = worker;

@@ -3120,6 +3120,96 @@ describe('AGY production fresh-session entry (synthetic native records)', () => 
     expect((await runtime.execute('new task', {})).success).toBe(true);
     expect(last().prompts).toEqual(['new task']);
   });
+  describe('recovered worker assignment', () => {
+    const session = 'synthetic-recovered';
+    /** An exited worker transcript with unsettled native work and no final terminal. */
+    function unsettledHistory(kind: 'running' | 'denied kill' | 'missing terminal'): TranscriptRecord[] {
+      const rows: Omit<TranscriptRecord, 'step_index'>[] = [
+        { source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', content: 'Earlier objective' },
+        { source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', content: '', tool_calls: [{ name: 'run_command', args: { CommandLine: 'sleep 9' } }] },
+        { source: 'MODEL', type: 'GENERIC', status: 'RUNNING', content: `Tool is running as a background task with task id: ${session}/task-2\nTask Description: Fixture\nTask logs are available at: file:///fixture` },
+      ];
+      if (kind === 'denied kill') rows.push(
+        { source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', content: '', tool_calls: [{ name: 'manage_task', args: { Action: 'kill', TaskId: `${session}/task-2` } }] },
+        { source: 'MODEL', type: 'GENERIC', status: 'ERROR', content: 'Encountered error in step execution: tool call denied by pre-tool hook: synthetic' });
+      if (kind === 'missing terminal') rows.push(
+        { source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', content: '', tool_calls: [{ name: 'read_file', args: { AbsolutePath: 'fixture' } }] });
+      return rows.map((row, step_index) => ({ step_index, ...row }));
+    }
+    async function recovered(history: TranscriptRecord[]) {
+      native.sessionId = session;
+      native.loadedRows = structuredClone(history);
+      const file = transcriptPath(home, session);
+      await fs.mkdir(path.dirname(file), { recursive: true });
+      await fs.writeFile(file, history.map(row => JSON.stringify(row)).join('\n'));
+      const settledPrompt = vi.fn(), workerClosed = vi.fn();
+      const created = initialRuntime({ worker: true, sessionId: session, recoverWorkerAssignment: true, settledPrompt, workerClosed });
+      return { ...created, settledPrompt, workerClosed, file };
+    }
+
+    it.each(['running', 'denied kill', 'missing terminal'] as const)(
+      'loads the identical session with %s history as inert context and runs repeated new objectives', async kind => {
+        const history = unsettledHistory(kind);
+        const { runtime, settledPrompt, workerClosed, file } = await recovered(history);
+        await runtime.start();
+        expect(last().session).toBe(session);
+        expect(last().token).toBeUndefined(); // loaded, never newly allocated
+        expect(last().prompts).toEqual([]); // loading sends nothing
+        expect(runtime.reusable).toBe(true);
+        expect((await runtime.execute('new objective', {})).success).toBe(true);
+        expect((await runtime.execute('second objective', {})).success).toBe(true);
+        expect(last().prompts).toEqual(['new objective', 'second objective']);
+        expect(settledPrompt).toHaveBeenLastCalledWith(true);
+        // Historical receipts never become live command ownership or management authority.
+        await expect(runtime.withOperation('op', () => true, async () => undefined, false)).rejects.toThrow('loaded sessions');
+        expect(native.clients).toHaveLength(1);
+        // The saved prefix is unchanged; the next closed assignment carries its own boundary.
+        await fs.writeFile(file, last().rows.map((row: TranscriptRecord) => JSON.stringify(row)).join('\n'));
+        native.confirmTranscript.mockResolvedValue(true);
+        await runtime.close();
+        expect(workerClosed).toHaveBeenCalledWith(expect.objectContaining({ count: last().rows.length }), false);
+
+        // A later assignment loads the grown transcript again without a permanent fence.
+        const next = await recovered(structuredClone(last().rows));
+        expect((await next.runtime.execute('third objective', {})).success).toBe(true);
+        expect(last().prompts).toEqual(['third objective']);
+      });
+
+    it('rejects native work that starts during load before any assignment is dispatched', async () => {
+      const { runtime } = await recovered(unsettledHistory('denied kill'));
+      await runtime.start();
+      const client = last();
+      expect(client.hook('PreInvocation', { initialNumSteps: client.cursor })).toEqual({ terminationBehavior: 'terminate' });
+      expect(client.hook('PreToolUse', { stepIdx: client.cursor, toolCall: { id: 'late', name: 'run_command', args: {} } }))
+        .toEqual({ decision: 'deny', reason: 'AGY worker has no active assignment.' });
+      expect(runtime.blocked).toContain('outside its assigned objective');
+      expect(runtime.reusable).toBe(false);
+      await expect(runtime.execute('new objective', {})).rejects.toThrow();
+      expect(client.prompts).toEqual([]);
+    });
+
+    it('still fences a live failure inside the new assignment', async () => {
+      const { runtime } = await recovered(unsettledHistory('running'));
+      await runtime.start();
+      const client = last();
+      client.prompt = async (_id: string, blocks: any[]) => {
+        client.prompts.push(blocks[0].text);
+        client.hook('SessionStart'); client.hook('PreInvocation', { initialNumSteps: client.cursor });
+        manageCommand(client, { Action: 'list' });
+        client.finish(); return { stopReason: 'end_turn' };
+      };
+      await runtime.execute('new objective', {}).catch(() => undefined);
+      expect(runtime.reusable).toBe(false);
+    });
+
+    it('rejects a changed saved prefix when a verified abort boundary is also supplied', async () => {
+      const history = unsettledHistory('running');
+      const { runtime } = await recovered(history);
+      (runtime as any).options.workerHistory = { count: history.length, lastStep: history.length - 1, digest: '0'.repeat(64) };
+      await expect(runtime.start()).rejects.toThrow();
+      expect(native.clients.at(-1)?.prompts ?? []).toEqual([]);
+    });
+  });
   it('serializes confirmed mode controls with prompts and schedule admission', async () => {
     const { runtime } = initialRuntime(); await runtime.start();
     let release!: () => void; native.settingWait = new Promise(resolve => { release = resolve; });

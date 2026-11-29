@@ -16,7 +16,6 @@
 - 📝 **代码变更易读**：编辑操作会在原有进度卡片中显示可折叠、按行处理的 diff 预览
 - 🤖 **多后端支持**：支持 Claude Code（默认）、AGY CLI（Antigravity）、Codex CLI（OpenAI）、OpenCode CLI、Kimi Code CLI、ZCode 和 Pi，可随时切换
 - 🧵 **多会话管理**：支持创建多个独立的会话线程（Threads），并行处理不同任务。支持通过飞书卡片按钮快速切换和创建新线程。
-- 🖥️ **远程机器管理**：支持通过 SSH 直接在飞书中控制远程服务器或 Docker 容器。支持 `/search`、`/view`、`/replace` 等远程文件操作。
 - ⚡ **持久进程**：通过 stdio 双向流保持 AI 进程长期运行，极大提升响应速度
 - 📂 **工作目录控制**：会话只能选择明确加入白名单的本地工作目录
 - 🚀 **简单 setup**：一键安装和初始化，支持后台守护进程模式 (`-d`)
@@ -640,28 +639,21 @@ use existing approval cards or text replies.
 When AGY asks a native question in a foreground turn, reply in the same thread.
 The answer resumes the active conversation, and the original turn completes
 when AGY confirms its result. Use `/abort` to stop waiting for a reply.
-Cancellation uses ACP cancel; completed tool effects remain, and an unconfirmed
-terminal prevents continuation. Native Stop errors take precedence over ACP end_turn.
+Cancellation uses ACP cancel. Completed tool effects remain, and an unconfirmed
+terminal blocks further prompts on that live host. Native Stop errors take precedence over ACP end_turn.
 Explicit compaction remains summarize-then-reset, not native session compaction.
 Informational commands remain bounded native CLI helpers, never slash text sent to
 inference. Images are forwarded as ACP content; model support remains native-dependent.
 
-New workers persist their native creation receipt before their first prompt. Reuse
-after normal completion requires matching worker provenance, observed terminal evidence
-and confirmed exit of the previous process group. A requested tool denial permanently
-fences worker reuse and controlled reconnect, even if native later reports DONE and a successful Stop. Observed
-background-task creation receipts also fence reuse regardless of DONE status or
-hook coverage. During its current assignment, a worker can continue after its own
-foreground shell command yields to the background and AGY reports a matching exit.
-After an explicit abort, the next assignment on the same lane can load the
-original AGY conversation once the CLI confirms the previous process group
-has exited and verifies the interrupted history.
-It receives the new objective with the earlier conversation as context. The
-cancelled assignment stays cancelled and its commands are not replayed.
-Previous continuity receipts without evidence of a clean turn or verified
-interruption require explicit clear. Hook failures
-can fail open: completely missing hook and transcript evidence remains a native
-limit, not proof that arbitrary saved queues are empty. Nonforeground permission
+A new assignment on a reused AGY worker lane can load the same native
+conversation after an interrupted task. Remote CLI verifies the identity of
+the saved conversation and the exit of the previous managed process group.
+The old shell result may still be missing even when both checks pass.
+The new assignment receives the earlier conversation as context and starts
+with its own objective. The old assignment keeps its recorded outcome.
+A missing terminal receipt or a denied tool in that history does not require
+the user to clear the worker. Commands and permissions from the previous
+assignment are not replayed or carried forward. Nonforeground permission
 requests are denied; only the current foreground turn uses approval cards/text.
 No automatic native schedule recovery, replay, checkpoint restoration or exit-time model
 handoff is used.
@@ -2117,23 +2109,6 @@ Backend availability uses colored status badges: blue for the coordinator, green
 
 Cards remain bound to their original user, device, thread and settings revision, even after switching the active chat thread. Busy work, stale context, expired cards and mismatched retries cannot change settings. Model and effort choices are shown together whenever the complete card fits its recursive node and serialized-byte budgets; only oversized catalogs use capacity-based pagination. Headers, backend groups, navigation, notices and pending/retry controls are included in those checks. Native current/default and configured values are distinguished. Metadata previews use separate temporary identities with the real thread's effective sandbox policy, never model-generated menus. Cross-backend previews from a restricted coordinator are unavailable. Pi and ZCode are not auto-installed; unavailable executables or catalogs keep disabled/unavailable states. Older peers retain text lists, and `/backend <index>` still changes all threads while `/backend <index> @` changes only the current thread.
 
-### 远程机器管理（Machine）
-
-通过 CLI 设备上的 SSH 管理远程服务器和 Docker 容器。
-
-| 命令 | 说明 |
-|---------|-------------|
-| `/machines` | 列出已配置的所有远程机器 |
-| `/machine add <id> <user> [password] [--destination <host-or-alias>] [--port N]` | 添加或更新 SSH 目标 |
-| `/containers <ID>`| 列出指定机器上的 Docker 容器 |
-| `/search <ID> <路径>`| 在远程机器/容器中搜索文件 |
-| `/view <ID> <路径>` | 查看远程文件内容 |
-| `/replace <ID> <路径>`| 替换远程文件（自动备份） |
-| `/backups <ID>` | 查看文件备份记录 |
-| `/restore <ID>` | 从备份恢复文件 |
-
-连接目标默认为机器 ID。使用 SSH 配置别名时，沿用 SSH 配置中的端口，也可通过 `--port` 指定端口。用 `/machine show <id>` 查看配置，用 `/machine remove <id>` 删除。如果旧记录提示需要指定目标，请先核实主机或别名，再用相同 ID 重新执行 `/machine add`。
-
 ### AI CLI 命令透传
 
 remote-cli 自身不处理的斜杠命令会转发给当前 AI 后端，各后端支持程度不同：
@@ -2441,9 +2416,7 @@ MIT 许可证 - 详见 [LICENSE](LICENSE) 文件。
       "autoApprove": true,
       "command": "agy"
     }
-  },
-  "machines": {},
-  "remote": {}
+  }
 }
 ```
 

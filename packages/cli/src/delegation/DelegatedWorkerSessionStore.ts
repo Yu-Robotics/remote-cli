@@ -1,3 +1,4 @@
+import type { AgyDeletionTarget } from './AgySessionDeletion';
 import { randomUUID } from 'crypto';
 import fs from 'fs/promises';
 import os from 'os';
@@ -12,6 +13,10 @@ import { validNativeTarget, validDeletionPreparation, type NativeSessionDeletion
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const STATES = new Set<DelegatedWorkerLaneState>(['preparing', 'running', 'ready', 'dirty']);
+
+// Native startup consumes inherited process-exit and prompt-initialization evidence.
+const runningAssignment = { state: 'running' as const, shutdownConfirmedGeneration: undefined,
+  nativeGroupExitGeneration: undefined, initializedPrompt: undefined };
 
 /** A persisted, isolated worker conversation owned by delegation rather than a direct thread. */
 export type DelegatedWorkerLaneState = 'preparing' | 'running' | 'ready' | 'dirty';
@@ -66,6 +71,12 @@ export interface DelegatedWorkerLaneIdentity {
 export interface DelegatedWorkerLaneAcquireResult {
   lane: DelegatedWorkerLane;
   reused: boolean;
+}
+
+/** In-memory authority for one manager-owned acquisition after the previous group exited. */
+export interface AgyWorkerAssignment {
+  target: AgyDeletionTarget;
+  generation: number;
 }
 
 /**
@@ -291,8 +302,27 @@ export class DelegatedWorkerSessionStore {
     // The caller retains the acquired snapshot for prompt selection. Withhold
     // durable initialization until restoration/dispatch confirms that context;
     // a failed fresh session can otherwise reuse an old native ID and marker.
-    return this.transition(id, 'running', { shutdownConfirmedGeneration: undefined,
-      nativeGroupExitGeneration: undefined, initializedPrompt: undefined });
+    return this.transition(id, 'running', runningAssignment);
+  }
+
+  /** Consume the inherited exit proof before the factory can launch a replacement process. */
+  async claimAgyAssignment(id: string, generation: number): Promise<AgyWorkerAssignment> {
+    await this.initialize();
+    return this.mutate(async () => {
+      this.assertCompleteInventory();
+      const lane = this.lanes.get(id);
+      const target = lane?.nativeSession;
+      if (!lane || lane.backend !== 'agy' || lane.state !== 'preparing' || generation < 1
+        || lane.contextGeneration !== generation || lane.nativeGroupExitGeneration !== generation
+        || lane.nativeSessionConflict || lane.nativeHistoryExitUnconfirmed || lane.nativeMaintenanceExitUnconfirmed
+        || lane.nativeDeleteRequested || lane.contextRetired || lane.contextResetPending || lane.workspaceDiscarded
+        || target?.backend !== 'agy' || target.executorThreadId !== lane.executorThreadId
+        || !await this.isNativeIdentityExclusive(id, target)) {
+        throw new Error('AGY worker assignment ownership or prior process-group exit is unconfirmed.');
+      }
+      await this.writeAndRemember({ ...lane, ...runningAssignment, updatedAt: Date.now() });
+      return { target: structuredClone(target), generation };
+    });
   }
 
   async markPromptInitialized(id: string, sessionId: string, workspaceKind: 'git' | 'shared'): Promise<void> {

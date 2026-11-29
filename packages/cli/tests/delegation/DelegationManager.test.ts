@@ -4,6 +4,7 @@ import os from 'os';
 import path from 'path';
 import { DELEGATION_LIMITS, DELEGATION_TEXT_PROGRESS, DelegationManager, type DelegationParent } from '../../src/delegation/DelegationManager';
 import { BackendRegistry, type BackendAvailability } from '../../src/delegation/BackendRegistry';
+import { captureAgyDeletionTarget } from '../../src/delegation/AgySessionDeletion';
 import { DelegationStore } from '../../src/delegation/DelegationStore';
 import { DelegatedWorkerSessionStore } from '../../src/delegation/DelegatedWorkerSessionStore';
 import type { WorkspaceArtifactSummary } from '../../src/delegation/DelegatedWorkspaceManager';
@@ -352,6 +353,36 @@ describe('managed agent delegation', () => {
     expect(parent.onToolResult).toHaveBeenCalledTimes(1);
     const record = JSON.parse(fs.readFileSync(path.join(home, '.remote-cli', 'delegation', `${started.taskId}.json`), 'utf8'));
     expect(record).toMatchObject({ threadId: 'owner', parentMessageId: 'message-1', state: 'succeeded' });
+  });
+
+  it.each([true, false])('passes same-lane AGY recovery authority only after a confirmed shared group exit (%s)', async confirmed => {
+    if (!confirmed) vi.mocked(worker.waitForManagedProcessGroupExit!).mockRejectedValue(new Error('Synthetic unconfirmed exit'));
+    const sessionId = 'eeeeeeee-1111-4111-8111-111111111111';
+    worker.observeNativeSessionCreation = vi.fn();
+    vi.mocked(worker.execute).mockImplementationOnce(async () => {
+      const executorThreadId = factory.mock.calls[0][3];
+      const config = path.join(home, '.remote-cli');
+      const pointers = path.join(config, 'agy-sessions');
+      const histories = path.join(config, 'agy-homes', executorThreadId, '.gemini', 'antigravity-cli', 'conversations');
+      for (const directory of [pointers, histories]) fs.mkdirSync(directory, { recursive: true });
+      fs.writeFileSync(path.join(pointers, executorThreadId + '.json'), JSON.stringify({ id: sessionId }));
+      fs.writeFileSync(path.join(histories, sessionId + '.db'), 'synthetic database');
+      const target = await captureAgyDeletionTarget({ sessionId, executorThreadId, home, cwd: home, command: 'agy' });
+      await vi.mocked(worker.observeNativeSessionCreation!).mock.calls[0][0](target);
+      return { success: false, error: 'Synthetic prior task failure' };
+    });
+    const scope = manager.begin(parent);
+    try {
+      for (const [index, state] of ['failed', 'succeeded', 'succeeded'].entries()) {
+        const task: any = await scope.invoke('remote_cli_delegate', { backend: 'agy', objective: 'Objective ' + index }, 'start-' + index);
+        await expect(scope.invoke('remote_cli_result', { taskId: task.taskId }, 'result-' + index)).resolves.toMatchObject({ state });
+        expect(factory).toHaveBeenCalledTimes(index + 1);
+        const [, , , lane, , , options] = factory.mock.calls[index];
+        expect(lane).toBe(factory.mock.calls[0][3]);
+        if (index === 0 || !confirmed) expect(options.agyAssignment).toBeUndefined();
+        else expect(options.agyAssignment).toMatchObject({ generation: index, target: { executorThreadId: lane, sessionId } });
+      }
+    } finally { await scope.close(); }
   });
 
   it.each(['priority', null])('inherits the worker backend speed (%s) without changing coordinator preferences or native lanes', async speed => {

@@ -3,7 +3,6 @@ import fs from 'fs/promises';
 import path from 'path';
 import os from 'os';
 import { Config, DEFAULT_CONFIG } from '../types/config';
-import type { MachineConfig } from '../machines/types';
 import { DamagedCatalog, readCatalog, withCatalogLock, writeCatalog } from './CatalogFile';
 
 /**
@@ -60,22 +59,17 @@ export class ConfigManager {
     const migration = ConfigManager.migrateDeprecatedExecutorConfig(raw);
     const config = ConfigManager.mergeWithDefaults(migration.config);
     if (!ConfigManager.isValidConfig(config)) throw new DamagedCatalog('Invalid configuration.');
-    const removed = ConfigManager.stripMachineRouting(config);
+    const removed = ConfigManager.removeRetiredMachineSettings(config);
     return { ...migration, config, changed: migration.changed || removed };
   }
 
-  private static stripMachineRouting(config: Config): boolean {
-    const legacy = config as Config & { remote?: Record<string, unknown> };
+  private static removeRetiredMachineSettings(config: Config): boolean {
+    const legacy = config as Config & { machines?: unknown; remote?: Record<string, unknown> };
+    const hadMachines = Object.hasOwn(legacy, 'machines');
+    delete legacy.machines;
     const remote = legacy.remote;
-    if (!remote || typeof remote !== 'object') return false;
-    if (!Object.hasOwn(remote, 'proxy') && !Object.hasOwn(remote, 'hostSuffix')) return false;
-    // Only an explicit direct configuration established the ID itself as the old host.
-    const wasDirect = remote.hostSuffix === '' && !Object.hasOwn(remote, 'proxy');
-    for (const [id, machine] of Object.entries(config.machines ?? {})) {
-      if (!machine || typeof machine !== 'object' || typeof machine.user !== 'string') continue;
-      if (wasDirect) machine.destination = id;
-      else delete machine.destination;
-    }
+    if (!remote || typeof remote !== 'object'
+      || (!Object.hasOwn(remote, 'proxy') && !Object.hasOwn(remote, 'hostSuffix'))) return hadMachines;
     delete remote.proxy;
     delete remote.hostSuffix;
     if (Object.keys(remote).length === 0) delete legacy.remote;
@@ -212,11 +206,11 @@ export class ConfigManager {
       try { current = ConfigManager.parse(content).config; }
       catch { throw new Error('Invalid configuration; shared-symlink policy was not overwritten.'); }
       const next = update(current);
-      ConfigManager.stripMachineRouting(next);
+      ConfigManager.removeRetiredMachineSettings(next);
       await writeCatalog(this.configFile, JSON.stringify(next, null, 2));
       // An unrelated write must not hot-switch an active client's identity or policy.
       this.config = update(this.getConfig());
-      ConfigManager.stripMachineRouting(this.config);
+      ConfigManager.removeRetiredMachineSettings(this.config);
     });
   }
 
@@ -376,6 +370,9 @@ export class ConfigManager {
       throw new Error('ConfigManager not properly initialized. Use ConfigManager.initialize()');
     }
 
+    if (/^(?:machines|remote\.(?:proxy|hostSuffix))(?:\.|$)/.test(keyPath)) {
+      throw new Error('Built-in SSH machine settings have been removed.');
+    }
     const keys = keyPath.split('.');
     const lastKey = keys.pop()!;
     if ([...keys, lastKey].some(key => ['__proto__', 'prototype', 'constructor'].includes(key))) throw new Error('Invalid configuration key');
@@ -396,15 +393,5 @@ export class ConfigManager {
    */
   getAll(): Config {
     return this.getConfig();
-  }
-
-  /** Machine IDs are literal keys, including dotted hostnames. */
-  async updateMachine(id: string, machine: MachineConfig | undefined): Promise<void> {
-    await this.saveConfig(config => {
-      const machines = { ...config.machines, [id]: machine };
-      if (machine === undefined) delete machines[id];
-      config.machines = machines;
-      return config;
-    });
   }
 }

@@ -393,28 +393,21 @@ Live `/model` and `/effort` changes use confirmed native controls on the same AC
 session. They require idle chat without retained schedules. Settings and managed-tool
 reconnection permanently disable scheduling on that host; loading never creates fresh
 schedule admission. Manual permissions use existing approval cards or text replies.
-Cancellation uses ACP cancel; completed tool effects remain, and an unconfirmed
-terminal prevents continuation. Native Stop errors take precedence over ACP end_turn.
+Cancellation uses ACP cancel. Completed tool effects remain, and an unconfirmed
+terminal blocks further prompts on that live host. Native Stop errors take precedence over ACP end_turn.
 Explicit compaction remains summarize-then-reset, not native session compaction.
 Informational commands remain bounded native CLI helpers, never slash text sent to
 inference. Images are forwarded as ACP content; model support remains native-dependent.
 
-New workers persist their native creation receipt before their first prompt. Reuse
-after normal completion requires matching worker provenance, observed terminal evidence
-and confirmed exit of the previous process group. A requested tool denial permanently
-fences worker reuse and controlled reconnect, even if native later reports DONE and a successful Stop. Observed
-background-task creation receipts also fence reuse regardless of DONE status or
-hook coverage. During its current assignment, a worker can continue after its own
-foreground shell command yields to the background and AGY reports a matching exit.
-After an explicit abort, the next assignment on the same lane can load the
-original AGY conversation once the CLI confirms the previous process group
-has exited and verifies the interrupted history.
-It receives the new objective with the earlier conversation as context. The
-cancelled assignment stays cancelled and its commands are not replayed.
-Previous continuity receipts without evidence of a clean turn or verified
-interruption require explicit clear. Hook failures
-can fail open: completely missing hook and transcript evidence remains a native
-limit, not proof that arbitrary saved queues are empty. Nonforeground permission
+A new assignment on a reused AGY worker lane can load the same native
+conversation after an interrupted task. Remote CLI verifies the identity of
+the saved conversation and the exit of the previous managed process group.
+The old shell result may still be missing even when both checks pass.
+The new assignment receives the earlier conversation as context and starts
+with its own objective. The old assignment keeps its recorded outcome.
+A missing terminal receipt or a denied tool in that history does not require
+the user to clear the worker. Commands and permissions from the previous
+assignment are not replayed or carried forward. Nonforeground permission
 requests are denied; only the current foreground turn uses approval cards/text.
 No automatic schedule recovery, replay, checkpoint restoration or exit-time model
 handoff is used.

@@ -1,11 +1,9 @@
-import { buildMachineCommand, machineFormElement, type MachineField } from './MachineCommandForm';
-
 /** Only these fixed prefixes can be dispatched by a command card. */
 interface Choice {
   id?: string;
   command: string;
   label: string;
-  input?: string | readonly MachineField[];
+  input?: string;
   confirm?: string;
 }
 
@@ -79,23 +77,13 @@ const groups = {
     choice('/tips timezone', 'Set timezone', 'IANA timezone (e.g. Asia/Shanghai)'),
     choice('/tips off', 'Stop tips', undefined, 'Stop automatic tip delivery?'),
   ],
-  Machines: [
-    choice('/machines', 'Machines'), choice('/machine show', 'Machine details', ['machine']),
-    choice('/machine add', 'Add machine', ['machine', 'user', 'ssh_destination', 'ssh_port']), choice('/machine remove', 'Remove machine', ['machine']),
-    choice('/containers', 'Containers', ['machine']), choice('/search', 'Search files', ['machine', 'search_path', 'pattern', 'target', 'container']),
-    choice('/view', 'View file', ['machine', 'file', 'target', 'container', 'lines']),
-    choice('/replace', 'Replace file', ['machine', 'file', 'target', 'container']),
-    choice('/cancel', 'Cancel file replacement', undefined, 'Cancel the pending file replacement?'),
-    choice('/backups', 'List backups', ['machine', 'filter_path']),
-    choice('/restore', 'Restore backup', ['machine', 'backup', 'destination', 'target', 'container']),
-  ],
 };
 
 type Group = keyof typeof groups;
 const familyLabels: Record<string, string> = {
   '/device': 'Your devices', '/files': 'Staged files', '/thread': 'Threads', '/session': 'Session binding',
   '/resume': 'Saved sessions', '/delegation': 'Delegated workers', '/queue': 'Message queue', '/goal': 'Codex goals',
-  '/sandbox': 'Sandbox settings', '/schedule': 'Scheduled tasks', '/tips': 'Illustrated tips', '/machine': 'Manage machines',
+  '/sandbox': 'Sandbox settings', '/schedule': 'Scheduled tasks', '/tips': 'Illustrated tips',
   '/delegation reset': 'Reset worker context', '/schedule cleanup': 'Legacy cleanup',
   '/sandbox network': 'Network access', '/resume backend': 'Browse by backend',
 };
@@ -127,7 +115,7 @@ function entries(page: Page): MenuEntry[] {
   return result;
 }
 const rootEntries = entries({ title: '', choices: all, prefix: '' });
-const repeatableViews = new Set(['/schedule list', '/files', '/queue', '/device list', '/machines', '/status', '/context']);
+const repeatableViews = new Set(['/schedule list', '/files', '/queue', '/device list', '/status', '/context']);
 const plain = (content: string) => ({ tag: 'plain_text', content });
 export const commandMenuHeader = { template: 'blue', title: plain('Remote CLI commands') };
 
@@ -169,7 +157,7 @@ export class CommandMenu {
       const run = this.button(input ? 'Submit' : 'Confirm', 'run', undefined, true);
       if (input) {
         const field = (name: string, hint: string) => ({ tag: 'input', name, label: plain(hint), placeholder: plain(hint), required: true });
-        const fields: any[] = typeof input === 'string' ? [field('argument', input)] : input.map(machineFormElement);
+        const fields: any[] = [field('argument', input)];
         if (isDevicePicker(command)) {
           fields[0] = { tag: 'select_static', name: 'argument', required: true, placeholder: plain('Choose a device'),
             options: this.devices.map((device, index) => ({ text: plain(device.deviceName.slice(0, 60) + ' (' + (index + 1) + ')'), value: String(index) })) };
@@ -272,7 +260,6 @@ const sessionMenuFields: Record<string, string> = {
 
 function buildCommand(item: Choice, form: unknown): string {
   if (!item.input) return item.command;
-  if (typeof item.input !== 'string') return buildMachineCommand(item.command, item.input, form);
   const read = (key: string) => {
     const value = (form as Record<string, unknown> | null)?.[key];
     if (typeof value !== 'string' || !value.trim() || /[\r\n\0]/.test(value) || value.length > 4096) {

@@ -18,7 +18,7 @@ import { COMPACT_HANDOFF_PROMPT, seedPromptWithHandoff } from './compactHandoff'
 import { stripAnsi } from '../utils/stripAnsi';
 import { delegationSessionServers, delegationEnvironment, sameConnection, type DelegationConnection } from '../delegation/contract';
 import { parseAgyModels } from './agy/AgyModels';
-import { isWorkerLaneExecutorId } from '../delegation/DelegatedWorkerSessionStore';
+import { isWorkerLaneExecutorId, type AgyWorkerAssignment } from '../delegation/DelegatedWorkerSessionStore';
 import type { AgyDeletionTarget } from '../delegation/AgySessionDeletion';
 import type { NativeDirectoryIdentity } from '../delegation/NativeSessionDeletion';
 
@@ -32,6 +32,7 @@ export interface AgyExecutorOptions {
   threadId?: string;
   delegationWorker?: boolean;
   disposableWorkerCheckout?: string;
+  agyAssignment?: AgyWorkerAssignment;
   inactivityTimeoutMs?: number;
 }
 const DEFAULT_INACTIVITY_TIMEOUT_MS = 10 * 60 * 1000;
@@ -118,6 +119,7 @@ export class AgyExecutor implements IExecutor {
   private readonly threadId?: string;
   private readonly agyHome?: string;
   private readonly delegationWorker: boolean;
+  private agyAssignment?: AgyWorkerAssignment;
   private readonly disposableWorkerCheckout?: string;
   private readonly inactivityTimeoutMs: number;
   private readonly sessionFilePath: string;
@@ -135,7 +137,7 @@ export class AgyExecutor implements IExecutor {
   private nativeObserver?: (target: AgyDeletionTarget) => Promise<void>;
   private nativeCaptureFailure?: () => Promise<void>;
   private nativeCaptureUnconfirmed = false;
-  private workerProof?: { sessionId: string; policy: string; settled: boolean; closed: boolean; claim?: string;
+  private workerProof?: { sessionId: string; policy: string; settled: boolean; closed: boolean; claim?: string; recoveredGeneration?: number;
     interrupted?: { binding: string; store: string; prefix: AgyVerifiedHistory } };
   private scheduleOwner?: { sessionId: string; hostId: string; retired: boolean };
   private resumeCurrent = false;
@@ -151,6 +153,7 @@ export class AgyExecutor implements IExecutor {
     this.autoApprove = options.autoApprove ?? true; this.agyCommand = options.agyCommand ?? 'agy';
     this.tokenStorageEnv = agyTokenStorageEnv(options.forceFileTokenStorage);
     this.threadId = options.threadId; this.delegationWorker = options.delegationWorker ?? false;
+    this.agyAssignment = options.agyAssignment;
     this.disposableWorkerCheckout = options.disposableWorkerCheckout;
     this.inactivityTimeoutMs = options.inactivityTimeoutMs ?? DEFAULT_INACTIVITY_TIMEOUT_MS;
     this.currentWorkingDirectory = options.initialWorkingDirectory ? directoryGuard.resolveWorkingDirectory(options.initialWorkingDirectory) : process.cwd();
@@ -401,6 +404,26 @@ export class AgyExecutor implements IExecutor {
       ? 'Legacy AGY worker history cannot execute over ACP. Use this worker card Clear action or parent /clear after task/artifact closeout; original history is retained.'
       : 'Legacy AGY conversation cannot execute over ACP. Use explicit /clear to start fresh; original native history is retained.');
     if (this.delegationWorker && this.workerProof && !this.conversationId) throw new Error('The saved AGY worker selection is missing; retained history cannot be replaced.');
+    const assignment = this.agyAssignment;
+    const target = assignment?.target;
+    const recoveredGeneration = this.workerProof?.recoveredGeneration;
+    if (assignment && target) {
+      if (!this.delegationWorker || !isWorkerLaneExecutorId(this.threadId) || target.executorThreadId !== this.threadId
+        || target.sessionId !== this.conversationId || target.pointer !== this.sessionFilePath
+        || target.cwd !== this.currentWorkingDirectory || target.command !== this.agyCommand
+        || !Number.isSafeInteger(assignment.generation) || assignment.generation <= (recoveredGeneration ?? 0)
+        || recoveredGeneration !== undefined && (!Number.isSafeInteger(recoveredGeneration) || recoveredGeneration < 1)) {
+        throw new Error('AGY worker assignment no longer matches the selected session.');
+      }
+      const { verifyAgyDeletionTarget } = await import('../delegation/AgySessionDeletion');
+      await verifyAgyDeletionTarget(assignment.target, false, false);
+    }
+    // A later clean turn does not remove older unfinished rows from the native history.
+    const recoverWorkerAssignment = !!target && this.workerProof?.policy === 'hook-denial-v2'
+      && this.workerProof.closed === true && !this.workerProof.interrupted
+      && (this.workerProof.settled === false || recoveredGeneration !== undefined)
+      && (this.workerProof.claim === undefined && recoveredGeneration === undefined
+        || typeof this.workerProof.claim === 'string' && /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(this.workerProof.claim));
     let cleanGeneration: string | undefined;
     let savedCheckpoint: { commands?: AgyCommandCheckpoint; toolErrorDigest?: string; verifiedHistory?: AgyVerifiedHistory } | undefined;
     if (this.conversationId) {
@@ -413,7 +436,7 @@ export class AgyExecutor implements IExecutor {
       }
       if (!manual && !cleanGeneration && (!this.resumeCurrent || this.delegationWorker) && !(this.delegationWorker && proof?.sessionId === this.conversationId
         && (proof.policy === 'hook-denial-v2' && !proof.interrupted || proof.policy === 'worker-abort-v1' && !!proof.interrupted)
-        && proof.settled === true && proof.closed === true)) {
+        && (proof.settled === true && recoveredGeneration === undefined || recoverWorkerAssignment) && proof.closed === true)) {
         const guidance = this.delegationWorker ? 'Use the worker card Clear action or explicit /clear after task closeout.'
           : 'Send a fresh Feishu message to the original thread from an authenticated device. Use explicit /clear only to start fresh.';
         throw new Error(`Saved AGY ACP chat cannot safely resume: pending work is unconfirmed. ${guidance} Original history is retained.`);
@@ -451,10 +474,17 @@ export class AgyExecutor implements IExecutor {
       return stat?.isFile() && stat.nlink === 1n && stat.ino && fs.realpathSync.native(file) === file
         ? String(stat.dev) + '/' + String(stat.ino) : undefined;
     };
+    const verifyAssignmentFiles = () => {
+      if (target && (databaseIdentity(target.sessionId) !== target.createdFile.dev + '/' + target.createdFile.ino
+        || createHash('sha256').update(fs.readFileSync(this.sessionFilePath)).digest('hex') !== target.pointerHash)) {
+        throw new Error('AGY worker creation receipt no longer matches its database or pointer.');
+      }
+    };
     const verifyWorkerBinding = (id: string) => {
       if (!binding || this.workerBinding(id) !== binding || !isDeepStrictEqual(this.readWorkerProof(), this.workerProof)) {
         throw new Error('AGY worker ownership changed.');
       }
+      verifyAssignmentFiles();
     };
     let firstManualPrompt = !!manual;
     this.acp = new AgyAcpRuntime({ command: this.agyCommand, home: this.agyHome, cwd: this.currentWorkingDirectory,
@@ -465,13 +495,17 @@ export class AgyExecutor implements IExecutor {
       verifiedHistory: savedCheckpoint?.verifiedHistory,
       validatedChatLoad: !!cleanGeneration,
       workerHistory: interrupted?.prefix,
+      ...(recoverWorkerAssignment && { recoverWorkerAssignment: true }),
       claimWorkerLoad: original && this.delegationWorker ? () => {
         binding = this.workerBinding(original);
         workerDatabase = databaseIdentity(original);
-        if (!savedWorker || !savedWorker.closed || !savedWorker.settled || !isDeepStrictEqual(this.readWorkerProof(), savedWorker)
+        verifyAssignmentFiles();
+        if (!savedWorker || !savedWorker.closed || (!savedWorker.settled && !recoverWorkerAssignment) || !isDeepStrictEqual(this.readWorkerProof(), savedWorker)
           || interrupted && (!isWorkerLaneExecutorId(this.threadId!) || !isAgyVerifiedHistory(interrupted.prefix, true) || interrupted.binding !== binding
             || interrupted.store !== agyHostScheduleHistory(this.agyHome!, original))) throw new Error('AGY worker continuation proof changed.');
-        this.workerProof = { sessionId: original, policy: 'hook-denial-v2', settled: false, closed: false, claim: randomUUID() };
+        this.agyAssignment = undefined;
+        this.workerProof = { sessionId: original, policy: 'hook-denial-v2', settled: false, closed: false, claim: randomUUID(),
+          ...(recoverWorkerAssignment && { recoveredGeneration: assignment!.generation }) };
         this.saveWorkerProof();
       } : undefined,
       verifyWorkerLoad: original && this.delegationWorker ? () => {
@@ -532,6 +566,7 @@ export class AgyExecutor implements IExecutor {
       saveSession: async id => {
         if (original && this.delegationWorker) {
           if (id !== original) throw new Error('AGY loaded identity changed.');
+          if (target) verifyWorkerBinding(original);
           if (interrupted && (!workerDatabase || databaseIdentity(id) !== workerDatabase)) throw new Error('AGY worker database was replaced during load.');
           workerDatabase = databaseIdentity(id);
         }
@@ -590,6 +625,7 @@ export class AgyExecutor implements IExecutor {
         if (prefix && (aborted || proof.settled)) {
           try {
             if (!isWorkerLaneExecutorId(this.threadId!) || !workerDatabase || databaseIdentity(proof.sessionId) !== workerDatabase) throw new Error('Original AGY worker database is unavailable.');
+            delete proof.recoveredGeneration;
             proof.policy = 'worker-abort-v1';
             proof.interrupted = { binding: binding!, store: agyHostScheduleHistory(this.agyHome!, proof.sessionId), prefix };
             proof.settled = true;

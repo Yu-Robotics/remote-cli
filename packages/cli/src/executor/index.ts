@@ -1,6 +1,6 @@
 import { DirectoryGuard } from '../security/DirectoryGuard';
 import { ClaudePersistentExecutor } from './ClaudePersistentExecutor';
-import { AgyExecutor } from './AgyExecutor';
+import { AgyExecutor, type AgyExecutorOptions } from './AgyExecutor';
 import { CodexAppServerExecutor } from './CodexAppServerExecutor';
 import { OpenCodeExecutor } from './OpenCodeExecutor';
 import { KimiExecutor } from './KimiExecutor';
@@ -74,7 +74,7 @@ export function createExecutor(
   threadId?: string,
   model?: string,
   effort?: string,
-  runtime: { lifecycleHooks?: boolean; delegationWorker?: boolean; disposableWorkerCheckout?: string; speed?: string | null; scheduleCatalog?: string } = {},
+  runtime: { lifecycleHooks?: boolean; delegationWorker?: boolean; disposableWorkerCheckout?: string; agyAssignment?: AgyExecutorOptions['agyAssignment']; speed?: string | null; scheduleCatalog?: string } = {},
 ): IExecutor {
   const executorType = executorConfig.type as string;
   switch (executorType) {
@@ -88,6 +88,7 @@ export function createExecutor(
         forceFileTokenStorage: executorConfig.agy?.forceFileTokenStorage,
         initialWorkingDirectory,
         agyCommand: executorConfig.agy?.command,
+        agyAssignment: runtime.agyAssignment,
         disposableWorkerCheckout: runtime.disposableWorkerCheckout,
         delegationWorker: runtime.delegationWorker,
         threadId,

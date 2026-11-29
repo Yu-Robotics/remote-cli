@@ -69,6 +69,23 @@ describe('managed AGY and DSH reset cleanup delivery', () => {
   }
   it('runs ownership in a separate process', () => { expect(isMainThread).toBe(true); });
 
+  it('consumes prior AGY group exit only for the next acquisition of the same owned session', async () => {
+    const first = await lane('agy');
+    const { target } = await create(first);
+    await ready(first);
+    for (const generation of [1, 2]) {
+      const next = await manager.laneStore.acquire(first);
+      expect(next.lane.id).toBe(first.id);
+      await expect(manager.laneStore.claimAgyAssignment(first.id, generation - 1)).rejects.toThrow('unconfirmed');
+      expect(await manager.laneStore.claimAgyAssignment(first.id, generation)).toEqual({ target, generation });
+      await expect(manager.laneStore.claimAgyAssignment(first.id, generation)).rejects.toThrow('unconfirmed');
+      await manager.laneStore.markShutdownConfirmed(first.id, generation, generation === 1);
+      await manager.laneStore.markReady(first.id);
+    }
+    await manager.laneStore.acquire(first);
+    await expect(manager.laneStore.claimAgyAssignment(first.id, 3)).rejects.toThrow('unconfirmed');
+  });
+
   it.each(['agy', 'dsh'] as const)('retires every recorded %s root while retaining newer generations and outputs', async backend => {
     const old = await lane(backend);
     const first = await create(old); const second = await create(old); await ready(old);

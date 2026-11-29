@@ -3,10 +3,10 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import { createHash } from 'crypto';
-import { AgyExecutor } from '../../src/executor/AgyExecutor';
+import { AgyExecutor, type AgyExecutorOptions } from '../../src/executor/AgyExecutor';
 import { DirectoryGuard } from '../../src/security/DirectoryGuard';
 import type { AgyDeletionTarget } from '../../src/delegation/AgySessionDeletion';
-const state = vi.hoisted(() => ({ home: '', id: '11111111-1111-4111-8111-111111111111', clients: [] as any[], captureError: undefined as string | undefined, lostReply: false, group: true, promptWait: undefined as Promise<void> | undefined, promptStarted: undefined as (() => void) | undefined }));
+const state = vi.hoisted(() => ({ home: '', id: '11111111-1111-4111-8111-111111111111', clients: [] as any[], captureError: undefined as string | undefined, lostReply: false, failBeforeTerminal: false, group: true, promptWait: undefined as Promise<void> | undefined, promptStarted: undefined as (() => void) | undefined }));
 vi.mock('os', async load => { const actual = await load<typeof import('os')>(); return { ...actual, homedir: () => state.home, default: { ...actual, homedir: () => state.home } }; });
 // Keep real capture/verification. Expose only known path-free error categories in
 // this fixture; production deliberately suppresses nested filesystem messages.
@@ -30,9 +30,10 @@ vi.mock('../../src/executor/agy/AgyAcpRuntime', () => ({ AgyAcpRuntime: class {
   running = false; closed = false; prompts: string[] = []; allocationUnconfirmed = false; started = false;
   constructor(public options: any) { state.clients.push(this); }
   async start() {
-    if (this.started) return; this.started = true; this.running = true;
+    if (this.started) return; this.started = true;
     if (this.options.sessionId) { this.options.claimWorkerLoad?.(); this.options.verifyWorkerLoad?.(); }
     else this.options.beforeAllocation?.();
+    this.running = true;
     if (state.lostReply) { this.allocationUnconfirmed = true; this.running = false; throw new Error('Synthetic lost allocation reply'); }
     const store = path.join(this.options.home, '.gemini', 'antigravity-cli', 'conversations'); fs.mkdirSync(store, { recursive: true });
     if (!this.options.sessionId) fs.writeFileSync(path.join(store, `${state.id}.db`), 'SQLite format 3\0synthetic');
@@ -42,20 +43,23 @@ vi.mock('../../src/executor/agy/AgyAcpRuntime', () => ({ AgyAcpRuntime: class {
   async execute(prompt: string, options: any) {
     this.options.beforePrompt?.(); this.prompts.push(options.resolvePrompt?.(this.options.sessionId ?? state.id) ?? prompt);
     state.promptStarted?.();
-    await state.promptWait; this.options.settledPrompt?.(true); return { success: true, output: 'Synthetic terminal' };
+    await state.promptWait;
+    if (state.failBeforeTerminal) throw new Error('Synthetic missing terminal');
+    this.options.settledPrompt?.(true); return { success: true, output: 'Synthetic terminal' };
   }
   async close() { if (this.closed) return; if (!state.group) throw new Error('Unconfirmed group'); if (this.running) this.options.workerClosed?.(); this.running = false; this.closed = true; this.options.ownedSessionClosed(this.options.sessionId ?? state.id); }
   async waitForManagedProcessGroupExit() { if (!state.group) throw new Error('Unconfirmed group'); }
 } }));
 const lane = 'delegate-lane-33333333-3333-4333-8333-333333333333';
 let executor: AgyExecutor, targets: AgyDeletionTarget[], failures: ReturnType<typeof vi.fn>;
-const make = () => new AgyExecutor(new DirectoryGuard([state.home]), { threadId: lane, initialWorkingDirectory: state.home, delegationWorker: true });
+const make = (agyAssignment?: AgyExecutorOptions['agyAssignment']) => new AgyExecutor(new DirectoryGuard([state.home]), { threadId: lane, initialWorkingDirectory: state.home, delegationWorker: true, agyAssignment });
 const pointer = () => path.join(state.home, '.remote-cli', 'agy-sessions', `${lane}.json`);
 const observe = (callback = async (target: AgyDeletionTarget) => { targets.push(target); }) => executor.observeNativeSessionCreation(callback, failures);
 beforeEach(async () => {
   // The native realpath API also resolves Windows directory spelling/aliases.
   // The JS realpathSync walker only resolves links and can retain that spelling.
   state.home = await fs.promises.realpath(fs.mkdtempSync(path.join(os.tmpdir(), 'agy-receipt-'))); vi.stubEnv('HOME', state.home); vi.stubEnv('USERPROFILE', state.home);
+  state.failBeforeTerminal = false;
   state.clients = []; state.captureError = undefined; state.lostReply = false; state.group = true; state.promptWait = undefined; state.promptStarted = undefined;
   targets = []; failures = vi.fn(async () => {}); executor = make();
 });
@@ -124,6 +128,56 @@ describe('ACP worker creation receipts before dispatch', () => {
     expect(loadedObserver).not.toHaveBeenCalled(); expect(fs.readFileSync(pointer(), 'utf8')).toBe(original);
     expect(targets).toHaveLength(1);
   });
+  async function closeUnsettledWorker() {
+    observe();
+    state.failBeforeTerminal = true;
+    await expect(executor.execute('original task')).rejects.toThrow('missing terminal');
+    state.failBeforeTerminal = false;
+    await executor.destroy();
+    expect(JSON.parse(fs.readFileSync(pointer() + '.worker-policy', 'utf8')))
+      .toMatchObject({ policy: 'hook-denial-v2', settled: false, closed: true });
+    return targets[0];
+  }
+
+  it.each([true, false])('recovers a closed worker across assignments (legacy receipt: %s)', async legacy => {
+    const target = await closeUnsettledWorker();
+    if (legacy) {
+      const policy = { sessionId: target.sessionId, policy: 'hook-denial-v2', closed: true, settled: false };
+      fs.writeFileSync(pointer() + '.worker-policy', JSON.stringify(policy));
+    }
+    const original = fs.readFileSync(pointer(), 'utf8');
+    for (const generation of [1, 2]) {
+      executor = make({ target, generation });
+      await executor.execute('new objective ' + generation);
+      const client = state.clients[generation];
+      expect(client.options).toMatchObject({ sessionId: target.sessionId, recoverWorkerAssignment: true });
+      expect(client.prompts).toEqual(['new objective ' + generation]);
+      await executor.destroy();
+      expect(fs.readFileSync(pointer(), 'utf8')).toBe(original);
+    }
+    executor = make({ target, generation: 2 });
+    await expect(executor.execute('stale assignment')).rejects.toThrow('assignment');
+    expect(state.clients).toHaveLength(3);
+  });
+
+  it('requires fresh manager authority even after closing an unsettled worker', async () => {
+    await closeUnsettledWorker();
+    executor = make();
+    await expect(executor.execute('unproven assignment')).rejects.toThrow('cannot safely resume');
+    expect(state.clients).toHaveLength(1);
+  });
+
+  it('refuses a substituted database before prompting and preserves the closed proof', async () => {
+    const target = await closeUnsettledWorker();
+    const policy = fs.readFileSync(pointer() + '.worker-policy', 'utf8');
+    fs.renameSync(target.createdFile.path, target.createdFile.path + '.original');
+    fs.writeFileSync(target.createdFile.path, 'synthetic replacement');
+    executor = make({ target, generation: 1 });
+    await expect(executor.execute('new task')).rejects.toThrow('creation receipt');
+    expect(state.clients.at(-1).prompts).toEqual([]);
+    expect(fs.readFileSync(pointer() + '.worker-policy', 'utf8')).toBe(policy);
+  });
+
   it('refuses a pre-fix continuity receipt even if its old flags claimed settlement', async () => {
     observe(); await executor.execute('old task'); await executor.destroy();
     const file = pointer() + '.worker-policy'; const proof = JSON.parse(fs.readFileSync(file, 'utf8'));
@@ -153,7 +207,8 @@ describe('ACP worker creation receipts before dispatch', () => {
   it('retains group uncertainty and refuses a replacement worker after unconfirmed close', async () => {
     observe(); await executor.execute('task'); state.group = false;
     await expect(executor.destroy()).rejects.toThrow('Unconfirmed');
-    const replacement = make(); await expect(replacement.execute('unsafe')).rejects.toThrow('cannot safely resume');
+    const replacement = make({ target: targets[0], generation: 1 });
+    await expect(replacement.execute('unsafe')).rejects.toThrow('cannot safely resume');
     expect(state.clients).toHaveLength(1); await replacement.destroy();
   });
   it('invalidates settled eligibility before prompt and never infers safety from a missing policy', async () => {

@@ -207,8 +207,6 @@ export interface Config {
   executor?: ExecutorConfig;
   /** Local opt-in for native session discovery and handoff. */
   sessionSharing?: SessionSharingConfig;
-  /** Remote machine configurations */
-  machines?: Record<string, any>;
 }
 
 /**

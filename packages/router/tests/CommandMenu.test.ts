@@ -10,6 +10,21 @@ function fixture() {
 }
 
 describe('Feishu command menu', () => {
+  it('omits machine and file commands while retaining abort and schedule cancellation', async () => {
+    const { menu, click, run } = fixture();
+    expect(JSON.stringify(menu.render())).not.toContain('Machines');
+    await expect(click(0, 'group', 'Machines')).rejects.toThrow('This command is unavailable.');
+
+    await click(0, 'group', 'Conversation');
+    expect(JSON.stringify(menu.render())).toContain('/abort');
+    expect(JSON.stringify(menu.render())).not.toContain('/cancel');
+
+    await click(1, 'back');
+    await click(2, 'group', 'Schedules');
+    expect(JSON.stringify(menu.render())).toContain('/schedule cancel');
+    expect(run).not.toHaveBeenCalled();
+  });
+
   it('opens the same list again on the displayed revision and coalesces overlapping reads', async () => {
     const { menu, click, update } = fixture();
     await click(0, 'choose', '/schedule');

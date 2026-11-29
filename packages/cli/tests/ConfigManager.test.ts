@@ -25,6 +25,24 @@ describe('ConfigManager', () => {
   });
 
   describe('initialization', () => {
+    it.each([false, true])('removes retired SSH settings on upgrade, including recovery snapshots (damaged primary: %s)', async damaged => {
+      const current = await ConfigManager.initialize();
+      const legacy = { ...current.getAll(), machines: { fixture: { user: 'test', password: 'fixture-ssh-value' } },
+        remote: { proxy: { auth: 'fixture-proxy-value' }, hostSuffix: 'example.com', unrelated: true } };
+      await catalogFile.writeCatalog(mockConfigFile, JSON.stringify(legacy));
+      if (damaged) await fs.writeFile(mockConfigFile, '{');
+      const upgraded = await ConfigManager.initialize();
+      expect(upgraded.get('remote')).toEqual({ unrelated: true });
+      expect(upgraded.get('machines')).toBeUndefined();
+      for (const file of [mockConfigFile, mockConfigFile + '.bak']) {
+        expect(await fs.readFile(file, 'utf8')).not.toMatch(/fixture-(ssh|proxy)-value/);
+      }
+      await upgraded.importConfig(JSON.stringify(legacy));
+      expect(upgraded.exportConfig()).not.toMatch(/fixture-(ssh|proxy)-value/);
+      await expect(upgraded.set('machines.fixture.password', 'fixture-ssh-value')).rejects.toThrow('removed');
+      expect((await ConfigManager.initialize()).get('machines')).toBeUndefined();
+    });
+
     it('should create config directory if not exists', async () => {
       await fs.rmdir(mockConfigDir);
 

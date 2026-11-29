@@ -42,6 +42,10 @@ export interface AgyAcpRuntimeOptions {
   validatedChatLoad?: boolean;
   beforeSessionLoad?(): void;
   workerHistory?: AgyVerifiedHistory;
+  /** Coordinator-gated load of the identical worker session after the manager confirmed
+   * exit of its previous native process group. The existing transcript becomes inert
+   * historical context: none of its tool outcomes are settled, authorized or replayed. */
+  recoverWorkerAssignment?: boolean;
   claimWorkerLoad?(): void;
   verifyWorkerLoad?(): void;
   workerClosed?(prefix?: AgyVerifiedHistory, interrupted?: boolean): void;
@@ -94,6 +98,8 @@ export class AgyAcpRuntime {
   private humanQueryAdmission?: { open?: () => void };
   private ordinaryMain = false;
   private workerInFlight = false;
+  /** Historical worker prefix excluded from live controls (verified abort or recovered assignment). */
+  private workerHistory?: AgyVerifiedHistory;
   private workerAbort?: { prefix: AgyVerifiedHistory; confirmed: boolean };
   private workerFault = false;
   private readonly retiredWorkerCommands = new Set<number>();
@@ -254,7 +260,13 @@ export class AgyAcpRuntime {
         return event === 'PreToolUse' ? { decision: 'deny', reason: 'AGY worker was aborted.' }
           : event === 'PreInvocation' ? { terminationBehavior: 'terminate' } : {};
       }
-      const history = this.options.workerHistory ?? this.recoveredHistory;
+      // A recovered assignment admits native work only for its own dispatched prompt.
+      if (this.options.recoverWorkerAssignment && !this.workerInFlight && (event === 'PreInvocation' || event === 'PreToolUse')) {
+        this.workerFault = true;
+        this.chat?.fence('AGY worker started native work outside its assigned objective.');
+        return event === 'PreToolUse' ? { decision: 'deny', reason: 'AGY worker has no active assignment.' } : { terminationBehavior: 'terminate' };
+      }
+      const history = this.workerHistory ?? this.recoveredHistory;
       if (history) {
         const prefix = rows.slice(0, history.count);
         if (prefix.length !== history.count || agyHistoryDigest(prefix) !== history.digest
@@ -266,7 +278,7 @@ export class AgyAcpRuntime {
         // Prior command receipts can remain RUNNING after reboot. Only this host's
         // new rows can establish ownership of a command or authorize tool management.
         controls = rows.slice(history.count).filter(row => {
-          if (this.options.workerHistory && this.commands) {
+          if (this.workerHistory && this.commands) {
             if (this.acceptedMessages.has(row.step_index)) return false;
             if (!row.tool_calls?.length && nativeRestartNotice(row, 'user force cancellation')) {
               this.acceptedMessages.set(row.step_index, structuredClone(row));
@@ -289,7 +301,7 @@ export class AgyAcpRuntime {
           return !this.acceptedMessages.has(row.step_index);
         });
       }
-      if (this.options.workerHistory && controls.some(row => row.type === 'SYSTEM_MESSAGE' && !workerNotice(row) && !nativeWake(row))) {
+      if (this.workerHistory && controls.some(row => row.type === 'SYSTEM_MESSAGE' && !workerNotice(row) && !nativeWake(row))) {
         this.chat?.fence('AGY worker received an unowned native message.');
       }
       const ordinaryHost = !this.options.worker && (!this.options.sessionId || this.options.validatedChatLoad === true
@@ -460,15 +472,18 @@ export class AgyAcpRuntime {
         this.recoveredHistory = { count: rows.length, lastStep: rows.at(-1)?.step_index ?? -1, digest: agyHistoryDigest(rows) };
         this.restore.run(this.options.beforeManualLoad);
       }
-      if (this.options.workerHistory) {
+      if (this.options.workerHistory || this.options.recoverWorkerAssignment) {
         const rows = await this.relay.readCheckpointTranscript(this.options.sessionId);
-        if (!this.options.worker || !workerHistoryPrefix(rows, this.options.workerHistory)) {
+        if (!this.options.worker || this.options.workerHistory && !workerHistoryPrefix(rows, this.options.workerHistory)) {
           throw new Error('The aborted AGY worker history changed before load.');
         }
+        // A recovered assignment keeps the whole saved transcript as context. Unsettled
+        // receipts, denials or a missing terminal stay historical and never become live work.
+        this.workerHistory = this.options.recoverWorkerAssignment ? workerBoundary(rows) : this.options.workerHistory;
         // Late cancellation notifications can arrive with the next user input. A
         // verified old creation permits consuming its notice exactly once. It
         // never registers the command as outstanding on the new process.
-        const prefix = rows.slice(0, this.options.workerHistory.count);
+        const prefix = rows.slice(0, this.workerHistory!.count);
         this.commands = new AgyCommandTasks(this.options.sessionId, this.options.home);
         for (const row of prefix) {
           if (row.status === 'RUNNING' && receiptText(row)?.startsWith('Tool is running as a background task with task id: '
@@ -696,7 +711,7 @@ export class AgyAcpRuntime {
     const prefix = reason !== 'timed_out' && !this.workerAbort && this.options.worker && this.workerInFlight && this.chat?.hasForegroundToolCoverage(this.latestRecords)
       && !this.closing && !this.blocked && !this.workerFault && !this.relayFault && !this.permissionDeclined
       && !this.isWaitingInput() && this.commands
-      ? workerAbortBoundary(this.latestRecords, this.commands, this.options.workerHistory, this.acceptedMessages) : undefined;
+      ? workerAbortBoundary(this.latestRecords, this.commands, this.workerHistory, this.acceptedMessages) : undefined;
     if (prefix) this.workerAbort = { prefix, confirmed: false };
     this.permissions.cancel();
     try {
@@ -815,7 +830,7 @@ export class AgyAcpRuntime {
         workerPrefix = retiredWorkerHistory(rows, this.workerAbort.prefix, this.commands);
       } catch { /* Absent or ambiguous history cannot establish worker continuity. */ }
     }
-    if (!this.workerAbort && this.options.workerHistory && this.reusable && await this.relay?.confirmsTerminal(this.latestRecords)) {
+    if (!this.workerAbort && this.workerHistory && this.reusable && await this.relay?.confirmsTerminal(this.latestRecords)) {
       workerPrefix = workerBoundary(this.latestRecords);
     }
     await this.relay?.close();

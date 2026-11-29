@@ -38,8 +38,6 @@ import { processFileReadContent } from '../utils/FileReadDetector';
 import { readLocalImagePath } from '../utils/LocalImageDetector';
 import { ImageDelivery } from '../utils/ImageDelivery';
 import { assertWorkingDirectoryExists } from '../utils/WorkingDirectory';
-import { MachineCommands } from '../machines/MachineCommands';
-import type { PendingReplace } from '../machines/types';
 import { spawn, execFile } from 'child_process';
 import { readdir, readFile } from 'fs/promises';
 import { realpathSync } from 'fs';
@@ -226,8 +224,6 @@ export class MessageHandler {
   private isDestroyed = false;
   private currentOpenId?: string;
   private notificationAdapter: FeishuNotificationAdapter;
-  private machineCommands: MachineCommands;
-  private pendingReplaces: Map<string, PendingReplace> = new Map();
   private readonly threadQueues = new Map<string, (QueuedCommand & { order: number })[]>();
   // Both queues draw from this sequence. Only confirmed ordinary messages appear in /queue.
   private readonly hostWaiters = new Map<string, WaitingHostOccurrence[]>();
@@ -429,9 +425,6 @@ export class MessageHandler {
     this.notificationAdapter = new FeishuNotificationAdapter(wsClient);
     this.notificationAdapter.setThreadNameResolver((threadId) => this.threadManager.getThread(threadId)?.name);
     this.notificationAdapter.register();
-
-    // Initialize machine commands
-    this.machineCommands = new MachineCommands(config);
   }
 
   async reconcilePendingDelegatedWorkers(): Promise<void> {
@@ -656,7 +649,6 @@ export class MessageHandler {
       || hasQueuedCommands
       || this.hostWaiters.size > 0
       || this.pendingQueueConfirmations.size > 0
-      || this.pendingReplaces.size > 0
       || this.deletingThreads.size > 0
       || this.activeThreadOperations.size > 0
       || this.abortOperations.size > 0
@@ -729,9 +721,9 @@ export class MessageHandler {
       failExpired();
       return;
     }
-    // Old peers may still send this retired command with credentials.
-    if (/^\/proxy(?:\s|$)/i.test(content)) {
-      this.sendResponse(message.messageId, threadId, { success: false, error: 'Machine proxy settings were removed. Use /machine add with a direct SSH destination.' }, true);
+    // Old routers can forward retired SSH commands containing credentials.
+    if (/^\/(?:machine|machines|containers|search|view|replace|restore|backups|cancel|proxy)(?:\s|$)/i.test(content)) {
+      this.sendResponse(message.messageId, threadId, { success: false, error: 'Remote machine commands have been removed.' }, true);
       return;
     }
     if (this.deletingThreads.has(threadId)) {
@@ -832,7 +824,7 @@ export class MessageHandler {
           admissionCurrent = isCurrent;
           if (/^\/(?:clear|new|sandbox)(?:\s|$)/.test(content)) this.settingsService.invalidate(threadId);
           await body();
-        }, (!content.startsWith('/')) && !message.workingDirectory && !this.pendingReplaces.has(message.openId || message.messageId), cancelAdmission);
+        }, !content.startsWith('/') && !message.workingDirectory, cancelAdmission);
       }
     } catch (error) {
       if (sourceCurrent() && !admissionCancelled) this.sendResponse(message.messageId, threadId,
@@ -1111,12 +1103,6 @@ export class MessageHandler {
     const queuePaused = this.pausedQueues.has(resolvedThreadId);
     // An idle executor can still have a paused queue. New work must not overtake it.
     if (threadBusy || (ordinaryMessage && (queuedCount > 0 || this.hostWaiters.has(resolvedThreadId) || queuePaused))) {
-      // Allow pending replace even when busy
-      const pendingKey = openId || messageId;
-      if (threadBusy && this.pendingReplaces.has(pendingKey) && content && !content.startsWith('/')) {
-        await this.executePendingReplace(messageId, resolvedThreadId, pendingKey, content);
-        return;
-      }
       if (isSlashCommand || content?.trim().startsWith('/')) {
         this.sendResponse(messageId, resolvedThreadId, {
           success: false,
@@ -1171,7 +1157,7 @@ export class MessageHandler {
     const goalActivation = goalRequest ? { cancelled: false } : undefined;
     if (goalActivation) this.pendingGoalActivations.set(resolvedThreadId, goalActivation);
     const operationToken = this.beginThreadOperation(resolvedThreadId, messageId,
-      (!!resumeMessage || !content?.trim().startsWith('/')) && !workingDirectory && !this.pendingReplaces.has(openId || messageId));
+      (!!resumeMessage || !content?.trim().startsWith('/')) && !workingDirectory);
 
     try {
       this.trackTask(messageId, resolvedThreadId, resumeMessage ? 'Resuming AGY chat' : content || '');
@@ -1198,13 +1184,6 @@ export class MessageHandler {
       await this.threadManager.updateThread(resolvedThreadId, { lastActiveAt: Date.now() });
 
       if (this.cancelledOperations.has(operationToken) || this.activeThreadOperations.get(resolvedThreadId)?.token !== operationToken) return;
-      // Check for pending replace state (user sending file content)
-      const pendingKey = openId || messageId;
-      if (this.pendingReplaces.has(pendingKey) && content && !content.startsWith('/')) {
-        await this.executePendingReplace(messageId, resolvedThreadId, pendingKey, content);
-        return;
-      }
-
       if (resumeMessage) {
         if (!executor.resumeAgyChat) throw new Error('This AGY executor does not support recovery from a Feishu message.');
         const resume = executor.resumeAgyChat.bind(executor);
@@ -1825,19 +1804,6 @@ Use /compact to reduce conversation context or /clear to start a fresh context.`
 - /session - Show this thread's native session binding; /session detach
 - /resume - List this workspace's Pi sessions and connect one after confirmation (Pi only)
 
-Remote Machine commands:
-- /machines - List configured machines
-- /machine add <id> <user> [password] [--destination <host-or-alias>] [--port N] - Configure SSH (destination defaults to ID)
-- /machine remove <id> - Remove a machine
-- /machine show <id> - Show machine details
-- /containers <machineId> - List Docker containers
-- /search <machineId> <path> <pattern> [--container <id>] [--host] - Search files
-- /view <machineId> <filePath> [--container <id>] [--lines N] [--host] - View file
-- /replace <machineId> <filePath> [--container <id>] [--host] - Replace file (with backup)
-- /backups <machineId> [filePath] - List backups
-- /restore <machineId> <backupPath> <targetPath> [--container <id>] [--host] - Restore from backup
-- /cancel - Cancel pending replace operation
-
 You can also use natural language commands to control Claude Code CLI.`,
       });
       return true;
@@ -1987,12 +1953,6 @@ You can also use natural language commands to control Claude Code CLI.`,
         ? { success: true, output: result.output || `✅ Model set to ${modelArg}` }
         : { success: false, error: result.error || 'Failed to set model' }
       );
-      return true;
-    }
-
-    // Machine management commands
-    const machineResult = await this.handleMachineCommand(messageId, threadId, trimmed);
-    if (machineResult) {
       return true;
     }
 
@@ -2595,231 +2555,6 @@ You can also use natural language commands to control Claude Code CLI.`,
       if (!existing.has(name)) return name;
     }
     return `thread-${Date.now()}`;
-  }
-
-  /**
-   * Handle machine management commands
-   * @returns true if command was handled
-   */
-  private async handleMachineCommand(
-    messageId: string,
-    threadId: string,
-    trimmed: string
-  ): Promise<boolean> {
-    // /machines - list all machines
-    if (trimmed === '/machines') {
-      const result = await this.machineCommands.listMachines();
-      this.sendResponse(messageId, threadId, result);
-      return true;
-    }
-
-    // /machine add|remove|show
-    if (trimmed.startsWith('/machine ')) {
-      const parts = trimmed.slice('/machine '.length).trim().split(/\s+/);
-      const subCmd = parts[0];
-
-      if (subCmd === 'add') {
-        const tokens = parts.slice(1);
-        const flags = this.parseFlags(tokens);
-        const invalidFlag = tokens.some((token, index) => token.startsWith('--') &&
-          (!['--port', '--destination'].includes(token) || !tokens[index + 1] || tokens[index + 1].startsWith('--')));
-        const args = flags.positional;
-        if (args.length < 2 || args.length > 3 || invalidFlag) {
-          this.sendResponse(messageId, threadId, {
-            success: false,
-            error: 'Usage: /machine add <id> <user> [password] [--destination <host-or-alias>] [--port N]',
-          });
-          return true;
-        }
-        const port = flags.named.port === undefined ? undefined : Number(flags.named.port);
-        const result = await this.machineCommands.addMachine(args[0], args[1], args[2], port, flags.named.destination);
-        this.sendResponse(messageId, threadId, result);
-        return true;
-      }
-
-      if (subCmd === 'remove' && parts[1]) {
-        const result = await this.machineCommands.removeMachine(parts[1]);
-        this.sendResponse(messageId, threadId, result);
-        return true;
-      }
-
-      if (subCmd === 'show' && parts[1]) {
-        const result = this.machineCommands.showMachine(parts[1]);
-        this.sendResponse(messageId, threadId, result);
-        return true;
-      }
-
-      this.sendResponse(messageId, threadId, {
-        success: false,
-        error: 'Usage: /machine add|remove|show <id> ...',
-      });
-      return true;
-    }
-
-    // /containers <machineId>
-    if (trimmed.startsWith('/containers ')) {
-      const machineId = trimmed.slice('/containers '.length).trim();
-      const result = await this.machineCommands.listContainers(machineId);
-      this.sendResponse(messageId, threadId, result);
-      return true;
-    }
-
-    // /search <machineId> <path> <pattern> [--container <id>] [--host]
-    if (trimmed.startsWith('/search ')) {
-      const flags = this.parseFlags(trimmed.slice('/search '.length).trim().split(/\s+/));
-      if (flags.positional.length < 3) {
-        this.sendResponse(messageId, threadId, {
-          success: false,
-          error: 'Usage: /search <machineId> <path> <pattern> [--container <id>] [--host]',
-        });
-        return true;
-      }
-      const containerId = flags.boolean.has('host') ? undefined : (flags.named.container || 'welding');
-      const result = await this.machineCommands.searchFiles(
-        flags.positional[0], flags.positional[1], flags.positional[2],
-        containerId
-      );
-      this.sendResponse(messageId, threadId, result);
-      return true;
-    }
-
-    // /view <machineId> <filePath> [--container <id>] [--lines N] [--host]
-    if (trimmed.startsWith('/view ')) {
-      const flags = this.parseFlags(trimmed.slice('/view '.length).trim().split(/\s+/));
-      if (flags.positional.length < 2) {
-        this.sendResponse(messageId, threadId, {
-          success: false,
-          error: 'Usage: /view <machineId> <filePath> [--container <id>] [--lines N] [--host]',
-        });
-        return true;
-      }
-      const lines = flags.named.lines ? parseInt(flags.named.lines, 10) : undefined;
-      const containerId = flags.boolean.has('host') ? undefined : (flags.named.container || 'welding');
-      const result = await this.machineCommands.viewFile(
-        flags.positional[0], flags.positional[1],
-        containerId, lines
-      );
-      this.sendResponse(messageId, threadId, result);
-      return true;
-    }
-
-    // /replace <machineId> <filePath> [--container <id>] [--host]
-    if (trimmed.startsWith('/replace ')) {
-      const flags = this.parseFlags(trimmed.slice('/replace '.length).trim().split(/\s+/));
-      if (flags.positional.length < 2) {
-        this.sendResponse(messageId, threadId, {
-          success: false,
-          error: 'Usage: /replace <machineId> <filePath> [--container <id>] [--host]',
-        });
-        return true;
-      }
-      const containerId = flags.boolean.has('host') ? undefined : (flags.named.container || 'welding');
-      const result = this.machineCommands.initiateReplace(
-        flags.positional[0], flags.positional[1],
-        containerId
-      );
-      if (result.success && result.pending) {
-        const pendingKey = this.currentOpenId || messageId;
-        const pending = { ...result.pending, messageId, openId: this.currentOpenId };
-        this.pendingReplaces.set(pendingKey, pending);
-      }
-      this.sendResponse(messageId, threadId, { success: result.success, output: result.output, error: result.error });
-      return true;
-    }
-
-    // /cancel - cancel pending replace
-    if (trimmed === '/cancel') {
-      const pendingKey = this.currentOpenId || messageId;
-      if (this.pendingReplaces.has(pendingKey)) {
-        this.pendingReplaces.delete(pendingKey);
-        this.sendResponse(messageId, threadId, { success: true, output: 'Pending replace operation cancelled.' });
-      } else {
-        this.sendResponse(messageId, threadId, { success: true, output: 'No pending operation to cancel.' });
-      }
-      return true;
-    }
-
-    // /backups <machineId> [filePath]
-    if (trimmed.startsWith('/backups')) {
-      const args = trimmed.slice('/backups'.length).trim().split(/\s+/).filter(Boolean);
-      if (args.length < 1) {
-        this.sendResponse(messageId, threadId, {
-          success: false,
-          error: 'Usage: /backups <machineId> [filePath]',
-        });
-        return true;
-      }
-      const result = await this.machineCommands.listBackups(args[0], args[1]);
-      this.sendResponse(messageId, threadId, result);
-      return true;
-    }
-
-    // /restore <machineId> <backupPath> <targetPath> [--container <id>] [--host]
-    if (trimmed.startsWith('/restore ')) {
-      const flags = this.parseFlags(trimmed.slice('/restore '.length).trim().split(/\s+/));
-      if (flags.positional.length < 3) {
-        this.sendResponse(messageId, threadId, {
-          success: false,
-          error: 'Usage: /restore <machineId> <backupPath> <targetPath> [--container <id>] [--host]',
-        });
-        return true;
-      }
-      const containerId = flags.boolean.has('host') ? undefined : (flags.named.container || 'welding');
-      const result = await this.machineCommands.restoreBackup(
-        flags.positional[0], flags.positional[1], flags.positional[2],
-        containerId
-      );
-      this.sendResponse(messageId, threadId, result);
-      return true;
-    }
-
-    return false;
-  }
-
-  /**
-   * Execute a pending replace operation
-   */
-  private async executePendingReplace(
-    messageId: string,
-    threadId: string,
-    pendingKey: string,
-    content: string
-  ): Promise<void> {
-    const pending = this.pendingReplaces.get(pendingKey);
-    if (!pending) {
-      this.sendResponse(messageId, threadId, { success: false, error: 'No pending replace operation found.' });
-      return;
-    }
-
-    this.pendingReplaces.delete(pendingKey);
-    const result = await this.machineCommands.executeReplace(pending, content);
-    this.sendResponse(messageId, threadId, result);
-  }
-
-  /**
-   * Parse flags from argument array
-   */
-  private parseFlags(args: string[]): { positional: string[]; named: Record<string, string>; boolean: Set<string> } {
-    const positional: string[] = [];
-    const named: Record<string, string> = {};
-    const booleanFlags = new Set<string>();
-    const knownBooleans = new Set(['host']);
-
-    for (let i = 0; i < args.length; i++) {
-      if (args[i].startsWith('--')) {
-        const key = args[i].slice(2);
-        if (knownBooleans.has(key)) {
-          booleanFlags.add(key);
-        } else if (i + 1 < args.length) {
-          named[key] = args[i + 1];
-          i++;
-        }
-      } else {
-        positional.push(args[i]);
-      }
-    }
-
-    return { positional, named, boolean: booleanFlags };
   }
 
   /**

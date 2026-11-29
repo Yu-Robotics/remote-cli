@@ -22,7 +22,6 @@ From CLI 1.6.204, Claude Code model aliases show the alias name followed by the 
 - **Multi-Backend Support**: Supports Claude Code, AGY CLI (Antigravity), Codex CLI (OpenAI), OpenCode CLI, Kimi Code CLI, ZCode, and Pi
 - **Image Input and Output**: Forward Feishu images to supported backends and return Codex native image output. All backends can return local images through file paths or Markdown image links; files must be inside an allowed directory and no larger than 2 MiB. AGY does not accept image input.
 - **Multi-session (Threads)**: Create independent chat threads to parallelize tasks
-- **Remote Machine Management**: Control remote servers or Docker via SSH
 - **Persistent Process**: Long-running AI process with bidirectional streaming
 - **Automatic Updates**: Install the newer Router's exact version when idle. Manual clients keep running and use the update on their next start; supervised non-interactive clients exit for an immediate restart.
 - **Task Recovery**: With a compatible Router, running tasks resume output on a usable surviving card or a new card with an output-gap notice. Recovery retries use bounded backoff; disconnected output is not buffered or replayed, even after recovery is paused.
@@ -323,7 +322,7 @@ Tips use reviewed bundled content and static PNGs, with no model calls or catalo
 probes. Some examples require a compatible CLI; the backend tip includes the text
 command alternative for clients without settings cards.
 
-### Threads & Machines
+### Threads
 
 From CLI 1.6.209, new managed Git tasks automatically preserve ordinary external symbolic links without requiring a per-link whitelist. Git artifacts retain the original link text, while worker checkouts map external links to their original canonical targets so relative links do not change meaning after relocation. Target contents are never copied. Changes through a shared link affect the original target directly and are not captured, merged, reverted, or backed up by delegation artifacts. Concurrent workers may access the same shared target. Worktrees are not an OS sandbox, and these checks do not restrict arbitrary filesystem access by a full-permission backend. This is a local CLI change; the Router protocol remains unchanged. Repository-local links, including links replacing tracked directories, still retain their existing checkpoint behavior without traversing stale indexed children or changing the source index.
 
@@ -695,13 +694,6 @@ existing thread-scoped `/delegation reset [backend]` command when idle.
 | Command | Description |
 |---------|-------------|
 | `/thread list/new/delete` | Manage session threads |
-| `/machines` | List configured remote machines |
-| `/machine add/remove/show` | Manage remote SSH machines |
-| `/containers <ID>` | List Docker containers on a machine |
-| `/search/view/replace` | Remote file operations |
-| `/backups/restore` | Manage remote file backups |
-
-Register a host or SSH config alias with `/machine add <id> <user> [password] [--destination <host-or-alias>] [--port N]`. The destination defaults to the ID and SSH chooses the port unless overridden. If an older record needs a destination, confirm the intended host or alias and re-add it with the same ID.
 
 ### AI CLI Commands Passthrough
 
