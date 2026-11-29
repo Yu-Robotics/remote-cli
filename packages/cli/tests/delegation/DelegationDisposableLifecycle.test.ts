@@ -851,7 +851,7 @@ describe('disposable delegation lifecycle', { timeout: 30_000 }, () => {
     workers[0].finish({ success: true });
     const [result] = await collectResults(scope);
     capture.mockRestore();
-    expect(await lifecyclePhase('checkArtifactCloseout fixture state', () => scope.checkArtifactCloseout())).toMatchObject([{ taskId: result.taskId, status: 'unavailable' }]);
+    expect(await lifecyclePhase('check the preserved checkout before offline discard', () => scope.checkArtifactCloseout())).toMatchObject([{ taskId: result.taskId, status: 'manual-recovery' }]);
     const [lane] = await manager.laneStore.lanesForThread(parent.thread.id);
     await lifecyclePhase('close fixture state', () => scope.close());
     await lifecyclePhase('destroy fixture state', () => manager.destroy());
@@ -942,7 +942,7 @@ describe('disposable delegation lifecycle', { timeout: 30_000 }, () => {
     const issues = await lifecyclePhase('checkArtifactCloseout fixture state', () => scope.checkArtifactCloseout());
     const pending = await lifecyclePhase('pendingArtifactContext fixture state', () => manager.pendingArtifactContext(parent.thread, fixture.root));
     if (process.platform === 'linux') { expect(issues).toEqual([]); expect(pending).not.toContain(result.taskId); }
-    else { expect(issues).toMatchObject([{ taskId: result.taskId, status: 'unavailable' }]); expect(pending).toContain(result.taskId); }
+    else { expect(issues).toMatchObject([{ taskId: result.taskId, status: 'manual-recovery' }]); expect(pending).toContain(result.taskId); }
     expect(await fs.readFile(corrupt, 'utf8')).toBe('{synthetic-invalid-json');
   }, lifecycleBudget(8));
 

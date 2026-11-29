@@ -258,18 +258,12 @@ describe('code-enforced delegated artifact closeout', { timeout: 30_000 }, () =>
 
   it('settles an unavailable failed-worker obligation after actual disposal without perpetual model rounds', async () => {
     vi.spyOn(DelegatedWorkspaceManager.prototype, 'collect').mockRejectedValue(new Error('Fixture storage failure'));
-    const hold = holdWait();
-    const active = run();
-    if (process.platform !== 'linux') {
-      await enterWait(hold.waiting, active);
-      expect(main.execute.mock.calls[1][0]).toContain('unavailable');
-      expect(response()).toBeUndefined();
-      await handler.handleMessage(message('abort', '/abort'));
-    }
-    await active;
+    const wait = vi.spyOn(closeout, 'waitForArtifactCloseout').mockRejectedValue(new Error('Unexpected closeout retry'));
+    await run();
     expect(workerExecutions).toBe(1);
+    expect(main.execute).toHaveBeenCalledOnce();
+    expect(wait).not.toHaveBeenCalled();
     if (process.platform === 'linux') {
-      expect(main.execute).toHaveBeenCalledOnce();
       expect(response()).toMatchObject({ success: true });
       const record = JSON.parse(await fs.readFile(path.join(fixture.directory, '.remote-cli', 'delegation', `${taskId}.json`), 'utf8'));
       expect(record.state).toBe('failed'); expect(record.error).toContain('Failed worker contents were discarded');
@@ -279,8 +273,8 @@ describe('code-enforced delegated artifact closeout', { timeout: 30_000 }, () =>
       expect(socket.send.mock.calls.map(([value]: any[]) => value).find((value: any) => value.type === 'response' && value.messageId === 'after-failure'))
         .toMatchObject({ success: true });
     } else {
-      expect(main.execute).toHaveBeenCalledTimes(2);
-      expect(response()).toMatchObject({ success: false });
+      expect(response()).toMatchObject({ success: false, error: expect.stringContaining('manual recovery') });
+      expect(response().error).toContain(taskId);
     }
   });
 
