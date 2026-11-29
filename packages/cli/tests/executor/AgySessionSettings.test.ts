@@ -13,7 +13,8 @@ describe('AGY initial session settings confirmation', () => {
   });
   it('confirms a model alias before applying an explicit thought-level override', async () => {
     const configure = vi.fn().mockResolvedValueOnce(state('synthetic-model', 'high')).mockResolvedValueOnce(state('synthetic-model', 'low'));
-    await applyAgySessionSettings(state(), configure, { model: 'synthetic-model-high', effort: 'low' });
+    await expect(applyAgySessionSettings(state(), configure, { model: 'synthetic-model-high', effort: 'low' }))
+      .resolves.toBe('synthetic-model');
     expect(configure.mock.calls).toEqual([['model', 'synthetic-model-high'], ['thought_level', 'low']]);
   });
   it.each(['low', 'medium', 'high', 'xhigh'])('accepts exact canonical model/thought aliases for %s', async thought => {

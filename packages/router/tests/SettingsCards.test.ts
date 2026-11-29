@@ -369,6 +369,86 @@ describe('SettingsCards', () => {
     expect(transport.send.mock.calls.at(-1)[1]).toEqual(pending);
   });
 
+  describe('failures that invalidate the CLI snapshot', () => {
+    async function failWith(menu: SettingsMenu, fields: Record<string, unknown>) {
+      const { elements } = present(menu);
+      await cards.click('owner', 'card-1', clickPayload(elements, 'apply', menu.kind === 'delegation' ? 'off' : 'sonnet'));
+      const request = transport.send.mock.calls.at(-1)[1];
+      await cards.resolve('device', { ...request, type: 'settings_result', success: false, ...fields });
+      await flush();
+      return { request, patched: transport.update.mock.calls.at(-1)[1] };
+    }
+
+    it('adopts the fresh menu from the CLI so every control targets the live snapshot', async () => {
+      const { request, patched } = await failWith(modelMenu(), { invalidated: true, error: 'AGY is busy or restarting. Retry when it is idle.',
+        menu: modelMenu({ snapshotId: 'snap-fresh', configuredValue: 'opus' }) });
+      expect(JSON.stringify(patched)).toContain('AGY is busy or restarting');
+      expect(buttonsOf(patched).filter(button => button.behaviors[0].value.op === 'apply' && !button.disabled)).not.toHaveLength(0);
+      await cards.click('owner', 'card-1', clickPayload(patched, 'apply', 'opus'));
+      expect(transport.send.mock.calls.at(-1)[1]).toMatchObject({ snapshotId: 'snap-fresh', operation: 'apply', value: 'opus' });
+      expect(transport.send.mock.calls.at(-1)[1].snapshotId).not.toBe(request.snapshotId);
+    });
+
+    it('retires the card without controls when the CLI offers no usable replacement', async () => {
+      for (const extra of [{}, { menu: { kind: 'model' } }, { menu: modelMenu({ kind: 'effort', snapshotId: 'other-kind' }) },
+        { menu: modelMenu({ threadId: 'thread-2', snapshotId: 'other-thread' }) }]) {
+        transport.update.mockClear();
+        const { patched } = await failWith(modelMenu(), { invalidated: true, error: 'Synthetic rejection.', ...extra });
+        expect(buttonsOf(patched)).toHaveLength(0);
+        const text = JSON.stringify(patched);
+        expect(text).toContain('Synthetic rejection.');
+        expect(text).toContain('Open a new settings card.');
+        await expect(cards.click('owner', 'card-1', { id: 'stale' })).rejects.toThrow();
+        cards.destroy();
+      }
+    });
+
+    it('keeps the retirement guidance when a long reason is bounded', async () => {
+      const { patched } = await failWith(delegationMenu(), { invalidated: true, error: 'x'.repeat(2_000) });
+      expect(buttonsOf(patched)).toHaveLength(0);
+      expect(JSON.stringify(patched)).toContain('Open a new settings card.');
+      expect(JSON.stringify(patched).length).toBeLessThan(1_000);
+    });
+
+    it('stays interactive for ordinary rejections and ignores a menu that is not flagged as invalidating', async () => {
+      const { patched } = await failWith(modelMenu(), { error: 'Synthetic rejection.', menu: modelMenu({ snapshotId: 'ignored' }) });
+      expect(JSON.stringify(patched)).toContain('Synthetic rejection.');
+      await cards.click('owner', 'card-1', clickPayload(patched, 'apply', 'opus'));
+      expect(transport.send.mock.calls.at(-1)[1].snapshotId).toBe('snap-model');
+    });
+
+    it('shows a precise AGY reason and a working card through the actual CLI settings service', async () => {
+      let revision = 'before';
+      const preference = vi.fn(async () => { revision = 'after'; throw new Error('AGY is busy or destroyed.'); });
+      const service = new SettingsService({
+        state: () => ({ threadId: 'thread-1', threadName: 'default', coordinatorBackend: 'agy', followsGlobal: true,
+          revision, configuredModels: {}, configuredEfforts: {}, delegationEnabled: true }),
+        backends: async () => modelMenu().backends,
+        catalog: async () => ({ choices: modelMenu().choices, effectiveSource: 'configured', supportsReset: true }),
+        busy: () => false, threads: () => ['thread-1'], exclusive: (_target, body) => body(),
+        backend: async () => ({ success: true }), preference,
+        delegationSupported: () => true, delegation: async () => ({ success: true }),
+      });
+      transport.send.mockImplementation(async (_device: string, request: any) => {
+        await cards.resolve('device', await service.action(request));
+        return true;
+      });
+      const { elements } = present(await service.open('model', 'thread-1', 'owner'));
+      await cards.click('owner', 'card-1', clickPayload(elements, 'apply', 'sonnet'));
+      await flush();
+      const patched = transport.update.mock.calls.at(-1)[1];
+      const text = JSON.stringify(patched);
+      expect(text).toContain('AGY is busy or restarting. Retry when it is idle.');
+      // The failed attempt invalidated the CLI snapshot, yet the displayed controls still work.
+      preference.mockImplementationOnce(async () => ({ success: true }) as never);
+      await cards.click('owner', 'card-1', clickPayload(patched, 'apply', 'sonnet'));
+      await flush();
+      expect(preference).toHaveBeenCalledTimes(2);
+      expect(transport.send.mock.calls.at(-1)[1].snapshotId).not.toBe(transport.send.mock.calls[0][1].snapshotId);
+      service.destroy();
+    });
+  });
+
   it('allows delegation refresh while busy without backend targeting and rejects unnegotiated cards', async () => {
     const { elements } = present(delegationMenu({ busy: true }));
     const buttons = buttonsOf(elements);

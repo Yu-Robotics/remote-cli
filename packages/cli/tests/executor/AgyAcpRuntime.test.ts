@@ -307,6 +307,62 @@ describe('AGY production fresh-session entry (synthetic native records)', () => 
     client.hook('PostToolUse');
     return { id, log, step };
   }
+  it.each(['main', 'unconfirmed control', 'timeout', 'worker'] as const)(
+    'isolates model selection after a cancelled turn with unfinished command and tool errors: %s', async scenario => {
+      if (scenario === 'worker') executor = new AgyExecutor(new DirectoryGuard([cwd]), {
+        threadId: 'synthetic-worker', initialWorkingDirectory: cwd, delegationWorker: true,
+      });
+      const work = executor.execute('hold').catch(() => undefined);
+      await vi.waitFor(() => expect(last()?.release).toBeDefined());
+      const client = last();
+      client.row('PLANNER_RESPONSE', '');
+      client.rows.at(-1).tool_calls = [{ name: 'run_command', args: {} }];
+      yieldCommand(client);
+      client.row('GENERIC', 'Encountered error in step execution: synthetic failure', 'MODEL', 'ERROR');
+      client.hook('PostInvocation');
+      // Hold the actual ACP reply independently of the user's /abort acknowledgement.
+      vi.spyOn(client, 'sendCancel').mockImplementationOnce(() => {});
+      expect(await executor.abort(scenario === 'timeout' ? 'timed_out' : 'cancelled')).toBe(true);
+      await expect(executor.setModel('next-model')).rejects.toThrow('busy');
+      client.release({ stopReason: 'cancelled' });
+      await work;
+
+      const previousControls = client.controls.length;
+      const setOption = vi.spyOn(client, 'setConfigOption');
+      const session = executor.getSessionId()!;
+      expect(client.rows.some((row: TranscriptRecord) => row.status === 'RUNNING')).toBe(true);
+      if (scenario === 'worker' || scenario === 'timeout') {
+        await expect(executor.setModel('next-model')).rejects.toThrow('idle chat');
+        expect(client.controls).toHaveLength(previousControls);
+      } else {
+        await expect(executor.setEffort('low')).rejects.toThrow('idle chat');
+        native.settingFailure = scenario === 'unconfirmed control';
+        if (native.settingFailure) {
+          await expect(executor.setModel('next-model')).rejects.toThrow('could not be confirmed');
+          expect(executor.getExecutionMetadata().model).not.toBe('next-model');
+        } else {
+          let finishControl!: () => void;
+          native.settingWait = new Promise(resolve => { finishControl = resolve; });
+          const control = executor.setModel('next-model');
+          try {
+            await vi.waitFor(() => expect(client.controls.at(-1)).toEqual(['model', 'next-model']));
+            await expect(executor.setModel('overlapping-model')).rejects.toThrow('busy');
+            expect(await client.callbacks.onPermissionRequest('Idle tool', [{ optionId: 'allow', kind: 'allow_once' }])).toBe(-1);
+            expect(executor.getExecutionMetadata().model).not.toBe('next-model');
+          } finally { finishControl(); }
+          await expect(control).resolves.toMatchObject({ success: true });
+          expect(executor.getExecutionMetadata()).toMatchObject({ model: 'next-model', modelSource: 'reported' });
+        }
+        expect(setOption.mock.calls).toEqual([[session, 'model', 'next-model']]);
+        expect(client.controls.slice(previousControls)).toEqual([['model', 'next-model']]);
+        await expect(executor.execute('fresh human follow-up', { agyHumanMessage: true })).rejects.toThrow();
+        await expect(executor.execute('timer', { hostScheduleSessionId: session })).rejects.toThrow();
+        expect(executor.getSessionId()).toBe(session);
+      }
+      expect(native.clients).toHaveLength(1);
+      expect(client.prompts).toEqual(['hold']);
+    });
+
   function completion(client: ReturnType<typeof last>, task: { id: string; log: string }) {
     const result = `Task id "${task.id}" finished with result:\nCommand exited with code 0.\n\nCommand output:\nFirst line\r\nSecond line\r\n\nLog: ${task.log}`;
     client.row('SYSTEM_MESSAGE', NOTIFICATION_PREFIX + `[Message] timestamp=2026-01-01T00:00:00Z sender=${task.id} priority=MESSAGE_PRIORITY_HIGH content=${result}\n</SYSTEM_MESSAGE>`, 'SYSTEM');
@@ -1623,7 +1679,7 @@ describe('AGY production fresh-session entry (synthetic native records)', () => 
       expect(last().controls.at(-1)).toEqual(['thought_level', 'low']);
       expect(native.clients).toHaveLength(2);
     });
-  it.each(['intact', 'intact parallel', 'changed parallel sibling', 'changed digest', 'missing digest', 'changed generation', 'changed configuration', 'changed stored history',
+  it.each(['intact', 'live model change', 'intact parallel', 'changed parallel sibling', 'changed digest', 'missing digest', 'changed generation', 'changed configuration', 'changed stored history',
     'changed saved planner', 'missing saved receipt', 'changed loaded receipt', 'extra loaded error', 'unconfirmed terminal', 'unconfirmed exit'])(
     'binds ordinary tool error history to its clean retirement: %s', async scenario => {
       const { id, db } = await captureTimedSession();
@@ -1646,6 +1702,13 @@ describe('AGY production fresh-session entry (synthetic native records)', () => 
       client.hook('PostInvocation'); client.hook('PreInvocation', { initialNumSteps: client.cursor });
       client.finish(); client.release({ stopReason: 'end_turn' });
       await expect(turn).resolves.toMatchObject({ success: true });
+      if (scenario === 'live model change') {
+        await expect(executor.setModel('synthetic-next')).resolves.toMatchObject({ success: true });
+        expect(last().controls.at(-1)).toEqual(['model', 'synthetic-next']);
+        expect(last().session).toBe(id);
+        expect(() => executor.checkHostScheduleSession(id)).toThrow();
+        return;
+      }
       native.loadedRows = structuredClone(client.rows) as TranscriptRecord[];
       const rows = structuredClone(native.loadedRows);
       if (scenario === 'changed saved planner') rows.find(row => row.step_index === payload.stepIdx - 1)!.content += 'changed';
@@ -1758,6 +1821,65 @@ describe('AGY production fresh-session entry (synthetic native records)', () => 
     executor = make();
     return { id, pointer, threadHome, db };
   }
+
+  it('saves a catalog model without loading ACP and confirms it on the original authenticated recovery after restart', async () => {
+    const threads = await ThreadManager.initialize(home);
+    const thread = threads.getDefaultThread();
+    await threads.updateThread(thread.id, { workingDirectory: cwd });
+    const { id, pointer } = await savedManualChat(thread.id);
+    const original = await fs.readFile(pointer, 'utf8');
+    const config = { type: 'agy' as const };
+    const guard = new DirectoryGuard([cwd]);
+    const pool = new ThreadExecutorPool(threads, guard, config);
+    const send = vi.fn();
+    const cli = new MessageHandler({ send, onClose: () => {}, isConnected: () => true } as any, pool, threads, guard,
+      { get: (key: string) => key === 'executor' ? config : undefined, getConfigDir: () => home } as any);
+    const current = pool.getExecutor(thread.id) as AgyExecutor;
+    vi.spyOn(current, 'listModels').mockResolvedValue([{ id: 'next-model', displayName: 'Next' }]);
+    vi.spyOn(current, 'getAccountUsage').mockResolvedValue(null);
+    const command = async (content: string) => {
+      await cli.handleMessage({ type: 'command', messageId: randomUUID(), threadId: thread.id, content, isSlashCommand: true });
+      return send.mock.calls.filter(([frame]) => frame.type === 'response').at(-1)?.[0];
+    };
+    try {
+      expect(await command('/model nonexistent')).toMatchObject({ success: false });
+      expect(threads.getThread(thread.id)?.models?.agy).toBeUndefined();
+      expect(await command('/model next-model')).toMatchObject({ success: true, output: expect.stringContaining('confirmation is pending') });
+      expect(await command('/status')).toMatchObject({ output: expect.stringContaining('next-model (configured, native confirmation pending)') });
+      expect(await fs.readFile(pointer, 'utf8')).toBe(original);
+      expect(native.clients).toHaveLength(0);
+      const loaded = await ThreadManager.initialize(home);
+      expect(loaded.getThread(thread.id)?.models?.agy).toBe('next-model');
+      const restarted = new ThreadExecutorPool(loaded, guard, config);
+      executor = restarted.getExecutor(thread.id) as AgyExecutor;
+      await expect(executor.execute('unauthenticated')).rejects.toThrow('pending work is unconfirmed');
+      await expect(executor.execute('timer', { hostScheduleSessionId: id })).rejects.toThrow();
+      expect(native.clients).toHaveLength(0);
+      await expect(resume('fresh authenticated objective')).resolves.toMatchObject({ success: true });
+      expect(last().session).toBe(id);
+      expect(last().controls).toContainEqual(['model', 'next-model']);
+      expect(last().prompts).toEqual(['fresh authenticated objective']);
+      expect(executor.getExecutionMetadata()).toMatchObject({ model: 'next-model', modelSource: 'reported' });
+    } finally { await cli.destroy(); }
+  });
+
+  it('keeps the previous preference when cold model persistence fails or the selection changes during discovery', async () => {
+    const { pointer } = await savedManualChat();
+    const original = executor.getExecutionMetadata();
+    const catalog = vi.spyOn(executor, 'listModels').mockResolvedValue([{ id: 'next-model', displayName: 'Next' }]);
+    const persist = vi.fn(async () => { throw new Error('Synthetic settings write failure'); });
+    await expect(executor.configureAgyRecoveryModel('next-model', persist)).rejects.toThrow('settings write failure');
+    expect(executor.getExecutionMetadata()).toEqual(original);
+    catalog.mockImplementationOnce(async () => {
+      const previous = JSON.parse(await fs.readFile(pointer, 'utf8'));
+      await fs.writeFile(pointer, JSON.stringify({ ...previous, hostGeneration: randomUUID() }));
+      return [{ id: 'next-model', displayName: 'Next' }];
+    });
+    await expect(executor.configureAgyRecoveryModel('next-model', persist)).rejects.toThrow('conversation changed');
+    expect(persist).toHaveBeenCalledTimes(1);
+    expect(executor.getExecutionMetadata()).toEqual(original);
+    expect(native.clients).toHaveLength(0);
+  });
 
   it.each(['default', 'named'])('loads the original AGY conversation from an ordinary Feishu event on the %s thread', async target => {
     const store = new JsonStore(path.join(home, 'bindings.json'), 0);
@@ -3319,7 +3441,7 @@ describe('review regressions through the AGY executor and runtime', () => {
     await expect(executor.resetContext()).rejects.toThrow('pending'); release(); await pending;
   });
 
-  it('routes /abort to an active AGY foreground turn without a settings change', async () => {
+  it('routes /abort and confirms /model on the same live AGY conversation with incomplete tool history', async () => {
     const threads = await ThreadManager.initialize(home);
     const threadId = threads.getDefaultThread().id;
     await threads.updateThread(threadId, { workingDirectory: cwd, delegation: false });
@@ -3341,10 +3463,25 @@ describe('review regressions through the AGY executor and runtime', () => {
       });
       expect(pool.getExecutor(threadId).isBusy?.()).toBe(true);
       expect(last().controls).toEqual([]);
+      const client = last();
+      const session = pool.getExecutor(threadId).getSessionId?.();
+      client.row('PLANNER_RESPONSE', '');
+      client.rows.at(-1).tool_calls = [{ name: 'run_command', args: {} }];
+      client.row('GENERIC', 'Synthetic outstanding command', 'MODEL', 'RUNNING');
+      client.row('GENERIC', 'Encountered error in step execution: synthetic failure', 'MODEL', 'ERROR');
+      client.hook('PostInvocation');
       await command('/abort', 'abort');
       expect(send).toHaveBeenCalledWith(expect.objectContaining({ type: 'response', messageId: 'abort',
         openId: 'synthetic-owner', threadId, success: true, output: expect.stringContaining('AGY foreground cancelled') }));
       expect(last().cancelled).toBe(true);
+      await turn;
+      await command('/model synthetic-next', 'model');
+      expect(send).toHaveBeenCalledWith(expect.objectContaining({ type: 'response', messageId: 'model',
+        success: true, output: expect.stringContaining('AGY model confirmed: synthetic-next') }));
+      expect(threads.getThread(threadId)?.models?.agy).toBe('synthetic-next');
+      expect(pool.getExecutor(threadId).getSessionId?.()).toBe(session);
+      expect(client.controls).toEqual([['model', 'synthetic-next']]);
+      expect(client.prompts).toEqual([expect.stringMatching(/(?:^|\n)hold$/)]);
     } finally {
       last()?.release?.({ stopReason: 'cancelled' });
       await turn;

@@ -55,6 +55,8 @@ export interface ExecuteOptions {
 export interface ExecuteResult {
   /** The pinned AGY turn returned a verified native failure terminal. */
   confirmedHostScheduleFailure?: true;
+  /** Preference saved without starting a detached AGY conversation. */
+  modelPendingConfirmation?: true;
   success: boolean;
   output?: string;
   error?: string;
@@ -206,6 +208,7 @@ export interface IExecutor {
   compact?(onStream?: (chunk: string) => void): Promise<ExecuteResult>;
   compactWhenFull?(onStream?: (chunk: string) => void): Promise<ExecuteResult>;
   /** Switch the active model for this executor. */
+  configureAgyRecoveryModel?(model: string | undefined, persist: () => Promise<void>): Promise<ExecuteResult | undefined>;
   setModel?(model: string, onStream?: (chunk: string) => void): Promise<ExecuteResult>;
   /** Clear a model override so the backend default is used. */
   clearModel?(): Promise<void> | void;

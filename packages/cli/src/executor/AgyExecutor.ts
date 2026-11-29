@@ -789,7 +789,12 @@ export class AgyExecutor implements IExecutor {
 
   getCurrentWorkingDirectory(): string { return this.currentWorkingDirectory; }
   getSessionId(): string | null { return this.conversationId; }
-  getExecutionMetadata() { return configuredExecutionMetadata(this.model, this.effort); }
+  getExecutionMetadata() {
+    const metadata = configuredExecutionMetadata(this.model, this.effort);
+    const reported = this.acp?.reportedModel;
+    if (reported) { metadata.model = reported; metadata.modelSource = 'reported'; }
+    return metadata;
+  }
   isProcessRunning(): boolean { return !!this.acp?.running; }
   isBusy(): boolean { return this.isProcessing || this.transitioning || this.shutdownUncertain || !!this.acp?.busy; }
   hasUncertainShutdown(): boolean { return this.shutdownUncertain; }
@@ -1036,7 +1041,35 @@ export class AgyExecutor implements IExecutor {
     }
     finally { this.transitioning = false; }
   }
+  /** Record only the preference. Foreground recovery retains ownership of loading the pointer. */
+  async configureAgyRecoveryModel(model: string | undefined, persist?: () => Promise<void>): Promise<ExecuteResult | undefined> {
+    const id = this.conversationId;
+    if (!id || this.delegationWorker || this.legacy || this.resumeCurrent || this.acp && !this.acp.exitedBetweenTurns) return;
+    if (!this.acp && this.ownedPointer && !this.awaitingManualRecovery) return;
+    const pointer = this.hostSelection(id);
+    // Clean checkpoints bind the old model and can authorize pinned timers.
+    // Only the authenticated recovery path can consume this deferred preference.
+    if (Object.hasOwn(pointer, 'hostScheduleCheckpoint') || !pointer.hostGeneration) return;
+    if (this.isBusy()) throw new Error('AGY is busy.');
+    this.assertHostScheduleOwner(id);
+    if (this.acp) this.verifyLiveMainSelection(id);
+    const original = this.manualSelection(id);
+    this.transitioning = true;
+    try {
+      if (model !== undefined && !(await this.listModels()).some(entry => entry.id === model)) {
+        return { success: false, error: 'The requested model is unavailable in the current AGY model catalog.' };
+      }
+      this.assertHostScheduleOwner(id, true);
+      if (!isDeepStrictEqual(this.manualSelection(id), original)) throw new Error('The selected AGY conversation changed.');
+      await persist?.();
+      this.model = model;
+      return { success: true, modelPendingConfirmation: true,
+        output: `AGY model configured: ${model ?? 'backend default'}. Native confirmation is pending the next authenticated message in this thread.` };
+    } finally { this.transitioning = false; }
+  }
   async setModel(model: string): Promise<ExecuteResult> {
+    const deferred = await this.configureAgyRecoveryModel(model);
+    if (deferred) return deferred;
     await this.settings({ model }); this.model = model;
     return { success: true, output: `AGY model confirmed: ${model}.` };
   }
@@ -1122,7 +1155,7 @@ export class AgyExecutor implements IExecutor {
             return;
           }
           try {
-            const models = parseAgyModels(stdout, this.model);
+            const models = parseAgyModels(stdout, this.acp?.reportedModel ?? this.model);
             if (!models.length) {
               throw new Error('AGY returned no usable model entries. Refresh and check the installed AGY version.');
             }

@@ -20,7 +20,7 @@ function selection(session: AcpSessionResult, category: 'model' | 'thought_level
 /** Confirm native state from control replies, including AGY model/thought-level
  * slug aliases. Never infer success from an RPC acknowledgement alone. */
 export async function applyAgySessionSettings(session: AcpSessionResult,
-  configure: Parameters<AcpSessionSetup>[1], requested: { model?: string; effort?: string; mode?: string }): Promise<void> {
+  configure: Parameters<AcpSessionSetup>[1], requested: { model?: string; effort?: string; mode?: string }): Promise<string | undefined> {
   let state = session;
   let model = selection(session, 'model')?.currentValue;
   if (requested.model !== undefined) {
@@ -51,5 +51,5 @@ export async function applyAgySessionSettings(session: AcpSessionResult,
       if (selection(state, 'mode')?.currentValue !== requested.mode) throw new AgySessionSettingsError('mode');
     } catch { throw new AgySessionSettingsError('mode'); }
   }
-
+  return selection(state, 'model')?.currentValue;
 }

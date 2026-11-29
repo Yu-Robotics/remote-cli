@@ -13,6 +13,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 - Corrected deployment, protocol, security, backend-switching, and release instructions; marked superseded plans and test reports as historical.
 
+## [1.6.296] - 2026-11-29
+
+### Fixed
+- Save validated model preferences for checkpointless offline AGY main conversations and confirm them on authenticated resume. Allow live model changes after settled foreground tool errors or a settled explicit main-chat abort. Refresh or retire invalid settings cards after failed mutations and report recognized AGY blockers.
+
 ## [1.6.295] - 2026-11-29
 
 ### Fixed

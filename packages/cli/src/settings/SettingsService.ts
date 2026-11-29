@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'crypto';
 import type { ExecuteResult } from '../executor/IExecutor';
 import type { SettingsActionMessage, SettingsBackend, SettingsBackendInfo, SettingsChoice, SettingsKind, SettingsMenu, SettingsResultMessage, SettingsScope } from '../types/Settings';
 import { SettingsBusyError } from './SettingsAdmission';
+import { settingsFailureReason } from './SettingsFailure';
 
 export interface SettingsState {
   threadId: string;
@@ -150,8 +151,9 @@ export class SettingsService {
 
   async action(request: SettingsActionMessage, allowDelegation = true): Promise<SettingsResultMessage> {
     this.prune();
-    const failure = (error: string): SettingsResultMessage => ({ type: 'settings_result', messageId: request.messageId,
-      openId: request.openId, threadId: request.threadId, snapshotId: request.snapshotId, success: false, error, timestamp: this.now() });
+    const failure = (error: string, extra: Partial<SettingsResultMessage> = {}): SettingsResultMessage => ({ type: 'settings_result',
+      messageId: request.messageId, openId: request.openId, threadId: request.threadId, snapshotId: request.snapshotId,
+      success: false, error, timestamp: this.now(), ...extra });
     if (this.destroyed || !validString(request.messageId, 200) || !validString(request.openId) || !validString(request.threadId, 100)
       || !validString(request.snapshotId, 100) || !['view', 'apply', 'reset', 'follow_global'].includes(request.operation)) {
       return failure('Invalid settings action.');
@@ -167,8 +169,23 @@ export class SettingsService {
     // Defer body by one microtask so every concurrent retry sees this reservation.
     const receipt: Receipt = { digest, expiresAt: this.now() + RECEIPT_TTL, pending: true, delegation, result: Promise.resolve(null as never) };
     receipt.result = Promise.resolve().then(async () => {
+      // Set once the request matched its own snapshot; only then may a fresh card be returned.
+      let verified: Snapshot | undefined;
+      let mutated: SettingsBackend | undefined;
+      const rejected = async (error: string): Promise<SettingsResultMessage> => {
+        if (this.usable(request)) return failure(error);
+        // The snapshot is dead (a mutation attempt, expiry or a state change): never leave its controls live.
+        let fresh: SettingsMenu | undefined;
+        if (verified && !this.destroyed) {
+          try { fresh = await this.open(verified.menu.kind as Exclude<SettingsKind, 'directory'>, verified.menu.threadId, request.openId,
+            verified.menu.kind === 'backend' || verified.menu.kind === 'delegation' ? undefined : verified.menu.targetBackend); }
+          catch { /* The card retires instead of keeping dead controls. */ }
+        }
+        return failure(error, { invalidated: true, ...(fresh ? { menu: fresh } : {}) });
+      };
       try {
         const record = this.validate(request);
+        verified = record;
         const menu = record.menu;
         const speed = request.setting === 'speed';
         if (speed && (menu.kind !== 'model' || !menu.speed || !['apply', 'reset'].includes(request.operation))) throw new SettingsValidationError('Speed is unavailable on this card.');
@@ -200,6 +217,7 @@ export class SettingsService {
           if (affected.some(id => this.dependencies.busy(id, undefined, menu.kind !== 'backend', menu.kind))) throw new SettingsValidationError('An affected thread became busy. No setting was applied.');
           const backend = menu.kind === 'backend' && request.operation === 'apply' ? request.value as SettingsBackend : menu.targetBackend;
           if (menu.kind !== 'delegation' && request.operation !== 'follow_global' && !installed.some(entry => entry.value === backend && entry.installed)) throw new SettingsValidationError('This backend is no longer available.');
+          if (menu.kind === 'model' || menu.kind === 'effort') mutated = backend;
           try {
             return menu.kind === 'backend'
               ? await this.dependencies.backend(menu.threadId, backend, scope, request.operation === 'follow_global')
@@ -207,21 +225,27 @@ export class SettingsService {
               : await this.dependencies.preference(menu.threadId, backend, speed ? 'speed' : menu.kind as 'model' | 'effort', request.operation === 'reset' ? undefined : request.value);
           } finally { this.invalidate(scope === 'all' ? undefined : menu.threadId); }
         });
-        if (!result.success) return failure('The setting was not confirmed as applied. Check backend state and refresh before retrying.');
+        if (!result.success) return rejected(settingsFailureReason(menu.targetBackend, result.error));
         // Applied state is durable before this optional refresh; a catalog error cannot reverse it.
         let fresh: SettingsMenu | undefined;
         try { fresh = await this.open(menu.kind, menu.threadId, request.openId,
           menu.kind === 'backend' ? undefined : menu.targetBackend); } catch { /* Preserve the positive acknowledgement. */ }
         return { ...failure(''), success: true, error: undefined,
-          notice: menu.kind === 'delegation' ? 'Delegation setting applied to this thread. Future commands will use the updated setting.'
+          notice: result.modelPendingConfirmation ? 'AGY model preference saved. Native confirmation is pending the next authenticated message in this thread.'
+            : menu.kind === 'delegation' ? 'Delegation setting applied to this thread. Future commands will use the updated setting.'
             : 'Setting applied. Future commands and worker launches will use the updated preference.', menu: fresh };
       } catch (error) {
-        return failure(error instanceof SettingsValidationError || error instanceof SettingsBusyError
-          ? literal(error.message) : 'Settings could not be confirmed. Refresh and check backend state before retrying.');
+        return rejected(error instanceof SettingsValidationError || error instanceof SettingsBusyError ? literal(error.message)
+          : settingsFailureReason(mutated ?? verified?.menu.targetBackend ?? 'codex', (error as Error | undefined)?.message));
       } finally { receipt.pending = false; }
     });
     this.receipts.set(request.messageId, receipt);
     return receipt.result;
+  }
+
+  /** Whether the request's snapshot could still be validated right now. */
+  private usable(request: SettingsActionMessage): boolean {
+    try { this.validate(request); return true; } catch { return false; }
   }
 
   private validate(request: SettingsActionMessage): Snapshot {

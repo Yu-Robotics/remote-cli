@@ -100,6 +100,9 @@ const MAX_CHOICES = 512;
 const LIMITS = { id: 100, label: 80, value: 512, reason: 160, notice: 300 } as const;
 
 const EXPIRED = 'This settings card has expired. Run the command again.';
+const RETIRED_SUFFIX = 'This card is no longer active. Open a new settings card.';
+// Leave room for the suffix inside the notice bound.
+const RETIRED_ERROR_MAX = LIMITS.notice - RETIRED_SUFFIX.length - 1;
 
 function bounded(value: unknown, max: number): string | undefined {
   if (typeof value !== 'string') return undefined;
@@ -396,7 +399,22 @@ export class SettingsCards {
           return;
         }
       } else {
-        state.notice = bounded(message.error, LIMITS.notice) ?? 'The CLI rejected the change.';
+        const error = bounded(message.error, message.invalidated ? RETIRED_ERROR_MAX : LIMITS.notice) ?? 'The CLI rejected the change.';
+        const fresh = message.invalidated && message.menu
+          ? sanitizeSettingsMenu(message.menu, this.transport.speedAvailable?.(deviceId) === true) : undefined;
+        if (fresh && fresh.kind === state.menu.kind && fresh.threadId === state.menu.threadId) {
+          // The failed attempt invalidated the CLI snapshot; adopt its replacement so no control is dead.
+          state.menu = fresh;
+          state.page = 0;
+          if (fresh.kind !== 'backend') state.draftScope = 'thread';
+          state.notice = error;
+        } else if (message.invalidated) {
+          // The CLI no longer honors this snapshot and offered no usable replacement.
+          this.setTerminal(state, `${error} ${RETIRED_SUFFIX}`);
+          return;
+        } else {
+          state.notice = error;
+        }
       }
       this.touch(state);
       return;

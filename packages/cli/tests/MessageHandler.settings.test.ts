@@ -37,7 +37,7 @@ async function fixture(temporaryRoot = tmpdir()) {
     clearBackendOverrides: vi.fn(async () => { threads.forEach(thread => { delete thread.backend; }); }),
   };
   const pool = {
-    getExecutor: vi.fn(() => executor), getBackendKey: vi.fn((id: string) => threads.find(thread => thread.id === id)?.backend ?? (config.type === 'auto' ? 'claude' : config.type)),
+    getExistingExecutor: vi.fn(() => executor), getExecutor: vi.fn(() => executor), getBackendKey: vi.fn((id: string) => threads.find(thread => thread.id === id)?.backend ?? (config.type === 'auto' ? 'claude' : config.type)),
     getSummaries: vi.fn(() => threads.map(thread => ({ id: thread.id, name: thread.name, status: busy.has(thread.id) ? 'running' : 'idle' }))),
     isThreadBusy: vi.fn((id: string) => busy.has(id)), setThreadBusy: vi.fn((id: string, value: boolean) => { value ? busy.add(id) : busy.delete(id); }),
     setThreadError: vi.fn(), destroyAll: vi.fn(async () => {}), destroyThread: vi.fn(async () => {}),
@@ -414,6 +414,21 @@ describe('settings cards command integration', () => {
     expect(all.success).toBe(true);
     expect(f.pool.switchBackend).toHaveBeenCalledWith(expect.objectContaining({ type: 'codex' }));
     expect(f.threads.every(thread => thread.backend === undefined)).toBe(true);
+  });
+
+  it('distinguishes a deferred AGY preference from the live native model on a settings card', async () => {
+    f.threads[0].backend = 'agy';
+    Object.assign(f.executor, { configureAgyRecoveryModel: async (_value: string, persist: () => Promise<void>) => {
+      await persist();
+      return { success: true, modelPendingConfirmation: true };
+    } });
+    const opened = await f.open('model');
+    const result = await f.action(opened, { value: 'model-b' });
+    expect(result.notice).toContain('Native confirmation is pending');
+    expect(result.menu).toMatchObject({ configuredValue: 'model-b', effectiveSource: 'unknown' });
+    expect(result.menu.effectiveValue).toBeUndefined();
+    Object.assign(f.executor, { getExecutionMetadata: () => ({ model: 'model-b', modelSource: 'reported' }) });
+    expect(await f.open('model')).toMatchObject({ configuredValue: 'model-b', effectiveValue: 'model-b', effectiveSource: 'native' });
   });
 
   it('follows the global backend without deleting native conversation data', async () => {

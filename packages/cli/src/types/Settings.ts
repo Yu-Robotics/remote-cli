@@ -71,6 +71,9 @@ export interface SettingsResultMessage {
   success: boolean;
   error?: string;
   notice?: string;
+  /** A failure may carry a fresh menu so the card keeps working controls. */
   menu?: SettingsMenu;
+  /** True when the request's snapshot is no longer honored. Without a usable fresh menu, controls must be retired. */
+  invalidated?: boolean;
   timestamp: number;
 }

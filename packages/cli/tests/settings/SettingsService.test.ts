@@ -153,6 +153,17 @@ describe('immutable settings menus and acknowledged mutations', () => {
     expect(f.dependencies.preference).toHaveBeenCalledWith('thread-a', 'agy', 'model', 'model-a');
   });
 
+  it('acknowledges a persisted AGY preference awaiting native confirmation', async () => {
+    const f = fixture();
+    f.states.get('thread-a')!.coordinatorBackend = 'agy';
+    f.catalog.effectiveSource = 'configured';
+    const menu = await f.service.open('model', 'thread-a', 'owner-a', 'agy');
+    vi.mocked(f.dependencies.preference).mockResolvedValueOnce({ success: true, modelPendingConfirmation: true });
+    const result = await f.service.action(f.action(menu));
+    expect(result).toMatchObject({ success: true, notice: expect.stringContaining('pending the next authenticated message'),
+      menu: { effectiveSource: 'configured' } });
+  });
+
   it.each(['model', 'effort'] as const)('applies and explicitly resets %s with no scope or backend interpolation', async kind => {
     const f = fixture();
     const menu = await f.service.open(kind, 'thread-a', 'owner-a');

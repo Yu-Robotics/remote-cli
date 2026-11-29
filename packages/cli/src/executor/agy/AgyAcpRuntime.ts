@@ -76,6 +76,11 @@ export class AgyAcpRuntime {
   private host?: AgyScheduleHost;
   private chat?: AgyChatHost;
   private settings?: AcpSessionResult;
+  private confirmedModel?: string;
+  get reportedModel(): string | undefined {
+    return this.running && !this.exitedBetweenTurns && this.sessionId && !this.settingsBusy && !this.closing
+      ? this.confirmedModel : undefined;
+  }
   private defaults?: { model?: string; effort?: string };
   private settingsBusy = false;
   private scheduleOperations = 0;
@@ -98,6 +103,9 @@ export class AgyAcpRuntime {
   private humanQueryAdmission?: { open?: () => void };
   private ordinaryMain = false;
   private workerInFlight = false;
+  // Scoped to the last native main prompt on this client. Local cancellation alone
+  // does not establish that ACP has finished processing the original request.
+  private mainPrompt?: { sessionId: string; explicitAbort: boolean; settled: boolean };
   /** Historical worker prefix excluded from live controls (verified abort or recovered assignment). */
   private workerHistory?: AgyVerifiedHistory;
   private workerAbort?: { prefix: AgyVerifiedHistory; confirmed: boolean };
@@ -451,7 +459,7 @@ export class AgyAcpRuntime {
       setStage('session-settings');
       this.defaults = { model: session.configOptions?.find(o => o.id === 'model')?.currentValue, effort: session.configOptions?.find(o => o.id === 'thought_level')?.currentValue };
       this.settings = session;
-      await applyAgySessionSettings(session, async (id, value) => {
+      this.confirmedModel = await applyAgySessionSettings(session, async (id, value) => {
         if (this.closing) throw new Error('AGY startup was retired.');
         const result = await configure(id, value);
         this.settings = result;
@@ -523,6 +531,7 @@ export class AgyAcpRuntime {
     this.host.bind(this.relay);
     }
     void this.client.waitForExit!().then(() => {
+      this.mainPrompt = undefined;
       this.answerQuestion?.(undefined);
       if (!this.closing) {
         this.idleChatExited = !!this.chat && !!this.options.hostScheduleChat && !this.options.worker
@@ -666,7 +675,12 @@ export class AgyAcpRuntime {
       this.workerInFlight = !!this.options.worker;
       let terminal;
       try {
-        terminal = await this.client!.prompt(this.sessionId!, blocks);
+        const sessionId = this.sessionId!;
+        const mainPrompt = !this.options.worker && this.chat && this.active?.hostScheduleSessionId === undefined
+          ? { sessionId, explicitAbort: false, settled: false } : undefined;
+        this.mainPrompt = mainPrompt;
+        terminal = await this.client!.prompt(sessionId, blocks);
+        if (mainPrompt) mainPrompt.settled = terminal.stopReason === 'cancelled' || terminal.stopReason === 'end_turn';
         if (this.workerAbort) this.workerAbort.confirmed = terminal.stopReason === 'cancelled';
       } finally { this.workerInFlight = false; }
       if (terminal.stopReason !== 'end_turn' || !question.pendingCall || !question.args || this.blocked || this.closing
@@ -716,6 +730,7 @@ export class AgyAcpRuntime {
     this.permissions.cancel();
     try {
       const sent = this.cancelForeground();
+      if (sent && reason === 'cancelled' && this.mainPrompt && !this.mainPrompt.settled) this.mainPrompt.explicitAbort = true;
       if (!sent && prefix) this.workerAbort = undefined;
       return sent;
     } catch (error) {
@@ -772,21 +787,39 @@ export class AgyAcpRuntime {
     await this.client?.waitForManagedProcessGroupExit?.();
   }
   async changeSettings(requested: { model?: string; effort?: string; mode?: string; resetModel?: boolean; resetEffort?: boolean }): Promise<void> {
-    if (this.busy || !this.reusable) throw new Error('AGY settings require idle chat without retained native schedules or uncertain work.');
+    const settledModelChange = (requested.model !== undefined || requested.resetModel === true)
+      && !this.options.worker && this.running && this.hostScheduleSettled
+      && this.checkpointEligible && this.chat?.hasForegroundToolErrors && !this.pendingMutation
+      && !this.permissionDeclined && !this.commands?.liveDenial && !this.options.commandCheckpoint?.idleDenialHistory
+      && !this.closing && !this.relayFault;
+    const aborted = this.mainPrompt;
+    const abortedModelChange = (requested.model !== undefined || requested.resetModel === true)
+      && requested.mode === undefined && requested.effort === undefined && !requested.resetEffort
+      && aborted?.explicitAbort && aborted.settled && aborted.sessionId === this.sessionId
+      && this.chat && !this.host && this.running && !this.closing && !this.retained && !this.pendingMutation
+      && !this.permissions.waiting && !this.answerQuestion && !this.relayFault;
+    if (this.busy || !(this.reusable || settledModelChange || abortedModelChange)) throw new Error('AGY settings require idle chat without retained native schedules or uncertain work.');
     this.settingsBusy = true;
     try {
-      await this.start();
+      // An acknowledged explicit abort permits only an isolated control RPC on
+      // the existing chat. Keep its monitor, tool history and prompt fences intact.
+      if (!abortedModelChange) await this.start();
       const selection = { mode: requested.mode, model: requested.resetModel ? this.defaults?.model : requested.model,
         effort: requested.resetEffort ? this.defaults?.effort : requested.effort };
       if (requested.resetModel && !selection.model || requested.resetEffort && !selection.effort) throw new Error('AGY native setting default is unavailable.');
+      if (settledModelChange || abortedModelChange) this.hostScheduleUnsafe = true;
       // Controls revoke the original scheduling token. No later setting recreates it.
       if (!this.chat) this.chat = new AgyChatHost(this.client!, this.sessionId!, this.options.cwd, this.options.threadId, this.latestRecords, [], this.nativeVersion);
       this.host = undefined;
-      await applyAgySessionSettings(this.settings!, async (id, value) => {
+      this.confirmedModel = await applyAgySessionSettings(this.settings!, async (id, value) => {
         const result = await this.client!.setConfigOption(this.sessionId!, id, value);
         this.settings = result; return result;
       }, selection);
-    } catch (error) { this.chat?.fence('AGY setting outcome is unconfirmed; no further prompt was sent.'); throw error; }
+    } catch (error) {
+      this.confirmedModel = undefined;
+      this.chat?.fence('AGY setting outcome is unconfirmed; no further prompt was sent.');
+      throw error;
+    }
     finally { this.settingsBusy = false; }
   }
   /** Join the exact tracked group before restoring hooks. Retirement does not

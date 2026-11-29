@@ -215,6 +215,15 @@ function readPiBinding(threadId: string): PiBindingState | undefined {
   }
 }
 
+function modelDescription(backend: string, executor: IExecutor, configured?: string): string {
+  if (backend === 'agy') {
+    const meta = executor.getExecutionMetadata?.();
+    if (meta?.modelSource === 'reported' && meta.model) return `${meta.model} (native)`;
+    if (meta?.model || configured || executor.getSessionId?.()) return `${meta?.model ?? configured ?? 'backend default'} (configured, native confirmation pending)`;
+  }
+  return configured ?? 'backend default';
+}
+
 export class MessageHandler {
   private wsClient: WebSocketClient;
   private threadPool: ThreadExecutorPool;
@@ -387,7 +396,14 @@ export class MessageHandler {
         const thread = this.threadManager.getThread(id);
         if (!thread) throw new Error('This thread no longer exists.');
         const config = this.executorConfiguration();
-        return this.settingsCatalogReader.read(config, thread, this.threadPool.getBackendKey(id), target, kind, this.modelSpeedSettingsSupported);
+        const coordinator = this.threadPool.getBackendKey(id);
+        const catalog = await this.settingsCatalogReader.read(config, thread, coordinator, target, kind, this.modelSpeedSettingsSupported);
+        if (kind === 'model' && target === 'agy' && coordinator === target) {
+          const metadata = this.threadPool.getExistingExecutor(id)?.getExecutionMetadata?.();
+          if (metadata?.modelSource === 'reported') return { ...catalog, effectiveValue: metadata.model, effectiveSource: 'native' };
+          return { ...catalog, effectiveValue: undefined, effectiveSource: 'unknown' };
+        }
+        return catalog;
       },
       busy: (id, except, queue = true, setting) => this.settingsBusy(id, except, queue, setting),
       threads: () => this.threadManager.listThreads().map(thread => thread.id),
@@ -1390,7 +1406,7 @@ export class MessageHandler {
     const operation = (async () => {
       const workers = this.delegation.cancelThread(threadId);
       // Parent cancellation starts concurrently with worker cleanup.
-      [aborted] = await Promise.all([executor ? executor.abort() : Promise.resolve(false), workers]);
+      [aborted] = await Promise.all([executor ? executor.abort('cancelled') : Promise.resolve(false), workers]);
       if (executor?.hasUncertainShutdown?.()) {
         throw new Error('Executor shutdown could not be confirmed. This thread remains busy; retry /abort before changing context or sending more work.');
       }
@@ -1719,7 +1735,7 @@ export class MessageHandler {
 - Thread: ${thread?.name ?? threadId}
 - Backend: ${backend}
 - Delegation: ${isDelegationEnabled(thread) ? 'on' : 'off'} (current thread)
-- Model: ${model ?? 'backend default'}
+- Model: ${modelDescription(backend, executor, model)}
 - Reasoning effort: ${effort}
 - Working Directory: ${cwd}
 - Allowed Directories: ${allowedDirs.join(', ')}
@@ -1747,7 +1763,7 @@ export class MessageHandler {
         output: `🧠 Context:
 - Thread: ${thread?.name ?? threadId}
 - Backend: ${backend}
-- Model: ${model ?? 'backend default'}
+- Model: ${modelDescription(backend, executor, model)}
 - Reasoning effort: ${effort}
 - Working Directory: ${executor.getCurrentWorkingDirectory()}
 - Session: ${sessionId ?? 'not started'}
@@ -2373,20 +2389,20 @@ You can also use natural language commands to control Claude Code CLI.`,
     const current = thread?.models?.[key] ?? (key === 'claude' ? thread?.model : undefined);
 
     const backendLabel = backendDisplayName(key);
+    const executor = this.threadPool.getExecutor(threadId);
     const lines: string[] = [
       `🎯 Backend: ${backendLabel}`,
-      `Current model: ${current ?? 'backend default'}`,
+      `Current model: ${modelDescription(key, executor, current)}`,
     ];
 
     {
-      const executor = this.threadPool.getExecutor(threadId);
       if ('listModels' in executor && typeof executor.listModels === 'function') {
         try {
           const models = await executor.listModels();
           if (models.length > 0) {
             lines.push('', 'Available models:');
             for (const model of models) {
-              const marker = model.id === current ? ' ★' : model.isDefault ? ' (default)' : '';
+              const marker = (key === 'agy' ? model.isCurrent : model.id === current) ? ' ★' : model.isDefault ? ' (default)' : '';
               lines.push(`- ${model.id}${marker}${model.displayName !== model.id ? ` — ${model.displayName}` : ''}`);
             }
           } else {
@@ -4505,6 +4521,14 @@ You can also use natural language commands to control Claude Code CLI.`,
     if (value !== undefined && (!value || value.length > 512 || /[\x00-\x1f\x7f]/.test(value))) return { success: false, error: 'Invalid settings value.' };
     const config = this.executorConfiguration();
     const coordinator = this.threadPool.getBackendKey(threadId);
+    const persistModel = async () => {
+      const current = this.threadManager.getThread(threadId);
+      if (!current) throw new Error('The thread was deleted during the settings operation.');
+      const models = { ...current.models };
+      if (value === undefined) delete models[backend]; else models[backend] = value;
+      await this.threadManager.updateThread(threadId, { models: Object.keys(models).length ? models : undefined,
+        ...(backend === 'claude' ? { model: value } : {}) });
+    };
     const apply = async (executor: IExecutor): Promise<ExecuteResult> => {
       if (kind === 'speed') {
         if (!this.modelSpeedSettingsSupported || !executor.setSpeed) return { success: false, error: 'Native speed settings are unavailable.' };
@@ -4525,6 +4549,11 @@ You can also use natural language commands to control Claude Code CLI.`,
       return executor.setModel(value, onStream);
     };
     try {
+      if (kind === 'model' && backend === 'agy' && backend === coordinator) {
+        const executor = this.threadPool.getExecutor(threadId);
+        const deferred = await executor.configureAgyRecoveryModel?.(value ?? configuredBackendModel(config, backend), persistModel);
+        if (deferred) return deferred;
+      }
       const result = backend === coordinator ? await apply(this.threadPool.getExecutor(threadId))
         : await this.settingsCatalogReader.withExecutor(config, thread, coordinator, backend, apply, value === undefined && kind === 'model');
       if (!result.success) return result;
@@ -4532,10 +4561,7 @@ You can also use natural language commands to control Claude Code CLI.`,
       const current = this.threadManager.getThread(threadId);
       if (!current) throw new Error('The thread was deleted during the settings operation.');
       if (kind === 'model') {
-        const models = { ...current.models };
-        if (value === undefined) delete models[backend]; else models[backend] = value;
-        await this.threadManager.updateThread(threadId, { models: Object.keys(models).length ? models : undefined,
-          ...(backend === 'claude' ? { model: value } : {}) });
+        await persistModel();
       } else if (kind === 'effort') {
         const efforts = { ...current.efforts };
         if (value === undefined) delete efforts[backend]; else efforts[backend] = value;
