@@ -2548,17 +2548,22 @@ You can also use natural language commands to control Claude Code CLI.`,
       throw new Error('A scheduled result for this thread is awaiting delivery. Try again after delivery.');
     }
     await this.threadPool.assertThreadDeletionAllowed(id);
-    await this.delegation.assertThreadContextResettable(id);
-    for (const lane of await this.delegation.laneStore.lanesForThread(id, 'agy')) assertAgyWorkerLaneDeletable(lane);
+    for (const lane of await this.delegation.assertThreadDeletionAllowed(id)) {
+      if (lane.backend === 'agy') assertAgyWorkerLaneDeletable(lane);
+    }
     await this.delegation.cancelThread(id);
     await this.delegation.deleteWorkerLanes(id);
     await this.threadPool.destroyThread(id, { forThreadDeletion: true });
     await this.delegationBridges.get(id)?.close();
     this.delegationBridges.delete(id);
-    await this.delegation.store.deleteThread(id);
+    const retainedWorkers = await this.delegation.laneStore.lanesForThread(id);
+    if (!retainedWorkers.length) await this.delegation.store.deleteThread(id);
     await this.threadManager.deleteThread(id);
+    const warnings: string[] = [];
+    if (retainedWorkers.length) warnings.push('Worker recovery records and native history were retained on this device. Task records remain subject to their normal retention period.');
     try { await this.fileInbox?.deleteThread(id); }
-    catch { return 'Local attachment cleanup is incomplete. Some files may still be on this device.'; }
+    catch { warnings.push('Local attachment cleanup is incomplete. Some files may still be on this device.'); }
+    return warnings.length ? warnings.join('\n') : undefined;
   }
 
   /**

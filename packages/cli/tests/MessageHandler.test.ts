@@ -126,6 +126,7 @@ function buildHandler(mockExecutorOverrides: Record<string, any> = {}) {
   );
   vi.spyOn((handler as any).delegation, 'pendingArtifactContext').mockResolvedValue('');
   vi.spyOn((handler as any).delegation, 'assertThreadContextResettable').mockResolvedValue(undefined);
+  vi.spyOn((handler as any).delegation, 'assertThreadDeletionAllowed').mockResolvedValue([]);
   vi.spyOn((handler as any).delegation, 'clearThreadContexts').mockResolvedValue(undefined);
   vi.spyOn((handler as any).delegation, 'requestNativeSessionDeletion').mockResolvedValue(undefined);
 

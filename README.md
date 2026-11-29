@@ -1718,7 +1718,12 @@ Backend switches and toggling `/delegation` preserve worker context unless
 `/clear` or `/new` was used. `/cd` starts a new workspace generation and discards
 the old lanes. `/delegation reset` discards every lane in the current thread,
 while `/delegation reset <backend>` discards only that backend's lanes.
-`/thread delete` removes all of that thread's worker lanes.
+`/thread delete` removes eligible worker lanes. For an idle thread, historical
+non-AGY lanes already awaiting native deletion without a recorded session identity
+can be retained instead. Their task records and native history remain on the
+device, and the deletion response reports the retained records. Task records
+remain subject to their normal retention period. This does not confirm that a
+worker exited or authorize reusing or deleting its history.
 If lane cleanup fails, reset or thread deletion reports an error and retains the
 pending lane record for retry. The CLI retries explicitly pending cleanup on
 startup; it does not automatically delete a lane from a worker whose process

@@ -13,6 +13,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 - Corrected deployment, protocol, security, backend-switching, and release instructions; marked superseded plans and test reports as historical.
 
+## [1.6.299] - 2026-11-29
+
+### Fixed
+- Allow deletion of an idle thread when legacy non-AGY Worker records awaiting native cleanup lack session identities, while retaining uncertain Worker state and native history.
+
 ## [1.6.296] - 2026-11-29
 
 ### Fixed

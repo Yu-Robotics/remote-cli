@@ -1644,6 +1644,17 @@ ${prompt}`));
     });
   }
 
+  async assertThreadDeletionAllowed(threadId: string): Promise<DelegatedWorkerLane[]> {
+    return this.publicOperation(async () => {
+      await this.ensureOwnership();
+      if (this.hasActiveTasks(threadId) || this.hasWorkspaceLease(threadId)
+        || [...this.detachedThreads.values()].includes(threadId)) {
+        throw new Error('Cannot delete thread while delegated work is queued, active, or awaiting confirmed shutdown.');
+      }
+      return this.laneStore.assertThreadDeletionAllowed(threadId);
+    });
+  }
+
   private async assertOwnedThreadContextResettable(threadId: string): Promise<void> {
     if (this.hasActiveTasks(threadId) || [...this.workspaces.values()].some(owner => owner.threadId === threadId)) {
       throw new Error('Cannot clear thread context while delegated work is queued, active, or awaiting confirmed shutdown. Wait before retrying /clear.');
@@ -1675,9 +1686,11 @@ ${prompt}`));
   async deleteWorkerLanes(threadId: string): Promise<number> {
     return this.publicOperation(async () => {
       await this.ensureOwnership();
-      if (this.hasActiveTasks(threadId) || this.hasWorkspaceLease(threadId)) {
+      if (this.hasActiveTasks(threadId) || this.hasWorkspaceLease(threadId)
+        || [...this.detachedThreads.values()].includes(threadId)) {
         throw new Error('Cannot delete delegated worker context while a delegated worker is running.');
       }
+      await this.laneStore.assertThreadDeletionAllowed(threadId);
       const result = await this.removeWorkerLanes(await this.laneStore.markForReset(threadId));
       return result.removed;
     });

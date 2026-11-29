@@ -593,6 +593,24 @@ export class DelegatedWorkerSessionStore {
     await this.mutate(async () => { this.resettableLanes(threadId); });
   }
 
+  /** Return lanes needing cleanup while retaining unresolved parent-reset deletions. */
+  async assertThreadDeletionAllowed(threadId: string): Promise<DelegatedWorkerLane[]> {
+    await this.initialize();
+    return this.mutate(async () => {
+      this.assertCompleteInventory();
+      const lanes = [...this.lanes.values()].filter(lane => lane.threadId === threadId);
+      const retained = (lane: DelegatedWorkerLane) => lane.backend !== 'agy'
+        && lane.state === 'dirty' && lane.cleanupPending === false
+        && lane.nativeDeleteRequested === true && lane.nativeDeletion?.state === 'waiting-exit'
+        && !lane.nativeSession && !lane.nativeSessionHistory?.length && !lane.initializedPrompt
+        && !lane.nativeHistoryExitUnconfirmed && !lane.nativeMaintenanceExitUnconfirmed && !lane.nativeSessionConflict;
+      if (lanes.some(lane => !retained(lane) && !contextResettable(lane))) {
+        throw new Error('Cannot delete thread context: a Worker is active or its shutdown is unconfirmed. Wait for confirmed exit before retrying.');
+      }
+      return lanes.filter(lane => !retained(lane)).map(clone);
+    });
+  }
+
   /** The thread-level barrier covers all lanes, including a later lane that fails to clear. */
   async clearThreadContexts(threadId: string, clear: (lane: DelegatedWorkerLane) => Promise<void>): Promise<void> {
     await this.initialize();

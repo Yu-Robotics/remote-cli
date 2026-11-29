@@ -53,6 +53,20 @@ describe('durable worker inventory during thread context reset', () => {
     await fs.rm(home, { recursive: true, force: true });
   });
 
+  it.each(['nativeHistoryExitUnconfirmed', 'nativeMaintenanceExitUnconfirmed', 'nativeSessionConflict'] as const)(
+    'keeps thread deletion blocked when %s is recorded', async field => {
+      const store = createStore();
+      const lane = (await store.acquire(identity())).lane;
+      await store.markRunning(lane.id);
+      await store.requestNativeDeletion('parent-thread', 0);
+      await store.recordNativeDeletion(lane.id, 0, { state: 'waiting-exit', reason: 'Synthetic exit hold' });
+      const saved = JSON.parse(await fs.readFile(record(lane), 'utf8'));
+      await fs.writeFile(record(lane), JSON.stringify({ ...saved, [field]: true }));
+      const restarted = createStore();
+
+      await expect(restarted.assertThreadDeletionAllowed('parent-thread')).rejects.toThrow('shutdown is unconfirmed');
+    });
+
   it.each([false, true])('retires cleared superseded shared lanes across restart, retry and a second reset (legacy: %s)', async legacy => {
     const original = createStore();
     const old = await seed(original);
