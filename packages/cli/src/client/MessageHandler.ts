@@ -3346,7 +3346,7 @@ You can also use natural language commands to control Claude Code CLI.`,
         let unresolved = await delegationScope.checkArtifactCloseout();
         assertCoordinatorActive();
         if (!results.length && !unresolved.length) return complete(result.success, result.error);
-        const delayMs = closeoutContinuation.nextDelay(unresolved);
+        const delayMs = closeoutContinuation.nextDelay(unresolved.filter(issue => issue.status !== 'manual-recovery'));
         if (delayMs) {
           showState('Waiting to recheck worker artifacts');
           this.sendStreamChunk(messageId, threadId,
@@ -3358,6 +3358,12 @@ You can also use natural language commands to control Claude Code CLI.`,
           unresolved = await delegationScope.checkArtifactCloseout();
           assertCoordinatorActive();
           if (!results.length && !unresolved.length) return complete(result.success, result.error);
+        }
+        const manual = unresolved.filter(issue => issue.status === 'manual-recovery');
+        unresolved = unresolved.filter(issue => issue.status !== 'manual-recovery');
+        if (manual.length && !unresolved.length) {
+          const ids = manual.map(issue => issue.taskId).join(', ');
+          return complete(false, `Worker artifact closeout requires manual recovery for ${ids}. The checkout is preserved. Run remote-cli delegation storage scan locally to inspect it.`);
         }
         continuationResults = results;
         prompt = '';

@@ -1514,7 +1514,11 @@ in the same request and session without a fixed round limit, without replaying
 completed worker work, the original request, or its attachments. The first closeout
 continuation is immediate; repeated checks without a resolved obligation wait
 1 second, doubling up to 30 seconds between turns. Resolving an existing obligation
-resets that delay; adding workers does not. The request stays busy and queued work
+resets that delay; adding workers does not. From CLI 1.6.298, when the only remaining
+obligations are missing artifacts whose checkouts are explicitly preserved for manual
+recovery, the request ends with an error identifying those tasks. Review them locally
+with `remote-cli delegation storage scan`. Other actionable artifacts are handled first.
+During automatic retries the request stays busy and queued work
 waits. Use `/abort` to stop, or `/clear` to retire the conversation; shutdown also
 cancels a pending wait without another model turn. Unrelated backend failures keep
 their existing failure/recovery behavior. Worker-launch and tool-call admission

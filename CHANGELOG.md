@@ -13,6 +13,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 - Corrected deployment, protocol, security, backend-switching, and release instructions; marked superseded plans and test reports as historical.
 
+## [1.6.298] - 2026-11-29
+
+### Fixed
+- End automatic artifact closeout with a manual recovery notice when the only remaining worktrees have missing artifact receipts and are explicitly preserved for recovery.
+
 ## [1.6.297] - 2026-11-29
 
 ### Fixed
