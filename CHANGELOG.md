@@ -23,6 +23,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 - Allow deletion of an idle thread when legacy non-AGY Worker records awaiting native cleanup lack session identities, while retaining uncertain Worker state and native history.
 
+## [1.6.298] - 2026-11-29
+
+### Fixed
+- End automatic artifact closeout with a manual recovery notice when the only remaining worktrees have missing artifact receipts and are explicitly preserved for recovery.
+
+## [1.6.297] - 2026-11-29
+
+### Fixed
+- Restore a bound timer on the original AGY session after restart. Recovered main chats can create timers with archived command notifications and failed tool receipts.
+- Accept late receipts from a retired AGY worker when loading its conversation for a new assignment.
+- Allow the AGY model preference to change across clean session recovery while preserving session identity, permissions and history verification.
+- Keep recurring AGY schedules active after a confirmed idle failure or temporary unavailability of the original host. Each future slot verifies its binding before execution.
+
 ## [1.6.296] - 2026-11-29
 
 ### Fixed

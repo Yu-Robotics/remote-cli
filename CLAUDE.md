@@ -426,7 +426,9 @@ or schedule ownership instead of reporting success while leaving execution block
 With CLI and Router 1.6.286, an ordinary message from the bound Feishu user
 can resume the same saved main ACP conversation after host loss, including
 when the clean checkpoint is missing. Verify the original session and message
-route. A timer or worker cannot initiate this recovery. Explicit `/clear`
+route. From CLI 1.6.297, a bound timer may also reload the same verified native
+session for its new occurrence. An old timer lacking verifiable binding or a
+matching creation receipt still requires an authenticated message. Explicit `/clear`
 may archive a selection when ownership guards permit,
 without executing or erasing its native history. Unconfirmed allocation and schedule
 ownership remain blockers; use a new thread when guided to do so. Thread data erasure
@@ -808,11 +810,12 @@ history reconciliation with the source lease and a second validation pass.
 Never substitute cached result dispositions. No-change/applied
 or explicitly retained outcomes settle the check. Missing/corrupt receipts,
 failed collection, pending changes, and unretained recovery remain unresolved.
-Combine unread results with at most two closeout rounds in the same coordinator
-session, without replaying the original request/attachments. Count checklist
-rounds, not model recovery retries; new workers do not reset the budget. Exhaustion
-uses the ordinary failure response and queue pause, with a bounded program-owned
-report. Coordinator failure/abort/shutdown never triggers more model turns. A
+Combine unread results with actionable closeout issues in the same coordinator
+session. Recheck unresolved artifacts with capped backoff. A missing receipt for
+a checkout explicitly held for non-retryable manual recovery stays unresolved.
+When only those holds remain, report their task IDs and end the request through
+the ordinary failure path. Preserve the checkout and its recovery evidence.
+Coordinator failure/abort/shutdown never triggers more model turns. A
 failed or cancelled worker's edits still require disposition unless the whole
 request is cancelled. Explicit retention preserves artifacts, including recovery
 refs, without claiming delivery. Do not use this gate to force file deletion,

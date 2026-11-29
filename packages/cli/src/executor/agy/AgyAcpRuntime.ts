@@ -5,8 +5,8 @@ import { AgyChatHost, restoreAgyToolErrors } from './AgyChatHost';
 import { agyHostScheduleHistory } from './AgySessionSelection';
 import { creationReceipt, nativeRestartNotice, nativeWake, receiptText, type TranscriptRecord } from '../../scheduling/agy/transcript';
 import { AgyCommandTasks, type AgyCommandCheckpoint } from './AgyCommandTasks';
-import { agyHistoryDigest, restoreAgyVerifiedHistory, verifyAgyTerminalHistory, type AgyVerifiedHistory } from './AgyRecoveredHistory';
-import { retiredWorkerHistory, workerAbortBoundary, workerBoundary, workerHistoryPrefix, workerNotice } from './AgyWorkerAbortHistory';
+import { agyHistoryDigest, restoreAgyVerifiedHistory, verifyAgyContextHistory, verifyAgyTerminalHistory, type AgyVerifiedHistory } from './AgyRecoveredHistory';
+import { loadWorkerArchive, retiredWorkerHistory, workerAbortBoundary, workerBoundary, workerHistoryPrefix, workerNotice } from './AgyWorkerAbortHistory';
 import { AgyPermissions } from './AgyPermissions';
 import type { ApprovalAction } from '../../types';
 import { ActivityTracker } from '../Activity';
@@ -41,6 +41,7 @@ export interface AgyAcpRuntimeOptions {
   verifiedHistory?: AgyVerifiedHistory;
   validatedChatLoad?: boolean;
   beforeSessionLoad?(): void;
+  recoverPinnedContext?: boolean;
   workerHistory?: AgyVerifiedHistory;
   /** Coordinator-gated load of the identical worker session after the manager confirmed
    * exit of its previous native process group. The existing transcript becomes inert
@@ -92,9 +93,9 @@ export class AgyAcpRuntime {
   private closePromise?: Promise<void>;
   private activity?: () => void;
   private closed = false;
-  private idleChatExited = false;
-  /** Transport exit observed between settled main-chat turns. Group and lease still require close(). */
-  get exitedBetweenTurns(): boolean { return this.idleChatExited; }
+  private mainProcessExited = false;
+  /** Main transport exit observed. An interrupted turn must unwind before recovery. Group and lease still require close(). */
+  get exitedBetweenTurns(): boolean { return this.mainProcessExited; }
   private allocationStarted = false;
   get allocationUnconfirmed(): boolean { return this.allocationStarted && !this.allocatedSessionId; }
   private relayFault = false;
@@ -110,7 +111,9 @@ export class AgyAcpRuntime {
   private workerHistory?: AgyVerifiedHistory;
   private workerAbort?: { prefix: AgyVerifiedHistory; confirmed: boolean };
   private workerFault = false;
-  private readonly retiredWorkerCommands = new Set<number>();
+  private retiredWorkerCommands = new Set<number>();
+  private lastArchivedToolStep = -1;
+  private workerLoadRows?: TranscriptRecord[];
   private idleStop = false;
   private recoveredHistory?: AgyVerifiedHistory;
   private readonly acceptedMessages = new Map<number, TranscriptRecord>();
@@ -274,12 +277,34 @@ export class AgyAcpRuntime {
         this.chat?.fence('AGY worker started native work outside its assigned objective.');
         return event === 'PreToolUse' ? { decision: 'deny', reason: 'AGY worker has no active assignment.' } : { terminationBehavior: 'terminate' };
       }
+      if (this.options.recoverPinnedContext && !this.active && (event === 'PreInvocation' || event === 'PreToolUse')) {
+        this.chat?.fence('AGY received autonomous work before a pinned prompt.');
+        return event === 'PreToolUse' ? { decision: 'deny', reason: 'No active AGY prompt.' } : { terminationBehavior: 'terminate' };
+      }
+      if (this.workerLoadRows && this.commands) {
+        if (this.workerInFlight && (event === 'SessionStart' || event === 'PreInvocation')) {
+          try {
+            const session = this.options.sessionId;
+            if (!session || payload.conversationId !== session || payload.cwd !== this.options.cwd || payload.hookEventName !== event) {
+              throw new Error('AGY worker hook identity changed.');
+            }
+            const archive = loadWorkerArchive(this.workerLoadRows, rows, session, this.commands, 'first-prompt-hook');
+            this.workerHistory = workerBoundary(archive.history);
+            // Candidates already known at native load include receipts that AGY
+            // finalized before the first hook. Each may consume just one exit.
+            for (const step of archive.retired) this.retiredWorkerCommands.add(step);
+          } catch {
+            this.chat?.fence('The archived AGY worker history changed before its first prompt.');
+          }
+        }
+        this.workerLoadRows = undefined;
+      }
       const history = this.workerHistory ?? this.recoveredHistory;
       if (history) {
         const prefix = rows.slice(0, history.count);
         if (prefix.length !== history.count || agyHistoryDigest(prefix) !== history.digest
           || (event === 'PreInvocation' && Number(payload.initialNumSteps) <= history.lastStep)
-          || (['PreToolUse', 'PostToolUse'].includes(event) && Number(payload.stepIdx) <= history.lastStep)) {
+          || (['PreToolUse', 'PostToolUse'].includes(event) && Number(payload.stepIdx) <= Math.max(history.lastStep, this.lastArchivedToolStep))) {
           this.hostScheduleUnsafe = true;
           this.chat?.fence('AGY recovered history changed before the current turn.');
         }
@@ -417,7 +442,7 @@ export class AgyAcpRuntime {
     const idleHistory = this.options.commandCheckpoint?.idleDenialHistory;
     const verifiedHistory = this.options.verifiedHistory;
     let checkpointBound = false;
-    if (this.options.toolErrorDigest !== undefined || idleHistory !== undefined || verifiedHistory !== undefined) {
+    if (this.options.toolErrorDigest !== undefined || idleHistory !== undefined || verifiedHistory !== undefined && !this.options.recoverPinnedContext) {
       if (!this.options.validatedChatLoad || !this.options.sessionId || this.options.worker || !this.options.hostScheduleChat) {
         throw new Error('AGY tool checkpoint requires the original main conversation.');
       }
@@ -427,7 +452,7 @@ export class AgyAcpRuntime {
       // Revalidate the recovered prefix in this process. Later evidence is
       // restored relative to the same live control boundary as its retired host.
       if (verifiedHistory !== undefined) {
-        this.recoveredHistory = restoreAgyVerifiedHistory(rows, verifiedHistory);
+        this.recoveredHistory = restoreAgyVerifiedHistory(rows, verifiedHistory, this.options.sessionId);
         rows = rows.slice(verifiedHistory.count);
       }
       if (idleHistory !== undefined) {
@@ -435,6 +460,16 @@ export class AgyAcpRuntime {
         rows = this.commands.restoreHistory(rows);
       }
       if (this.options.toolErrorDigest !== undefined) restoredErrors = restoreAgyToolErrors(rows, this.options.toolErrorDigest);
+    }
+    if (this.options.recoverPinnedContext) {
+      if (!this.options.sessionId || this.options.worker || !this.options.hostScheduleChat || !this.options.beforeSessionLoad) {
+        throw new Error('AGY timer recovery requires the original main session.');
+      }
+      const rows = await this.relay.readCheckpointTranscript(this.options.sessionId);
+      if (!rows.length) throw new Error('AGY timer recovery has no saved conversation history.');
+      if (verifiedHistory) restoreAgyVerifiedHistory(rows, verifiedHistory, this.options.sessionId);
+      verifyAgyContextHistory(rows, undefined, this.options.sessionId);
+      this.recoveredHistory = workerBoundary(rows);
     }
     if (this.options.sessionId) {
       this.options.beforeSessionLoad?.();
@@ -480,6 +515,7 @@ export class AgyAcpRuntime {
         this.recoveredHistory = { count: rows.length, lastStep: rows.at(-1)?.step_index ?? -1, digest: agyHistoryDigest(rows) };
         this.restore.run(this.options.beforeManualLoad);
       }
+      let archived: TranscriptRecord[] | undefined;
       if (this.options.workerHistory || this.options.recoverWorkerAssignment) {
         const rows = await this.relay.readCheckpointTranscript(this.options.sessionId);
         if (!this.options.worker || this.options.workerHistory && !workerHistoryPrefix(rows, this.options.workerHistory)) {
@@ -487,22 +523,36 @@ export class AgyAcpRuntime {
         }
         // A recovered assignment keeps the whole saved transcript as context. Unsettled
         // receipts, denials or a missing terminal stay historical and never become live work.
-        this.workerHistory = this.options.recoverWorkerAssignment ? workerBoundary(rows) : this.options.workerHistory;
-        // Late cancellation notifications can arrive with the next user input. A
-        // verified old creation permits consuming its notice exactly once. It
-        // never registers the command as outstanding on the new process.
-        const prefix = rows.slice(0, this.workerHistory!.count);
         this.commands = new AgyCommandTasks(this.options.sessionId, this.options.home);
-        for (const row of prefix) {
-          if (row.status === 'RUNNING' && receiptText(row)?.startsWith('Tool is running as a background task with task id: '
-            + this.options.sessionId + '/task-' + row.step_index + '\n')) this.retiredWorkerCommands.add(row.step_index);
-          const finished = this.commands.retiredCommandExit(row, this.retiredWorkerCommands);
-          if (finished !== undefined) this.retiredWorkerCommands.delete(finished);
+        archived = rows;
+        if (this.options.workerHistory) {
+          const prefix = rows.slice(0, this.options.workerHistory.count);
+          if (this.options.recoverWorkerAssignment && rows.length > prefix.length) {
+            loadWorkerArchive(prefix, rows, this.options.sessionId, this.commands);
+          } else archived = prefix;
         }
       }
       if (this.options.verifyWorkerLoad) this.restore.run(this.options.verifyWorkerLoad);
       session = await this.client.loadSessionWithSetup(this.options.sessionId, this.options.cwd, this.options.mcpServers, setup);
       if (session.sessionId !== this.options.sessionId) throw new Error('AGY loaded a different session; no prompt was sent.');
+      if (archived && this.commands) {
+        if (this.options.recoverWorkerAssignment) {
+          const loaded = await this.relay.readCheckpointTranscript(this.options.sessionId);
+          const archive = loadWorkerArchive(archived, loaded, this.options.sessionId, this.commands);
+          this.retiredWorkerCommands = archive.retired;
+          this.lastArchivedToolStep = archive.lastToolStep;
+          this.workerHistory = workerBoundary(loaded);
+          this.workerLoadRows = loaded;
+        } else {
+          this.workerHistory = this.options.workerHistory;
+          for (const row of archived) {
+            if (row.status === 'RUNNING' && receiptText(row)?.startsWith('Tool is running as a background task with task id: '
+              + this.options.sessionId + '/task-' + row.step_index + '\n')) this.retiredWorkerCommands.add(row.step_index);
+            const finished = this.commands.retiredCommandExit(row, this.retiredWorkerCommands);
+            if (finished !== undefined) this.retiredWorkerCommands.delete(finished);
+          }
+        }
+      }
     } else {
       if (!this.client.newSessionWithSetup) throw new Error('AGY ACP initial session setup is unavailable.');
       session = await this.client.newSessionWithSetup(this.options.cwd, this.options.mcpServers, setup);
@@ -534,9 +584,8 @@ export class AgyAcpRuntime {
       this.mainPrompt = undefined;
       this.answerQuestion?.(undefined);
       if (!this.closing) {
-        this.idleChatExited = !!this.chat && !!this.options.hostScheduleChat && !this.options.worker
-          && !this.busy && !this.relayFault && !this.permissionDeclined && !this.commands?.pending && !this.retained
-          && (this.chat.humanContinuation || this.hostScheduleSettled && this.checkpointEligible);
+        this.mainProcessExited = !!this.chat && !!this.options.hostScheduleChat && !this.options.worker
+          && !this.relayFault && !this.retained && !this.settingsBusy && !this.pendingMutation;
         this.host?.schedules.processClosed(false);
         this.chat?.fence('AGY process closed unexpectedly.');
       }
@@ -631,7 +680,9 @@ export class AgyAcpRuntime {
         // Only settled terminal history can re-enable bound host timers after manual admission.
         if (!this.idleStop || !this.verifiedRecovery()) this.hostScheduleUnsafe = true;
       }
-      this.hostScheduleSettled = completed && this.foregroundReusable;
+      // A paired idle Stop(ERROR) and ACP end_turn settle this slot even though its task failed.
+      const pairedFailure = 'nativeFailureError' in result && !!result.nativeFailureError && !this.options.worker && !this.permissionDeclined && !this.commands?.pending;
+      this.hostScheduleSettled = (completed || pairedFailure) && this.foregroundReusable;
       // Confirmed foreground command management keeps ordinary chat live. continuityUnsafe already
       // disqualifies this host from scheduling, reconnect and durable checkpoints.
       if (!this.hostScheduleSettled && !(completed && this.chat?.liveManagement && this.chat.reusable)) this.hostScheduleUnsafe = true;
@@ -656,16 +707,16 @@ export class AgyAcpRuntime {
       this.commands?.endForeground();
     }
   }
-  /** The unchanged historical prefix and the hook-observed recovery suffix must
-   * both consist of settled synchronous calls; foreign or wake rows stay fenced. */
+  /** The retired prefix supplies context. The hook-observed suffix must settle
+   * before a later timer can use this live host. */
   private verifiedRecovery(): boolean {
     const history = this.recoveredHistory, rows = this.latestRecords;
     if (!history || rows.length <= history.count) return false;
     const prefix = rows.slice(0, history.count), suffix = rows.slice(history.count);
     if (agyHistoryDigest(prefix) !== history.digest) return false;
     try {
-      verifyAgyTerminalHistory(prefix);
-      verifyAgyTerminalHistory(suffix, history.count, true);
+      verifyAgyContextHistory(prefix, undefined, this.sessionId);
+      verifyAgyTerminalHistory(suffix, history.lastStep + 1, true);
     } catch { return false; }
     return true;
   }
@@ -679,6 +730,7 @@ export class AgyAcpRuntime {
         const mainPrompt = !this.options.worker && this.chat && this.active?.hostScheduleSessionId === undefined
           ? { sessionId, explicitAbort: false, settled: false } : undefined;
         this.mainPrompt = mainPrompt;
+        if (this.active?.hostScheduleSessionId !== undefined) this.active.beforeHostScheduleDispatch?.();
         terminal = await this.client!.prompt(sessionId, blocks);
         if (mainPrompt) mainPrompt.settled = terminal.stopReason === 'cancelled' || terminal.stopReason === 'end_turn';
         if (this.workerAbort) this.workerAbort.confirmed = terminal.stopReason === 'cancelled';
@@ -807,7 +859,7 @@ export class AgyAcpRuntime {
       const selection = { mode: requested.mode, model: requested.resetModel ? this.defaults?.model : requested.model,
         effort: requested.resetEffort ? this.defaults?.effort : requested.effort };
       if (requested.resetModel && !selection.model || requested.resetEffort && !selection.effort) throw new Error('AGY native setting default is unavailable.');
-      if (settledModelChange || abortedModelChange) this.hostScheduleUnsafe = true;
+      if (abortedModelChange) this.hostScheduleUnsafe = true;
       // Controls revoke the original scheduling token. No later setting recreates it.
       if (!this.chat) this.chat = new AgyChatHost(this.client!, this.sessionId!, this.options.cwd, this.options.threadId, this.latestRecords, [], this.nativeVersion);
       this.host = undefined;
@@ -837,7 +889,7 @@ export class AgyAcpRuntime {
   private async finishClose(): Promise<void> {
     this.closing = true;
     if (this.host) await this.host.close();
-    else if (!this.idleChatExited) { this.client?.destroy(); await this.client?.waitForExit?.(); }
+    else if (!this.mainProcessExited) { this.client?.destroy(); await this.client?.waitForExit?.(); }
     if (this.client && !this.client.waitForManagedProcessGroupExit) throw new Error('AGY exact process-group retirement cannot be confirmed.');
     await this.client?.waitForManagedProcessGroupExit?.();
     if (this.host) {

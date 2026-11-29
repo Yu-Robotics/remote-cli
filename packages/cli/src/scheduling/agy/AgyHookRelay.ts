@@ -11,6 +11,24 @@ import type { HookDecision, HookPayload } from './AgySessionSchedules';
 export const AGY_HOOK_EVENTS = ['SessionStart', 'PreInvocation', 'PreToolUse', 'PostToolUse', 'PostInvocation', 'Stop'] as const;
 const MAX_BODY = 256 * 1024;
 
+async function readTranscriptContents(expected: string, current: () => boolean): Promise<TranscriptRecord[]> {
+  const file = openOutputFile(expected, current);
+  try {
+    if (file.size > MAX_TRANSCRIPT) throw new Error('AGY transcript size unsupported.');
+    const chunks: Buffer[] = [];
+    for await (const chunk of file.chunks()) chunks.push(chunk);
+    return parseTranscript(Buffer.concat(chunks).toString('utf8'));
+  } finally { file.close(); }
+}
+
+/** Read a saved session through the same bounded, no-follow native reader as the hook. */
+export async function readAgyScheduleTranscript(home: string, session: string): Promise<TranscriptRecord[]> {
+  if (!/^[a-zA-Z0-9_-]{1,128}$/.test(session)) throw new Error('Invalid AGY transcript session.');
+  const expected = path.join(await fs.realpath(home), '.gemini', 'antigravity-cli', 'brain', session, '.system_generated', 'logs', 'transcript_full.jsonl');
+  if (await fs.realpath(expected) !== expected) throw new Error('AGY transcript is not canonical.');
+  return readTranscriptContents(expected, () => true);
+}
+
 /** Event-triggered, authenticated loopback IO. This is not a filesystem watcher
  * or a scheduler. Never reads a locator outside the exact bound native session. */
 export class AgyHookRelay {
@@ -104,13 +122,7 @@ export class AgyHookRelay {
     // ancestor revalidation and native size/mtime checks. No path-read fallback
     // when the platform helper is missing. A replaced directory cannot redirect
     // the read after the locator check above.
-    const file = openOutputFile(expected, () => !this.closed);
-    try {
-      if (file.size > MAX_TRANSCRIPT) throw new Error('AGY transcript size unsupported.');
-      const chunks: Buffer[] = [];
-      for await (const chunk of file.chunks()) chunks.push(chunk);
-      return parseTranscript(Buffer.concat(chunks).toString('utf8'));
-    } finally { file.close(); }
+    return readTranscriptContents(expected, () => !this.closed);
   }
 }
 

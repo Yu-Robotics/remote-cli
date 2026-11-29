@@ -219,20 +219,51 @@ describe('code-enforced delegated artifact closeout', { timeout: 30_000 }, () =>
     expect(response()).toMatchObject({ success: false });
   });
 
+  it.each([false, true])('reports a preserved checkout once and finishes other actionable artifacts (mixed=%s)', async mixed => {
+    let heldId = '';
+    let otherId = '';
+    let laneFile = '';
+    const wait = vi.spyOn(closeout, 'waitForArtifactCloseout').mockRejectedValue(new Error('Unexpected retry'));
+    main.execute.mockReset().mockImplementationOnce(async () => {
+      heldId = await delegate();
+      const saved = await artifact(heldId);
+      if (mixed) otherId = await delegate();
+      laneFile = path.join(fixture.directory, '.remote-cli', 'delegation-workspaces', 'lanes', saved.laneId + '.json');
+      const lane = JSON.parse(await fs.readFile(laneFile, 'utf8'));
+      await fs.rm(artifactPath(heldId));
+      await fs.writeFile(laneFile, JSON.stringify({ ...lane, blocked: true,
+        cleanup: { reason: 'preserved-for-recovery', attempts: 1, retryable: false, updatedAt: Date.now() } }));
+      return { success: true };
+    }).mockImplementationOnce(async (prompt: string) => {
+      expect(mixed).toBe(true);
+      expect(prompt).toContain(otherId);
+      expect(prompt).not.toContain(heldId);
+      await retain(otherId);
+      return { success: true };
+    });
+    await run();
+    expect(wait).not.toHaveBeenCalled();
+    expect(response()).toMatchObject({ success: false, error: expect.stringContaining(heldId) });
+    expect(main.execute).toHaveBeenCalledTimes(mixed ? 2 : 1);
+    expect(workerExecutions).toBe(mixed ? 2 : 1);
+    expect(JSON.parse(await fs.readFile(laneFile, 'utf8')).cleanup.reason).toBe('preserved-for-recovery');
+    await expect(fs.stat(artifactPath(heldId))).rejects.toMatchObject({ code: 'ENOENT' });
+    if (mixed) expect(await artifact(otherId)).toMatchObject({ disposition: 'retained' });
+    expect(pool.isThreadBusy(threads.getDefaultThread().id)).toBe(false);
+    main.execute.mockReset().mockResolvedValue({ success: true, output: 'Follow-up answer' });
+    await handler.handleMessage(message('follow-up', 'Continue the conversation'));
+    expect(response('follow-up')).toMatchObject({ success: true });
+    expect(main.execute).toHaveBeenCalledOnce();
+  });
+
   it('settles an unavailable failed-worker obligation after actual disposal without perpetual model rounds', async () => {
     vi.spyOn(DelegatedWorkspaceManager.prototype, 'collect').mockRejectedValue(new Error('Fixture storage failure'));
-    const hold = holdWait();
-    const active = run();
-    if (process.platform !== 'linux') {
-      await enterWait(hold.waiting, active);
-      expect(main.execute.mock.calls[1][0]).toContain('unavailable');
-      expect(response()).toBeUndefined();
-      await handler.handleMessage(message('abort', '/abort'));
-    }
-    await active;
+    const wait = vi.spyOn(closeout, 'waitForArtifactCloseout').mockRejectedValue(new Error('Unexpected closeout retry'));
+    await run();
     expect(workerExecutions).toBe(1);
+    expect(main.execute).toHaveBeenCalledOnce();
+    expect(wait).not.toHaveBeenCalled();
     if (process.platform === 'linux') {
-      expect(main.execute).toHaveBeenCalledOnce();
       expect(response()).toMatchObject({ success: true });
       const record = JSON.parse(await fs.readFile(path.join(fixture.directory, '.remote-cli', 'delegation', `${taskId}.json`), 'utf8'));
       expect(record.state).toBe('failed'); expect(record.error).toContain('Failed worker contents were discarded');
@@ -242,8 +273,8 @@ describe('code-enforced delegated artifact closeout', { timeout: 30_000 }, () =>
       expect(socket.send.mock.calls.map(([value]: any[]) => value).find((value: any) => value.type === 'response' && value.messageId === 'after-failure'))
         .toMatchObject({ success: true });
     } else {
-      expect(main.execute).toHaveBeenCalledTimes(2);
-      expect(response()).toMatchObject({ success: false });
+      expect(response()).toMatchObject({ success: false, error: expect.stringContaining('manual recovery') });
+      expect(response().error).toContain(taskId);
     }
   });
 
