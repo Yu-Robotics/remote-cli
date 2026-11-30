@@ -659,9 +659,29 @@ requests are denied; only the current foreground turn uses approval cards/text.
 No automatic native schedule recovery, replay, checkpoint restoration or exit-time model
 handoff is used.
 
-In ordinary AGY chat, the model can request a native task list on its own.
-From CLI 1.6.274, the live chat can continue when the native transcript confirms
-that the hook denied that exact read-only call and the turn finishes normally.
+From CLI 1.6.302, ordinary AGY main chat can read the native task list and
+query same-session tasks, or stop and send input to ordinary shell commands
+observed on that live host, including calls grouped
+with sibling tools in one native planner response. Each management callback and
+receipt is matched to its own call. A native operation error does not prove that
+a command stopped; command exit and cancellation still need their own receipts.
+Changed managed-tool connections are deferred on a confirmed idle foreground
+host instead of blocking the next ordinary message, including with delegation
+disabled. This does not reload the session, replay commands, grant timer or worker
+ownership, bypass native permissions, or admit another prompt while work remains
+active. Unknown mutation targets, malformed identities, contradictory receipts and
+unconfirmed cancellation remain guarded.
+Native argument validation rejections in ordinary main chat are matched to their
+planner slot, including parallel calls and planner prose, without requiring a
+specific AGY version or tool schema. They must have a native INVALID receipt,
+no dispatch evidence, and a confirmed foreground terminal. This does not extend
+worker or automated admission. Native `manage_task send_input` uses `TaskId` and
+`Input`; its acknowledgement proves acceptance, not command consumption or exit,
+and does not grant timer admission. Read-only status of historical same-session
+tasks is delegated to native AGY without inheriting mutation ownership.
+Verified `NotificationTimeoutSeconds` notices keep an ordinary command pending
+while native inference responds; its later completion still requires a separate
+receipt. Background notifications cannot authorize unattended tools.
 
 From CLI 1.6.275, when a scheduled AGY command finishes in the background,
 the live conversation can handle a single extra shell request from its completion

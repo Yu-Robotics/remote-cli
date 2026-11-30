@@ -21,9 +21,9 @@ export class AgyCommandTasks {
   // Historical checkpoints restore receipt integrity only. This map is populated
   // exclusively by creation hooks/receipts observed by this runtime instance.
   private readonly owned = new Map<number, { cwd: string; lastStatus?: 'RUNNING' | 'DONE'; exitCode?: number }>();
-  private status?: { step: number; target: number; callId: string; posted: boolean; completedAtAdmission: boolean };
-  private statusHistory?: { through: number; digest: string };
-  private kill?: { step: number; target: number; taskId: string; callId: string; cwd: string; posted: boolean; exitObserved: boolean };
+  private readonly statuses = new Map<number, { step: number; target: number; callId: string; posted: boolean; completedAtAdmission: boolean; cwd: string; error?: string }>();
+  private statusHistory?: TranscriptRecord[];
+  private readonly kills = new Map<number, { step: number; target: number; taskId: string; callId: string; cwd: string; posted: boolean; exitObserved: boolean; error?: string }>();
   private provisional?: Set<number>;
   private idleInvocation = false;
   private readonly notificationWakes = new Map<number, number>(); // command step -> wake step
@@ -34,12 +34,17 @@ export class AgyCommandTasks {
   private denial?: { reason: string; terminated: boolean };
   // Historical denials continue to exclude settings changes and controlled reconnect.
   liveDenial = false;
+  // A native management error settles only that call, never a durable ownership proof.
+  liveManagementFailure = false;
   idleDecision?: HookDecision;
 
   constructor(private readonly session: string, private readonly home: string,
     private readonly checkpoint?: AgyCommandCheckpoint) {}
 
-  get pending(): boolean { return !!this.denial || !!this.kill || !!this.status || this.outstanding.size > 0 || this.idleInvocation || this.notificationWakes.size > 0; }
+  get pending(): boolean { return !!this.denial || this.kills.size > 0 || this.statuses.size > 0 || this.outstanding.size > 0 || this.idleInvocation || this.notificationWakes.size > 0; }
+  get awaitingNotificationEvidence(): boolean {
+    return !!this.provisional && ![...this.provisional].some(step => this.posted.has(step));
+  }
   get outstandingCount(): number { return this.outstanding.size; }
   get observedBackgroundCommand(): boolean { return this.owned.size > 0; }
   /** Evidence from this live worker only. Never reconstruct management authority on load. */
@@ -54,7 +59,7 @@ export class AgyCommandTasks {
     const target = Number(/ sender=[^\s]+\/task-(\d+) priority=MESSAGE_PRIORITY_LOW /.exec(row.content ?? '')?.[1]);
     if (candidates.has(target) && row.step_index > target && this.cancellationNotice(row, target, this.session + '/task-' + target)) return target;
   }
-  get pendingStatusStep(): number | undefined { return this.status?.step; }
+  hasPendingStatus(step: number): boolean { return this.statuses.has(step); }
 
   get ordinaryCommandsPending(): boolean {
     return !this.idleInvocation && !this.notificationWakes.size && this.outstanding.size > 0
@@ -62,62 +67,81 @@ export class AgyCommandTasks {
   }
 
   private ordinaryCommandTarget(step: number, action: 'status' | 'kill', args: unknown): number | undefined {
-    if (this.kill || this.status || this.foregroundStart === undefined || step <= this.lastStep || step <= this.foregroundStart) return;
+    if (this.foregroundStart === undefined || this.receipts.has(step) || step <= this.foregroundStart) return;
     const id = (args as { TaskId?: unknown } | undefined)?.TaskId;
     if (typeof id !== 'string') return;
     const target = Number(/\/task-(\d+)$/.exec(id)?.[1]);
     if (this.owned.has(target) && isDeepStrictEqual(args, { Action: action, TaskId: this.session + '/task-' + target })) return target;
   }
 
+  /** Input acceptance is a live ordinary-command mutation, never proof of consumption or exit. */
+  admitInput(step: number, args: unknown): boolean {
+    const input = (args as { Input?: unknown } | undefined)?.Input;
+    if (typeof input !== 'string' || !args || typeof args !== 'object') return false;
+    const target = this.ordinaryCommandTarget(step, 'status', { Action: 'status', TaskId: (args as { TaskId?: unknown }).TaskId });
+    return target !== undefined && this.outstanding.has(target) && this.calls.get(target)?.scheduled === false
+      && isDeepStrictEqual(args, { Action: 'send_input', TaskId: this.session + '/task-' + target, Input: input });
+  }
+
   admitStatus(step: number, callId: string, args: unknown, rows: TranscriptRecord[]): boolean {
     const target = this.ordinaryCommandTarget(step, 'status', args);
     if (target === undefined) return false;
-    if (rows.at(-1)?.step_index !== step - 1) return false;
+    if (!rows.length || rows.some(row => row.step_index === step)) return false;
     const owned = this.owned.get(target)!;
-    this.status = { step, target, callId, posted: false, completedAtAdmission: owned.lastStatus === 'DONE' || owned.exitCode !== undefined };
-    this.statusHistory = { through: step - 1, digest: identity(rows) };
+    if (this.statuses.has(step)) return false;
+    this.statuses.set(step, { step, target, callId, posted: false, completedAtAdmission: owned.lastStatus === 'DONE' || owned.exitCode !== undefined, cwd: owned.cwd });
+    this.statusHistory = structuredClone(rows);
     return true;
   }
 
-  private observeStatus(event: string, payload: HookPayload, rows: TranscriptRecord[], foreground: boolean, commandPost: boolean): void {
+  private observeStatus(event: string, payload: HookPayload, rows: TranscriptRecord[], foreground: boolean, status: { step: number; target: number; callId: string; posted: boolean; completedAtAdmission: boolean; cwd: string; error?: string }): void {
     const history = this.statusHistory;
-    if (history && history.digest !== identity(rows.filter(row => row.step_index <= history.through))) {
+    if (history && history.some(prior => !isDeepStrictEqual(rows.find(row => row.step_index === prior.step_index), prior))) {
       throw new Error('AGY status history changed.');
     }
-    const status = this.status;
-    if (!status) return;
+
     // The shell may finish while its status lookup is in flight. Its own
     // authenticated post cannot acknowledge the independent manage_task call.
-    if (commandPost && foreground && payload.stepIdx !== status.step) return;
+    if (foreground && ['PreToolUse', 'PostToolUse'].includes(event) && payload.stepIdx !== status.step) return;
     const id = this.session + '/task-' + status.target;
     const call = payload.toolCall as { id?: string; name?: string; args?: unknown } | undefined;
     if (!foreground || event === 'PostToolUse' && (status.posted || payload.stepIdx !== status.step
-      || payload.cwd !== this.owned.get(status.target)?.cwd || payload.error || call?.id !== status.callId
+      || payload.cwd !== status.cwd || call?.id !== status.callId
       || call.name !== 'manage_task' || !isDeepStrictEqual(call.args, { Action: 'status', TaskId: id }))) {
       throw new Error('Unverified AGY status callback.');
     }
-    if (event === 'PostToolUse') { status.posted = true; return; }
+    if (event === 'PostToolUse') {
+      if (payload.error !== undefined && typeof payload.error !== 'string') throw new Error('Unverified AGY status error.');
+      status.error = payload.error as string | undefined; status.posted = true; return;
+    }
     if (event !== 'PostInvocation' || !status.posted) throw new Error('AGY status callback is missing.');
     const row = rows.find(r => r.step_index === status.step);
     const text = receiptText(row);
+    if (status.error) {
+      if (row?.source !== 'MODEL' || row.type !== 'GENERIC' || row.tool_calls?.length || row.status !== 'ERROR' || text !== 'Encountered error in step execution: ' + status.error) throw new Error('Unverified AGY status error receipt.');
+      this.liveManagementFailure = true;
+      this.receipts.set(status.step, identity(row));
+      this.statuses.delete(status.step);
+      return;
+    }
     const header = 'Task: ' + id + '\nStatus: ';
     const state = text?.startsWith(header + 'DONE\n') ? 'DONE' : 'RUNNING';
     const prefix = header + state + '\nLog: ' + this.log(status.target);
     const suffix = text?.slice(prefix.length);
     if (row?.status !== 'DONE' || row.tool_calls?.length || !text?.startsWith(prefix)
       || !(suffix === '' || suffix === '\n' || suffix?.startsWith('\nLog output:\n'))
-      || status.completedAtAdmission && state !== 'DONE'
-      || rows.some(r => r.step_index > status.step && !nativeWake(r))) throw new Error('Unverified AGY status receipt.');
+      || status.completedAtAdmission && state !== 'DONE') throw new Error('Unverified AGY status receipt.');
     // A successful read is not an exit wake or a notification terminal.
-    this.owned.get(status.target)!.lastStatus = state;
-    this.statusHistory = { through: status.step, digest: identity(rows.filter(r => r.step_index <= status.step)) };
-    this.status = undefined;
+    const owned = this.owned.get(status.target);
+    if (owned) owned.lastStatus = state;
+    this.statusHistory = structuredClone(rows);
+    this.statuses.delete(status.step);
   }
 
   admitKill(step: number, callId: string, args: unknown, planner: TranscriptRecord): boolean {
     const target = this.ordinaryCommandTarget(step, 'kill', args);
-    if (target === undefined || !this.ordinaryCommandsPending || !this.outstanding.has(target)) return false;
-    this.kill = { step, target, taskId: this.session + '/task-' + target, callId, cwd: this.calls.get(target)!.cwd, posted: false, exitObserved: false };
+    if (this.kills.has(step) || target === undefined || !this.ordinaryCommandsPending || !this.outstanding.has(target)) return false;
+    this.kills.set(step, { step, target, taskId: this.session + '/task-' + target, callId, cwd: this.calls.get(target)!.cwd, posted: false, exitObserved: false });
     this.receipts.set(planner.step_index, identity(planner));
     return true;
   }
@@ -207,6 +231,9 @@ export class AgyCommandTasks {
     if (this.checkpoint && !this.restored) this.restoreHistory(rows);
     // Native can deliver PostToolUse after the foreground Stop and before the
     // command's completion row. Authenticate against the original admitted call.
+    if (this.statusHistory && this.statusHistory.some(prior => !isDeepStrictEqual(rows.find(row => row.step_index === prior.step_index), prior))) {
+      throw new Error('AGY status history changed.');
+    }
     const hookStep = payload.stepIdx as number;
     const prior = this.calls.get(hookStep);
     const tool = payload.toolCall as { id?: unknown; name?: unknown; args?: unknown } | undefined;
@@ -214,18 +241,21 @@ export class AgyCommandTasks {
       && payload.conversationId === this.session && payload.cwd === prior.cwd && tool?.name === 'run_command'
       && tool.id === prior.id && isDeepStrictEqual(tool.args, prior.args);
     const delayedPost = !foreground && commandPost && this.owned.has(hookStep);
-    this.observeStatus(event, payload, rows, foreground, commandPost);
-    const kill = this.kill;
+    for (const status of this.statuses.values()) this.observeStatus(event, payload, rows, foreground, status);
+    const kill = this.kills.get(hookStep);
     if (kill && event === 'PostToolUse' && hookStep === kill.step) {
-      if (!foreground || kill.posted || payload.error || payload.hookEventName !== event || payload.conversationId !== this.session
+      if (!foreground || kill.posted || payload.error !== undefined && typeof payload.error !== 'string' || payload.hookEventName !== event || payload.conversationId !== this.session
         || payload.cwd !== kill.cwd || tool?.id !== kill.callId || tool.name !== 'manage_task'
         || !isDeepStrictEqual(tool.args, { Action: 'kill', TaskId: kill.taskId })) throw new Error('Unverified AGY kill callback.');
+      kill.error = payload.error as string | undefined;
       kill.posted = true;
     }
     const other: TranscriptRecord[] = [];
     let seen = 0;
     for (const row of rows) {
       const step = row.step_index;
+      const kill = this.kills.get(step) ?? [...this.kills.values()].find(candidate =>
+        !candidate.error && !candidate.exitObserved && this.cancellationNotice(row, candidate.target, candidate.taskId));
       if (this.receipts.has(step)) {
         if (this.receipts.get(step) !== identity(row)) throw new Error('AGY command evidence changed.');
       } else if (kill && step === kill.step) {
@@ -233,11 +263,17 @@ export class AgyCommandTasks {
           other.push(row);
           continue;
         }
-        if (!deletionReceipt(row, kill.taskId) || row.tool_calls?.length) throw new Error('Unverified AGY cancellation receipt.');
+        if (row.status === 'ERROR') {
+          if (!kill.posted && event !== 'PostInvocation' && event !== 'Stop') { other.push(row); continue; }
+          if (row.source !== 'MODEL' || row.type !== 'GENERIC' || row.tool_calls?.length || !kill.error || receiptText(row) !== 'Encountered error in step execution: ' + kill.error) throw new Error('Unverified AGY kill error receipt.');
+          this.liveManagementFailure = true;
+        } else if (!deletionReceipt(row, kill.taskId) || row.tool_calls?.length) throw new Error('Unverified AGY cancellation receipt.');
         this.receipts.set(step, identity(row));
-      } else if (kill && foreground && !kill.exitObserved && step > kill.step && this.receipts.has(kill.step)
+      } else if (kill && foreground && !kill.exitObserved && step > kill.step
         && this.cancellationNotice(row, kill.target, kill.taskId)) {
-        kill.exitObserved = true;
+        for (const pending of this.kills.values()) {
+          if (pending.target === kill.target) pending.exitObserved = true;
+        }
         this.receipts.set(step, identity(row));
       } else if (receiptText(row)?.startsWith(creationPrefix)) {
         const text = receiptText(row)!;
@@ -261,8 +297,28 @@ export class AgyCommandTasks {
       } else if (nativeWake(row)) {
         const wake = nativeWake(row)!;
         const completion = this.commandCompletion(row, wake);
-        if (!completion) throw new Error('Unverified AGY command completion.');
+        if (!completion) {
+          const target = Number(/\/task-(\d+)$/.exec(wake.sender)?.[1]);
+          const call = this.calls.get(target);
+          const timeout = call?.args.NotificationTimeoutSeconds;
+          if (!(ordinaryForeground || !foreground && allowIdleDenial) || !call || call.scheduled
+            || !this.outstanding.has(target) || wake.sender !== this.session + '/task-' + target
+            || row.step_index <= target || row.tool_calls?.length || typeof timeout !== 'number' || !Number.isFinite(timeout) || timeout <= 0
+            || typeof call.args.CommandLine !== 'string'
+            || wake.prompt !== `Background command is still running after ${timeout}s: ${call.args.CommandLine}`) {
+            throw new Error('Unverified AGY command completion.');
+          }
+          // A timeout wakes native inference but does not settle the command.
+          if (!foreground) this.notificationWakes.set(target, step);
+          if (this.provisional?.has(target)) this.provisional = undefined;
+          this.receipts.set(step, identity(row));
+          seen++;
+          continue;
+        }
         const { step: taskStep, exitCode } = completion;
+        for (const pending of this.kills.values()) {
+          if (pending.target === taskStep) pending.exitObserved = true;
+        }
         this.outstanding.delete(taskStep);
         this.owned.get(taskStep)!.exitCode = exitCode;
         if (!foreground) this.notificationWakes.set(taskStep, step);
@@ -274,14 +330,17 @@ export class AgyCommandTasks {
       seen++;
     }
     if (seen !== this.receipts.size) throw new Error('AGY command evidence is missing.');
-    if (kill && kill.posted && kill.exitObserved) {
-      this.outstanding.delete(kill.target);
-      this.owned.delete(kill.target);
-      this.calls.delete(kill.target);
-      this.posted.delete(kill.target);
-      this.kill = undefined;
+    for (const kill of this.kills.values()) {
+      if (kill.error && kill.posted && this.receipts.has(kill.step)) this.kills.delete(kill.step);
+      if (!kill.error && kill.posted && kill.exitObserved && this.receipts.has(kill.step)) {
+        this.outstanding.delete(kill.target);
+        this.owned.delete(kill.target);
+        this.calls.delete(kill.target);
+        this.posted.delete(kill.target);
+        this.kills.delete(kill.step);
+      }
     }
-    if (this.kill && event === 'Stop') throw new Error('AGY command cancellation was not confirmed.');
+    if (this.kills.size && event === 'Stop') throw new Error('AGY command cancellation was not confirmed.');
     if (commandPost) {
       prior.postSeen = true;
       if (this.outstanding.has(hookStep)) this.posted.add(hookStep);
@@ -308,10 +367,11 @@ export class AgyCommandTasks {
         || row.tool_calls?.length || row.status !== 'DONE'))) throw new Error('Unexpected work during AGY command completion.');
     }
     if (!foreground && event !== 'SessionStart' && !delayedPost) {
-      if (event === 'PreInvocation' && !this.idleInvocation && (this.notificationWakes.size || this.posted.size > 0)) {
+      const ordinaryPending = allowIdleDenial ? [...this.outstanding].filter(step => this.calls.get(step)?.scheduled === false) : [];
+      if (event === 'PreInvocation' && !this.idleInvocation && (this.notificationWakes.size || this.posted.size > 0 || ordinaryPending.length)) {
         // The wake may first be flushed during PostInvocation. Keep admission
-        // pending until this invocation has the terminal of a posted command.
-        if (!this.notificationWakes.size) this.provisional = new Set(this.posted);
+        // pending until this invocation has a verified notice for an owned command.
+        if (!this.notificationWakes.size) this.provisional = new Set([...this.posted, ...ordinaryPending]);
         const early = [...this.notificationWakes.values()];
         const start = payload.initialNumSteps as number;
         const wakeStep = early[0] ?? this.lastStep + 1;

@@ -30,7 +30,7 @@ const KNOWN_SCHEMAS: Readonly<Record<string, Readonly<Record<string, KnownSchema
   },
 };
 
-export interface AgyValidationRejection { tool: string; args: Record<string, unknown> }
+export interface AgyValidationRejection { tool: string; args: unknown }
 
 const plainObject = (value: unknown): value is Record<string, unknown> =>
   !!value && typeof value === 'object' && !Array.isArray(value) && Object.getPrototypeOf(value) === Object.prototype;
@@ -86,11 +86,28 @@ function matchesNative(error: string, expected: { lines: string[]; extras: strin
 
 /**
  * Returns the rejected call only when its planner and native INVALID receipt
- * match a pinned schema exactly: every reported violation is derived from the
- * declaration, at least one exists, and the error field and receipt text agree.
+ * match native pre-dispatch validation evidence for ordinary main chat. Strict
+ * callers retain the pinned-schema proof, deriving every reported violation.
  */
 export function agyValidationRejection(version: string | undefined, planner: TranscriptRecord | undefined,
-  receipt: TranscriptRecord | undefined): AgyValidationRejection | undefined {
+  receipt: TranscriptRecord | undefined, ordinaryMain = false): AgyValidationRejection | undefined {
+  // The authenticated native INVALID envelope denotes validation before dispatch.
+  // Main-chat callers additionally require no hooks or ACP dispatch and paired terminals.
+  // This evidence never grants worker or unattended admission.
+  if (ordinaryMain && planner && receipt && planner.source === 'MODEL' && planner.type === 'PLANNER_RESPONSE'
+    && planner.status === 'DONE' && (planner.tool_calls?.length ?? 0) <= 64) {
+    const slot = receipt.step_index - planner.step_index - 1;
+    const call = planner.tool_calls?.[slot];
+    const error = (receipt as TranscriptRecord & { error?: unknown }).error;
+    if (slot >= 0 && plainObject(call) && typeof call.name === 'string' && call.name.length > 0 && call.name.length <= 256
+      && Object.keys(call).every(key => key === 'name' || key === 'args')
+      && receipt.source === 'MODEL' && receipt.type === 'GENERIC' && receipt.status === 'INVALID'
+      && !receipt.tool_calls?.length && typeof error === 'string' && error.startsWith('invalid arguments:\n- ')
+      && receiptText(receipt) === 'Error invalid tool call: ' + error) {
+      return { tool: call.name, args: structuredClone(call.args === undefined ? {} : call.args) };
+    }
+    return;
+  }
   if (!version || !Object.hasOwn(KNOWN_SCHEMAS, version) || !planner || !receipt) return;
   if (planner.source !== 'MODEL' || planner.type !== 'PLANNER_RESPONSE' || planner.status !== 'DONE'
     || planner.content || planner.step_index !== receipt.step_index - 1 || planner.tool_calls?.length !== 1) return;

@@ -218,6 +218,17 @@ function initialRuntime(overrides: Partial<ConstructorParameters<typeof AgyAcpRu
 }
 
 describe('AGY production fresh-session entry (synthetic native records)', () => {
+  it('defers bridge changes on a fresh idle main host without granting timer admission', async () => {
+    const { runtime } = initialRuntime({ hostScheduleChat: true });
+    await runtime.start();
+    expect(runtime.hostScheduleAvailable).toBe(false);
+    expect(runtime.canDeferForegroundTools).toBe(true);
+    const turn = runtime.execute('hold', {});
+    await vi.waitFor(() => expect(last()?.release).toBeDefined());
+    expect(runtime.canDeferForegroundTools).toBe(false);
+    last().finish(); last().release({ stopReason: 'end_turn' });
+    await turn;
+  });
   it.each([false, true])('forwards forced file token storage to the ACP process (worker=%s)', async delegationWorker => {
     vi.stubEnv('AGY_CLI_FORCE_FILE_TOKEN_STORAGE', 'false');
     executor = createExecutor(new DirectoryGuard([cwd]), { type: 'agy', agy: { forceFileTokenStorage: true } },
@@ -237,7 +248,7 @@ describe('AGY production fresh-session entry (synthetic native records)', () => 
       await vi.waitFor(() => expect(last()?.release).toBeDefined());
       const client = last();
       const args = scenario === 'malformed call' ? null : scenario === 'mutation' ? { Action: 'kill' }
-        : scenario === 'extra args' ? { Action: 'list', TaskId: 'other' } : { Action: 'list' };
+        : scenario === 'extra args' ? { Action: 'unsupported', TaskId: 'other' } : { Action: 'unsupported' };
       client.row('PLANNER_RESPONSE', '');
       client.rows.at(-1).tool_calls = [{ name: 'manage_task', args: scenario === 'planner mismatch' ? {} : args }];
       const step = client.cursor++;
@@ -261,9 +272,9 @@ describe('AGY production fresh-session entry (synthetic native records)', () => 
       client.hook('PostInvocation');
       if (scenario !== 'missing Stop') client.hook('Stop', { terminationReason: scenario === 'failed Stop' ? 'ERROR' : 'NO_TOOL_CALL', error: scenario === 'failed Stop' ? 'failed' : '' });
       client.release({ stopReason: 'end_turn' });
-      if (['confirmed', 'mutation', 'extra args', 'rewritten receipt', 'idle tool'].includes(scenario)) {
+      if (['confirmed', 'loaded', 'mutation', 'extra args', 'rewritten receipt', 'idle tool'].includes(scenario)) {
         expect(await turn).toMatchObject({ success: true, output: 'Listing unavailable.' });
-        if (['confirmed', 'mutation', 'extra args'].includes(scenario)) {
+        if (['confirmed', 'loaded', 'mutation', 'extra args'].includes(scenario)) {
           expect(await runtime.execute('next ordinary prompt', {})).toMatchObject({ success: true });
           expect(client.prompts).toEqual(['hold', 'next ordinary prompt']);
         } else if (scenario === 'rewritten receipt') {
@@ -306,9 +317,9 @@ describe('AGY production fresh-session entry (synthetic native records)', () => 
     await expect(creating).resolves.toMatchObject({ success: true });
     return { id, db };
   }
-  function yieldCommand(client: ReturnType<typeof last>, tool = 'run_command') {
+  function yieldCommand(client: ReturnType<typeof last>, tool = 'run_command', args: Record<string, unknown> = {}) {
     const step = client.cursor++;
-    client.hook('PreToolUse', { stepIdx: step, toolCall: { id: `call-${step}`, name: tool, args: {} } });
+    client.hook('PreToolUse', { stepIdx: step, toolCall: { id: `call-${step}`, name: tool, args } });
     const id = client.session + '/task-' + step;
     const log = pathToFileURL(path.join(client.launch.env.HOME, '.gemini', 'antigravity-cli', 'brain', client.session,
       '.system_generated', 'tasks', `task-${step}.log`)).href;
@@ -531,7 +542,7 @@ describe('AGY production fresh-session entry (synthetic native records)', () => 
         client.hook('PostInvocation');
         await flush();
       }
-      if (scenario === 'denied tool') manageCommand(client, { Action: 'list' });
+      if (scenario === 'denied tool') manageCommand(client, { Action: 'unsupported' });
       if (scenario === 'foreign wake') { completion(client, { id: 'foreign/task-3', log: 'another-log' }); client.hook('PostToolUse'); }
       if (scenario === 'relay failure') native.fault();
       if (scenario === 'ACP limit') client.sendCancel = vi.fn(() => client.release({ stopReason: 'max_turn_requests' }));
@@ -610,10 +621,12 @@ describe('AGY production fresh-session entry (synthetic native records)', () => 
       expect(last().prompts).toEqual(['hold', 'hold', 'next ordinary prompt']);
     }
     expect(native.clients).toHaveLength(1);
-    await expect(executor.configureManagedTools({ url: 'http://127.0.0.1:1', token: 'synthetic', groups: ['scheduling'] }))
-      .rejects.toThrow('reconnect was refused');
+    if (scenario === 'confirmed') {
+      await executor.configureManagedTools({ url: 'http://127.0.0.1:1', token: 'synthetic', groups: ['scheduling'] });
+      expect(executor.hasDeferredManagedTools()).toBe(true);
+    } else await expect(executor.configureManagedTools({ url: 'http://127.0.0.1:1', token: 'synthetic', groups: ['scheduling'] })).rejects.toThrow('reconnect was refused');
   });
-  it.each(['list', 'send_input'].flatMap(action =>
+  it.each(['unsupported', 'send_input'].flatMap(action =>
     ['foreground completion', 'delayed completion', 'missing completion', 'active continuation'].map(timing => ({ action, timing }))))(
     'preserves only live chat after $action on an outstanding foreground command: $timing', async ({ action, timing }) => {
       const { runtime, ownedSessionClosed } = initialRuntime({ hostScheduleChat: true, env: { HOME: home } });
@@ -622,8 +635,11 @@ describe('AGY production fresh-session entry (synthetic native records)', () => 
       const client = last(), task = yieldCommand(client);
       const { decision, payload } = manageCommand(client, action === 'send_input'
         ? { Action: action, TaskId: task.id, Input: 'synthetic input\n' } : { Action: action });
-      expect(decision.decision).toBe('deny');
-      client.row('GENERIC', 'Encountered error in step execution: tool call denied by pre-tool hook: ' + decision.reason,
+      expect(decision.decision).toBe(action === 'send_input' ? 'allow' : 'deny');
+      if (action === 'send_input') {
+        client.hook('PostToolUse', payload);
+        client.row('GENERIC', `Input sent to task "${task.id}".`, 'MODEL', 'DONE', payload.stepIdx);
+      } else client.row('GENERIC', 'Encountered error in step execution: tool call denied by pre-tool hook: ' + decision.reason,
         'MODEL', 'ERROR', payload.stepIdx);
       client.hook('PostInvocation');
       client.hook('PreInvocation', { initialNumSteps: client.cursor });
@@ -656,7 +672,110 @@ describe('AGY production fresh-session entry (synthetic native records)', () => 
       await runtime.close();
       expect(ownedSessionClosed).toHaveBeenCalledWith(client.session, undefined, undefined, undefined);
     });
-  it.each(['foreign session', 'unknown target', 'extra argument', 'missing creation', 'worker', 'scheduled', 'planner mismatch'])(
+  it('keeps native input errors ordinary alongside an owned background sibling without a post hook', async () => {
+    const turn = executor.execute('hold');
+    await vi.waitFor(() => expect(last()?.release).toBeDefined());
+    const client = last(), target = yieldCommand(client);
+    const args = { Action: 'send_input', TaskId: target.id, Input: 'synthetic' };
+    client.row('PLANNER_RESPONSE', '');
+    client.rows.at(-1).tool_calls = [{ name: 'run_command', args: {} }, { name: 'manage_task', args }];
+    const sibling = yieldCommand(client);
+    const payload = { stepIdx: client.cursor++, toolCall: { id: 'input', name: 'manage_task', args } };
+    expect(client.hook('PreToolUse', payload).decision).toBe('allow');
+    client.hook('PostToolUse', { ...payload, error: 'Input closed' });
+    client.row('GENERIC', 'Encountered error in step execution: Input closed', 'MODEL', 'ERROR', payload.stepIdx);
+    client.hook('PostInvocation'); client.hook('PreInvocation', { initialNumSteps: client.cursor });
+    completion(client, target); completion(client, sibling);
+    client.finish(); client.release({ stopReason: 'end_turn' });
+    await expect(turn).resolves.toMatchObject({ success: true });
+    await expect(executor.execute('follow-up')).resolves.toMatchObject({ success: true });
+  });
+
+  it.each(['foreign target', 'unowned target', 'worker', 'scheduled', 'wrong receipt', 'missing receipt', 'missing callback', 'changed callback'])(
+    'keeps input ownership and receipt checks: %s', async scenario => {
+      const { runtime } = initialRuntime({ hostScheduleChat: true, worker: scenario === 'worker', env: { HOME: home } });
+      const turn = runtime.execute('hold', scenario === 'scheduled' ? { hostScheduleSessionId: native.sessionId } : {});
+      turn.catch(() => undefined);
+      await vi.waitFor(() => expect(last()?.release).toBeDefined());
+      const client = last(), task = yieldCommand(client);
+      const args = { Action: 'send_input', TaskId: scenario === 'foreign target' ? 'foreign/task-1'
+        : scenario === 'unowned target' ? client.session + '/task-999' : task.id, Input: 'synthetic input' };
+      const { payload, decision } = manageCommand(client, args);
+      const denied = ['foreign target', 'unowned target', 'worker', 'scheduled'].includes(scenario);
+      expect(decision.decision).toBe(denied ? 'deny' : 'allow');
+      if (denied) client.row('GENERIC', 'Encountered error in step execution: tool call denied by pre-tool hook: ' + decision.reason, 'MODEL', 'ERROR', payload.stepIdx);
+      else {
+        if (scenario !== 'missing callback') client.hook('PostToolUse', { ...payload,
+          toolCall: { ...payload.toolCall, id: scenario === 'changed callback' ? 'foreign' : payload.toolCall.id } });
+        if (scenario !== 'missing receipt') client.row('GENERIC', `Input sent to task "${scenario === 'wrong receipt' ? 'foreign/task-1' : task.id}".`, 'MODEL', 'DONE', payload.stepIdx);
+      }
+      client.hook('PostInvocation'); client.hook('PreInvocation', { initialNumSteps: client.cursor });
+      completion(client, task); client.finish(); client.release({ stopReason: 'end_turn' });
+      if (scenario === 'foreign target' || scenario === 'unowned target') {
+        await expect(turn).resolves.toMatchObject({ success: true });
+        await expect(runtime.execute('follow-up', {})).resolves.toMatchObject({ success: true });
+      } else {
+        await turn.catch(() => undefined);
+        await expect(runtime.execute('follow-up', {})).rejects.toThrow();
+      }
+      expect(runtime.hostScheduleAvailable).toBe(false);
+    });
+
+  it.each(['DONE', 'ERROR'])('reads historical same-session status without claiming ownership: %s', async status => {
+    const { runtime } = initialRuntime({ hostScheduleChat: true });
+    const turn = runtime.execute('hold', {});
+    await vi.waitFor(() => expect(last()?.release).toBeDefined());
+    const client = last();
+    const { payload, decision } = manageCommand(client, { Action: 'status', TaskId: client.session + '/task-999' });
+    expect(decision.decision).toBe('allow');
+    const error = 'Task was not found';
+    client.hook('PostToolUse', { ...payload, error: status === 'ERROR' ? error : '' });
+    client.row('GENERIC', status === 'ERROR' ? 'Encountered error in step execution: ' + error : 'Native historical status', 'MODEL', status, payload.stepIdx);
+    client.hook('PostInvocation'); client.hook('PreInvocation', { initialNumSteps: client.cursor });
+    client.finish(); client.release({ stopReason: 'end_turn' });
+    await expect(turn).resolves.toMatchObject({ success: true });
+    await expect(runtime.execute('follow-up', {})).resolves.toMatchObject({ success: true });
+    expect(native.clients).toHaveLength(1);
+  });
+
+  it.each(['foreground', 'idle', 'forged command', 'foreign session', 'worker', 'scheduled'])(
+    'handles a still-running native notice without claiming exit: %s', async scenario => {
+      const { runtime } = initialRuntime({ hostScheduleChat: true, worker: scenario === 'worker', env: { HOME: home } });
+      const turn = runtime.execute('hold', scenario === 'scheduled' ? { hostScheduleSessionId: native.sessionId } : {});
+      turn.catch(() => undefined);
+      await vi.waitFor(() => expect(last()?.release).toBeDefined());
+      const client = last();
+      const args = { CommandLine: 'sleep 25', NotificationTimeoutSeconds: 2 };
+      client.row('PLANNER_RESPONSE', ''); client.rows.at(-1).tool_calls = [{ name: 'run_command', args }];
+      const task = yieldCommand(client, 'run_command', args);
+      client.hook('PostInvocation');
+      if (scenario === 'idle') {
+        client.hook('PreInvocation', { initialNumSteps: client.cursor });
+        client.finish(); client.release({ stopReason: 'end_turn' });
+        await turn;
+      }
+      client.hook('PreInvocation', { initialNumSteps: client.cursor });
+      client.row('SYSTEM_MESSAGE', NOTIFICATION_PREFIX + `[Message] timestamp=2026-01-01T00:00:00Z sender=${scenario === 'foreign session' ? 'foreign/task-1' : task.id} priority=MESSAGE_PRIORITY_HIGH content=Background command is still running after 2s: ${scenario === 'forged command' ? 'other' : 'sleep 25'}\n</SYSTEM_MESSAGE>`, 'SYSTEM');
+      client.row('PLANNER_RESPONSE', 'Still waiting'); client.hook('PostInvocation');
+      if (scenario === 'foreground' || scenario === 'idle') {
+        expect(runtime.blocked).toBeUndefined();
+        if (scenario === 'idle') {
+          client.hook('Stop', { terminationReason: 'NO_TOOL_CALL', error: '', fullyIdle: false, continuationActive: false });
+          await expect(runtime.execute('too early', {})).rejects.toThrow('pending');
+        }
+        client.hook('PreInvocation', { initialNumSteps: client.cursor });
+        completion(client, task);
+        client.finish();
+        if (scenario === 'foreground') { client.release({ stopReason: 'end_turn' }); await turn; }
+        await expect(runtime.execute('after completion', {})).resolves.toMatchObject({ success: true });
+      } else {
+        expect(runtime.blocked).toBeTruthy();
+        client.finish(); client.release({ stopReason: 'end_turn' }); await turn.catch(() => undefined);
+        await expect(runtime.execute('follow-up', {})).rejects.toThrow();
+      }
+    });
+
+  it.each(['foreign session', 'extra argument', 'worker', 'scheduled', 'planner mismatch'])(
     'checks target, scope and receipt for a status refusal: %s', async scenario => {
       const { runtime, ownedSessionClosed } = initialRuntime({ hostScheduleChat: true, env: { HOME: home },
         worker: scenario === 'worker' });
@@ -668,7 +787,7 @@ describe('AGY production fresh-session entry (synthetic native records)', () => 
       if (scenario === 'foreign session') args.TaskId = 'other/task-0';
       if (scenario === 'unknown target') args.TaskId = client.session + '/task-999';
       if (scenario === 'extra argument') args.extra = 'unexpected';
-      const { decision, payload } = manageCommand(client, args, scenario === 'planner mismatch' ? { Action: 'list' } : args);
+      const { decision, payload } = manageCommand(client, args, scenario === 'planner mismatch' ? { Action: 'unsupported' } : args);
       expect(decision.decision).toBe('deny');
       const unavailable = ['foreign session', 'unknown target', 'extra argument', 'missing creation'].includes(scenario);
       if (unavailable) {
@@ -708,6 +827,95 @@ describe('AGY production fresh-session entry (synthetic native records)', () => 
     client.row('GENERIC', stamp + stamp + `Task: ${options.target ?? task.id}\nStatus: ${state}\nLog: ${task.log}\n` + output,
       'MODEL', options.status ?? 'DONE', payload.stepIdx);
   }
+  it.each(['list', 'status', 'kill', 'send_input'].flatMap(action => (action === 'send_input' ? [0, 1, 2, 3] : [0, 1, 2]).map(position => ({ action, position }))))(
+    'supports ordinary parallel $action at batch position $position and defers a changed bridge', async ({ action, position }) => {
+      const turn = executor.execute('hold');
+      await vi.waitFor(() => expect(last()?.release).toBeDefined());
+      const client = last();
+      client.row('PLANNER_RESPONSE', '');
+      client.rows.at(-1).tool_calls = [{ name: 'run_command', args: {} }, { name: 'run_command', args: {} }, { name: 'run_command', args: {} }];
+      const task = yieldCommand(client);
+      for (let index = 0; index < 2; index++) {
+        const stepIdx = client.cursor++, toolCall = { name: 'run_command', id: 'sibling-' + stepIdx, args: {} };
+        expect(client.hook('PreToolUse', { stepIdx, toolCall }).decision).toBe('allow');
+        client.hook('PostToolUse', { stepIdx, toolCall });
+        client.row('GENERIC', 'Completed sibling', 'MODEL', 'DONE', stepIdx);
+      }
+      client.hook('PostInvocation'); client.hook('PreInvocation', { initialNumSteps: client.cursor });
+      const args = action === 'list' ? { Action: action } : { Action: action, TaskId: task.id, ...(action === 'send_input' ? { Input: 'synthetic input' } : {}) };
+      const calls = Array.from({ length: 3 }, (_, index) => index === position || position === 3 ? { name: 'manage_task', args }
+        : { name: 'run_command', args: {} });
+      client.row('PLANNER_RESPONSE', ''); client.rows.at(-1).tool_calls = calls;
+      const payloads = calls.map(tool => ({ stepIdx: client.cursor++, toolCall: { ...tool, id: 'parallel-' + client.cursor } }));
+      // Native may issue all pre-hooks before any receipt or post-hook.
+      for (const payload of payloads) expect(client.hook('PreToolUse', payload).decision).toBe('allow');
+      for (const [index, payload] of payloads.entries()) {
+        client.hook('PostToolUse', payload);
+        const text = action === 'send_input' && (index === position || position === 3) ? `Created At: synthetic\nInput sent to task "${task.id}".` : index !== position ? 'Sibling completed' : action === 'list' ? 'Native task inventory'
+          : action === 'status' ? 'Task: ' + task.id + '\nStatus: RUNNING\nLog: ' + task.log : 'Task "' + task.id + '" cancelled.';
+        client.row('GENERIC', text, 'MODEL', 'DONE', payload.stepIdx);
+      }
+      if (action === 'kill') client.row('SYSTEM_MESSAGE', NOTIFICATION_PREFIX + '[Message] timestamp=2026-01-01T00:00:00Z sender=' + task.id
+        + ' priority=MESSAGE_PRIORITY_LOW content=Task id "' + task.id + '" was canceled with result:\nTool execution was canceled\nLog: '
+        + task.log + '\n</SYSTEM_MESSAGE>', 'SYSTEM');
+      else completion(client, task);
+      client.hook('PostInvocation'); client.hook('PreInvocation', { initialNumSteps: client.cursor });
+      client.finish(); client.release({ stopReason: 'end_turn' });
+      await expect(turn).resolves.toMatchObject({ success: true });
+      if (action === 'kill') {
+        await executor.configureManagedTools({ url: 'http://127.0.0.1:1', token: 'replacement', groups: ['scheduling'] });
+        expect(executor.hasDeferredManagedTools()).toBe(true);
+      }
+      await expect(executor.execute('ordinary follow-up', { agyHumanMessage: true })).resolves.toMatchObject({ success: true });
+      expect(last()).toBe(client);
+      expect(client.prompts).toEqual(['hold', 'ordinary follow-up']);
+    });
+
+  it.each(['list', 'status', 'kill', 'send_input'])('keeps a native %s error separate from command exit and permission authority', async action => {
+    const turn = executor.execute('hold');
+    await vi.waitFor(() => expect(last()?.release).toBeDefined());
+    const client = last(), task = yieldCommand(client);
+    const { payload, decision } = manageCommand(client, action === 'list' ? { Action: action } : { Action: action, TaskId: task.id, ...(action === 'send_input' ? { Input: 'synthetic' } : {}) });
+    expect(decision.decision).toBe('allow');
+    const error = 'Native task operation refused';
+    client.hook('PostToolUse', { ...payload, error });
+    client.row('GENERIC', 'Encountered error in step execution: ' + error, 'MODEL', 'ERROR', payload.stepIdx);
+    client.hook('PostInvocation'); client.hook('PreInvocation', { initialNumSteps: client.cursor });
+    completion(client, task);
+    client.finish(); client.release({ stopReason: 'end_turn' });
+    await expect(turn).resolves.toMatchObject({ success: true });
+    await expect(executor.execute('new foreground')).resolves.toMatchObject({ success: true });
+    expect(client.prompts).toEqual(['hold', 'new foreground']);
+  });
+
+  it.each([['status', 'status'], ['kill', 'kill'], ['status', 'kill'], ['kill', 'status']])(
+    'correlates concurrent native management calls independently: %s / %s', async (first, second) => {
+      const turn = executor.execute('hold');
+      await vi.waitFor(() => expect(last()?.release).toBeDefined());
+      const client = last(), tasks = [yieldCommand(client), yieldCommand(client)];
+      const calls = [first, second].map((action, index) => ({ name: 'manage_task', args: { Action: action, TaskId: tasks[index].id } }));
+      client.row('PLANNER_RESPONSE', ''); client.rows.at(-1).tool_calls = calls;
+      const payloads = calls.map(call => ({ stepIdx: client.cursor++, toolCall: { ...call, id: 'control-' + client.cursor } }));
+      for (const payload of payloads) expect(client.hook('PreToolUse', payload).decision).toBe('allow');
+      for (const payload of [...payloads].reverse()) client.hook('PostToolUse', payload);
+      for (const [index, payload] of payloads.entries()) {
+        const task = tasks[index];
+        client.row('GENERIC', calls[index].args.Action === 'status' ? 'Task: ' + task.id + '\nStatus: RUNNING\nLog: ' + task.log
+          : 'Task "' + task.id + '" cancelled.', 'MODEL', 'DONE', payload.stepIdx);
+      }
+      for (const [index, task] of tasks.entries()) {
+        if (calls[index].args.Action === 'status') completion(client, task);
+        else client.row('SYSTEM_MESSAGE', NOTIFICATION_PREFIX + '[Message] timestamp=2026-01-01T00:00:00Z sender=' + task.id
+          + ' priority=MESSAGE_PRIORITY_LOW content=Task id "' + task.id + '" was canceled with result:\nTool execution was canceled\nLog: '
+          + task.log + '\n</SYSTEM_MESSAGE>', 'SYSTEM');
+      }
+      client.hook('PostInvocation'); client.hook('PreInvocation', { initialNumSteps: client.cursor });
+      client.finish(); client.release({ stopReason: 'end_turn' });
+      await expect(turn).resolves.toMatchObject({ success: true });
+      await expect(executor.execute('next ordinary input')).resolves.toMatchObject({ success: true });
+      expect(client.prompts).toEqual(['hold', 'next ordinary input']);
+    });
+
   function ownedStatus(client: ReturnType<typeof last>, task: { id: string; log: string }, state: 'RUNNING' | 'DONE') {
     const { payload, decision } = manageCommand(client, { Action: 'status', TaskId: task.id });
     expect(decision.decision).toBe('allow');
@@ -756,7 +964,8 @@ describe('AGY production fresh-session entry (synthetic native records)', () => 
     executor.checkHostScheduleSession(id);
     await expect(executor.execute('scheduled follow-up', { hostScheduleSessionId: id })).resolves.toMatchObject({ success: true });
     expect(client.prompts.filter((prompt: string) => prompt === 'scheduled follow-up')).toHaveLength(1);
-    await expect(executor.configureManagedTools()).rejects.toThrow('reconnect was refused');
+    await expect(executor.configureManagedTools()).resolves.toBeUndefined();
+    expect(executor.hasDeferredManagedTools()).toBe(true);
     native.loadedRows = structuredClone(client.rows);
     await fs.writeFile(transcriptPath(client.launch.env.HOME, id), client.rows.map((row: TranscriptRecord) => JSON.stringify(row)).join('\n'));
     await executor.destroy();
@@ -864,7 +1073,8 @@ describe('AGY production fresh-session entry (synthetic native records)', () => 
       await expect(executor.execute('ordinary follow-up')).resolves.toMatchObject({ success: true });
       expect(executor.getSessionId()).toBe(id);
       expect(native.clients).toHaveLength(1);
-      await expect(executor.configureManagedTools()).rejects.toThrow('reconnect was refused');
+      await expect(executor.configureManagedTools()).resolves.toBeUndefined();
+      expect(executor.hasDeferredManagedTools()).toBe(true);
       native.loadedRows = structuredClone(client.rows);
       await fs.writeFile(transcriptPath(client.launch.env.HOME, id), client.rows.map((row: TranscriptRecord) => JSON.stringify(row)).join('\n'));
       await executor.destroy();
@@ -879,8 +1089,8 @@ describe('AGY production fresh-session entry (synthetic native records)', () => 
     'wrong error field', 'wrong receipt text', 'ERROR status', 'foreign source', 'planner text', 'two calls', 'non-adjacent planner',
     'pre hook', 'post before receipt', 'post hook', 'ACP dispatch', 'ACP dispatch without input', 'rewritten receipt', 'rewritten planner',
     'previous invocation', 'continued Stop', 'cancelled', 'worker'])(
-    'keeps an unverified argument rejection blocked: %s', async scenario => {
-      native.agentVersion = scenario === 'unknown version' ? undefined : scenario === 'other version' ? '1.5.14' : '1.5.13';
+    'separates native validation evidence from dispatch or terminal faults: %s', async scenario => {
+      native.agentVersion = scenario === 'unknown version' ? undefined : scenario === 'other version' ? '1.5.20' : '1.5.13';
       const { runtime } = initialRuntime({ hostScheduleChat: scenario !== 'worker', worker: scenario === 'worker' });
       const turn = runtime.execute('hold', {});
       turn.catch(() => undefined);
@@ -918,10 +1128,17 @@ describe('AGY production fresh-session entry (synthetic native records)', () => 
       client.row('PLANNER_RESPONSE', 'Final answer'); client.hook('PostInvocation');
       client.hook('Stop', { terminationReason: 'NO_TOOL_CALL', error: '', fullyIdle: true, continuationActive: scenario === 'continued Stop' });
       client.release({ stopReason: scenario === 'cancelled' ? 'cancelled' : 'end_turn' });
-      await turn.catch(() => undefined);
-      await expect(runtime.execute('next ordinary prompt', {})).rejects.toThrow();
-      expect(client.prompts).toEqual(['hold']);
-      expect(runtime.reusable).toBe(false);
+      if (['unknown version', 'other version', 'unknown tool', 'protected tool', 'present Path', 'extra argument', 'mistyped argument', 'planner text'].includes(scenario)) {
+        await expect(turn).resolves.toMatchObject({ success: true });
+        expect(runtime.canDeferForegroundTools).toBe(true);
+        await expect(runtime.execute('next ordinary prompt', {})).resolves.toMatchObject({ success: true });
+        expect(client.prompts).toEqual(['hold', 'next ordinary prompt']);
+      } else {
+        await turn.catch(() => undefined);
+        await expect(runtime.execute('next ordinary prompt', {})).rejects.toThrow();
+        expect(client.prompts).toEqual(['hold']);
+        expect(runtime.reusable).toBe(false);
+      }
     });
   it('requires a fresh human message to continue after a terminal with missing tool evidence', async () => {
     const turn = executor.execute('hold');
@@ -962,7 +1179,10 @@ describe('AGY production fresh-session entry (synthetic native records)', () => 
         expect(native.clients).toHaveLength(source === 'live' ? 2 : 1);
         expect(last()?.prompts).toHaveLength(source === 'live' ? 1 : 2);
       });
-      const client = last(), payload = ordinaryTool(client, 'read_file');
+      const client = last();
+      const args = { Path: path.join(cwd, 'synthetic-file') };
+      client.row('PLANNER_RESPONSE', ''); client.rows.at(-1).tool_calls = [{ name: 'read_file', args }];
+      const payload = { stepIdx: client.cursor++, toolCall: { id: 'synthetic-read', name: 'read_file', args } };
       expect(client.hook('PreToolUse', payload).decision).toBe('allow');
       client.hook('PostToolUse', { ...payload, error: 'synthetic failure' });
       client.row('GENERIC', 'Encountered error in step execution: synthetic failure', 'MODEL', 'ERROR', payload.stepIdx);
@@ -1213,14 +1433,15 @@ describe('AGY production fresh-session entry (synthetic native records)', () => 
         expect(last().prompts).toEqual([prompt]);
         expect(() => executor.checkHostScheduleSession(id)).toThrow();
         await expect(executor.setModel('synthetic-model')).rejects.toThrow('idle chat');
-        await expect(executor.configureManagedTools({ url: 'http://127.0.0.1:1', token: 'synthetic-new', groups: [] }))
-          .rejects.toThrow('reconnect was refused');
+        await executor.configureManagedTools({ url: 'http://127.0.0.1:1', token: 'synthetic-new', groups: [] });
+        expect(executor.hasDeferredManagedTools()).toBe(true);
       }
       const stale = executor.execute('hold');
       await vi.waitFor(() => expect(last().prompts).toHaveLength(2));
       const { decision, payload } = manageCommand(last(), { Action: 'status', TaskId: task.id });
-      expect(decision.decision).toBe('deny');
-      last().row('GENERIC', 'Encountered error in step execution: tool call denied by pre-tool hook: ' + decision.reason,
+      expect(decision.decision).toBe('allow');
+      last().hook('PostToolUse', { ...payload, error: 'Task was not found' });
+      last().row('GENERIC', 'Encountered error in step execution: Task was not found',
         'MODEL', 'ERROR', payload.stepIdx);
       last().finish(); last().release({ stopReason: 'end_turn' });
       await expect(stale).resolves.toMatchObject({ success: true });
@@ -1305,7 +1526,7 @@ describe('AGY production fresh-session entry (synthetic native records)', () => 
       expect(client.prompts).toEqual(['hold']);
       expect(runtime.hostScheduleAvailable).toBe(false);
     });
-  it.each(['list', 'send_input', 'status'])(
+  it.each(['unsupported', 'send_input', 'status'])(
     'composes a prior %s request with a delayed completion that proposes another shell', async action => {
       const { id } = await captureTimedSession();
       const turn = executor.execute('hold');
@@ -1314,10 +1535,13 @@ describe('AGY production fresh-session entry (synthetic native records)', () => 
       const client = last(), task = yieldCommand(client);
       if (action === 'status') ownedStatus(client, task, 'RUNNING');
       else {
-        const { payload, decision } = manageCommand(client, action === 'list' ? { Action: 'list' }
+        const { payload, decision } = manageCommand(client, action === 'unsupported' ? { Action: 'unsupported' }
           : { Action: 'send_input', TaskId: task.id, Input: 'synthetic input\n' });
-        expect(decision.decision).toBe('deny');
-        client.row('GENERIC', 'Encountered error in step execution: tool call denied by pre-tool hook: ' + decision.reason,
+        expect(decision.decision).toBe(action === 'send_input' ? 'allow' : 'deny');
+        if (action === 'send_input') {
+          client.hook('PostToolUse', payload);
+          client.row('GENERIC', `Input sent to task "${task.id}".`, 'MODEL', 'DONE', payload.stepIdx);
+        } else client.row('GENERIC', 'Encountered error in step execution: tool call denied by pre-tool hook: ' + decision.reason,
           'MODEL', 'ERROR', payload.stepIdx);
         client.hook('PostInvocation');
         client.hook('PreInvocation', { initialNumSteps: client.cursor });
@@ -1413,14 +1637,14 @@ describe('AGY production fresh-session entry (synthetic native records)', () => 
     if (scenario === 'stale target') {
       // Earlier records stay historical: no ownership is inherited across the process boundary.
       const { payload, decision } = manageCommand(client, { Action: 'status', TaskId: prior.id });
-      expect(decision.decision).toBe('deny');
-      expect(decision.reason).not.toContain('Status:');
-      client.row('GENERIC', 'Encountered error in step execution: tool call denied by pre-tool hook: ' + decision.reason,
+      expect(decision.decision).toBe('allow');
+      client.hook('PostToolUse', { ...payload, error: 'Task was not found' });
+      client.row('GENERIC', 'Encountered error in step execution: Task was not found',
         'MODEL', 'ERROR', payload.stepIdx);
       client.hook('PostInvocation');
       client.hook('PreInvocation', { initialNumSteps: client.cursor });
       client.finish(); client.release({ stopReason: 'end_turn' });
-      await turn.catch(() => undefined);
+      await expect(turn).resolves.toMatchObject({ success: true });
       expect(client.prompts).toEqual(['hold']);
       return;
     }
@@ -1435,7 +1659,7 @@ describe('AGY production fresh-session entry (synthetic native records)', () => 
     expect(executor.getSessionId()).toBe(id);
     expect(native.clients).toHaveLength(2);
   });
-  it.each(['cancelled', 'after list', 'missing notice', 'wrong exit log', 'wrong sender', 'rewritten receipt', 'delayed receipt', 'missing receipt', 'wrong receipt', 'missing callback',
+  it.each(['cancelled', 'after refusal', 'missing notice', 'wrong exit log', 'wrong sender', 'rewritten receipt', 'delayed receipt', 'missing receipt', 'wrong receipt', 'missing callback',
     'wrong callback', 'foreign target', 'extra argument', 'already completed', 'worker', 'scheduled', 'loaded'])(
     'limits native kill to an owned live foreground command: %s', async scenario => {
       const { runtime, ownedSessionClosed } = initialRuntime({ hostScheduleChat: true, env: { HOME: home },
@@ -1444,8 +1668,8 @@ describe('AGY production fresh-session entry (synthetic native records)', () => 
       await vi.waitFor(() => expect(last()?.release).toBeDefined());
       const client = last(), task = yieldCommand(client);
       if (scenario === 'already completed') completion(client, task);
-      if (scenario === 'after list') {
-        const list = manageCommand(client, { Action: 'list' });
+      if (scenario === 'after refusal') {
+        const list = manageCommand(client, { Action: 'unsupported' });
         expect(list.decision.decision).toBe('deny');
         client.row('GENERIC', 'Encountered error in step execution: tool call denied by pre-tool hook: ' + list.decision.reason,
           'MODEL', 'ERROR', list.payload.stepIdx);
@@ -1456,7 +1680,7 @@ describe('AGY production fresh-session entry (synthetic native records)', () => 
       if (scenario === 'extra argument') args.extra = 'unexpected';
       const { decision, payload } = manageCommand(client, args);
       const refused = ['foreign target', 'extra argument', 'already completed'].includes(scenario);
-      const denied = refused || ['worker', 'scheduled', 'loaded'].includes(scenario);
+      const denied = refused || ['worker', 'scheduled'].includes(scenario);
       expect(decision.decision).toBe(denied ? 'deny' : 'allow');
       const receipt = () => client.row('GENERIC', 'Task "' + (scenario === 'wrong receipt' ? 'other/task-0' : task.id) + '" cancelled.',
         'MODEL', 'DONE', payload.stepIdx);
@@ -1478,7 +1702,7 @@ describe('AGY production fresh-session entry (synthetic native records)', () => 
       }
       if (refused && scenario !== 'already completed') completion(client, task);
       client.finish(); client.release({ stopReason: 'end_turn' });
-      if (refused || ['cancelled', 'after list', 'delayed receipt'].includes(scenario)) {
+      if (refused || ['cancelled', 'after refusal', 'delayed receipt', 'loaded'].includes(scenario)) {
         await expect(turn).resolves.toMatchObject({ success: true });
         await expect(runtime.execute('next ordinary prompt', {})).resolves.toMatchObject({ success: true });
         expect(client.prompts).toEqual(['hold', 'next ordinary prompt']);
@@ -3882,6 +4106,39 @@ describe('review regressions through the AGY executor and runtime', () => {
     const pending = executor.setModel('synthetic-next'); await vi.waitFor(() => expect(last().controls.at(-1)).toEqual(['model', 'synthetic-next']));
     expect(executor.hasPendingSettingsChange()).toBe(false); expect(executor.isBusy()).toBe(true);
     await expect(executor.resetContext()).rejects.toThrow('pending'); release(); await pending;
+  });
+
+  it('admits ordinary follow-up through a changed scheduling bridge after fresh live tool failure with delegation off', async () => {
+    const threads = await ThreadManager.initialize(home);
+    const threadId = threads.getDefaultThread().id;
+    await threads.updateThread(threadId, { workingDirectory: cwd, delegation: false });
+    const guard = new DirectoryGuard([cwd]), config = { type: 'agy' as const };
+    const pool = new ThreadExecutorPool(threads, guard, config), send = vi.fn();
+    const handler = new MessageHandler({ send, trackTask: vi.fn(), isConnected: () => true } as any,
+      pool, threads, guard, { get: (key: string) => key === 'executor' ? config : undefined, getConfigDir: () => home } as any);
+    const command = (content: string, messageId: string) => handler.handleMessage({ type: 'command', threadId, messageId,
+      openId: 'synthetic-owner', content, timestamp: Date.now() });
+    try {
+      const turn = command('hold', 'first');
+      await vi.waitFor(() => expect(last()?.release).toBeTypeOf('function'));
+      const client = last();
+      const args = { Path: path.join(cwd, 'synthetic-file') };
+      client.row('PLANNER_RESPONSE', ''); client.rows.at(-1).tool_calls = [{ name: 'read_file', args }];
+      const payload = { stepIdx: client.cursor++, toolCall: { id: 'synthetic-read', name: 'read_file', args } };
+      expect(client.hook('PreToolUse', payload).decision).toBe('allow');
+      client.hook('PostToolUse', { ...payload, error: 'Synthetic native failure' });
+      client.row('GENERIC', 'Encountered error in step execution: Synthetic native failure', 'MODEL', 'ERROR', payload.stepIdx);
+      client.hook('PostInvocation'); client.hook('PreInvocation', { initialNumSteps: client.cursor });
+      client.finish(); client.release({ stopReason: 'end_turn' });
+      await turn;
+      // Recreate only the test bridge; the native host and session stay live.
+      (handler as any).detachDelegationBridge(threadId);
+      await command('ordinary next request', 'next');
+      expect(send).toHaveBeenCalledWith(expect.objectContaining({ type: 'response', messageId: 'next', success: true }));
+      expect(last()).toBe(client);
+      expect(pool.getExecutor(threadId).hasDeferredManagedTools?.()).toBe(true);
+      expect(client.prompts).toEqual([expect.stringContaining('hold'), expect.stringContaining('ordinary next request')]);
+    } finally { await handler.destroy(); }
   });
 
   it('routes /abort and confirms /model on the same live AGY conversation with incomplete tool history', async () => {

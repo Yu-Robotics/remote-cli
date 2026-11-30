@@ -16,13 +16,14 @@ const maxToolBatch = 64;
 type ToolError = { planner: TranscriptRecord; receipt: TranscriptRecord; siblings?: TranscriptRecord[] };
 
 /** Native reserves one consecutive receipt step per planner call, in planner order.
- * During the tool hooks only a prefix of those receipts may have been flushed. */
+ * During tool hooks any subset of the assigned receipts may have been flushed. */
 function toolPlanner(rows: TranscriptRecord[], end: number, step: number): TranscriptRecord | undefined {
-  if (!Number.isSafeInteger(step) || end < 0 || rows[end].step_index >= step) return;
+  if (!Number.isSafeInteger(step) || end < 0) return;
+  while (end >= 0 && rows[end].step_index >= step) end--;
   for (let i = end; i >= 0; i--) {
     const row = rows[i];
     if (step - row.step_index > maxToolBatch) return;
-    if (row.source !== 'MODEL' || rows[end].step_index - row.step_index !== end - i) return;
+    if (row.source !== 'MODEL') return;
     if (row.type === 'PLANNER_RESPONSE' && row.status === 'DONE') {
       const count = row.tool_calls?.length ?? 0;
       if (count <= maxToolBatch && step - row.step_index <= count) return row;
@@ -34,16 +35,16 @@ function toolPlanner(rows: TranscriptRecord[], end: number, step: number): Trans
 
 function toolErrorAt(rows: TranscriptRecord[], index: number): ToolError | undefined {
   const receipt = rows[index];
-  if (!receipt || rows[index - 1]?.step_index !== receipt.step_index - 1) return;
+  if (!receipt) return;
   const planner = toolPlanner(rows, index - 1, receipt.step_index);
   if (!planner) return;
   const count = planner.tool_calls!.length;
   if (count === 1) return { planner, receipt };
-  const first = index - (receipt.step_index - planner.step_index - 1);
-  const batch = rows.slice(first, first + count);
+  const batch = rows.filter(row => row.step_index > planner.step_index && row.step_index <= planner.step_index + count)
+    .sort((a, b) => a.step_index - b.step_index);
   if (batch.length !== count || batch.some((row, offset) => row.step_index !== planner.step_index + 1 + offset
     || row.source !== 'MODEL' || row.type !== 'GENERIC' || row.tool_calls?.length
-    || !['DONE', 'ERROR'].includes(row.status))) return;
+    || !['DONE', 'ERROR', 'INVALID', 'RUNNING'].includes(row.status))) return;
   return { planner, receipt, siblings: batch.filter(row => row !== receipt) };
 }
 
@@ -77,14 +78,14 @@ export class AgyChatHost {
   private readonly managementDenials = new Map<number, { reason: string; planner: TranscriptRecord }>();
   private pendingDenialStep?: number;
   private requiredTerminal?: string;
-  private readonly ordinaryCalls = new Map<number, { call: unknown; planner: TranscriptRecord; error?: string }>();
+  private readonly ordinaryCalls = new Map<number, { call: unknown; planner: TranscriptRecord; error?: string; expectedReceipt?: string; posted?: boolean }>();
   private readonly toolErrors = new Map<number, ToolError>();
   private checkingLoadedHistory: boolean;
   // Native argument rejections before dispatch. They have no tool hooks by design.
   private readonly turnRejections: AgyValidationRejection[] = [];
   private readonly dispatches: Array<{ name?: unknown; rawInput?: unknown }> = [];
   private invocationStart?: number;
-  private admittedKill = false;
+  private admittedMutation = false;
   // Same-process human admission never grants management, worker or checkpoint
   // authority. Only the current foreground's paired hook and ACP terminals set it.
   private ordinaryMain = false;
@@ -111,7 +112,7 @@ export class AgyChatHost {
   checkpointToolErrors(): string | undefined {
     return this.hasForegroundToolErrors ? toolErrorDigest([...this.toolErrors.values()]) : undefined;
   }
-  get liveManagement(): boolean { return this.managementDenials.size > 0 || this.admittedKill; }
+  get liveManagement(): boolean { return this.managementDenials.size > 0 || this.admittedMutation; }
   private active = false;
   private cancelled = false;
   private rejectCancel?: (error: Error) => void;
@@ -150,7 +151,7 @@ export class AgyChatHost {
       if (event === 'PreInvocation') this.checkingLoadedHistory = false;
     }
     if (this.requiredTerminal && this.active && !allowForegroundManagement && !ordinaryForeground) this.fence(this.requiredTerminal);
-    if (this.managementDenials.size) this.verifyManagementDenials(event, payload, records);
+    if (this.managementDenials.size) this.verifyManagementDenials(event, payload, fullHistory);
     if (event === 'PreInvocation' && this.turnStart === undefined && Number.isSafeInteger(payload.initialNumSteps)) this.turnStart = payload.initialNumSteps as number;
     if (event === 'PreInvocation') this.invocationStart = this.active && Number.isSafeInteger(payload.initialNumSteps) ? payload.initialNumSteps as number : undefined;
     const duplicateTool = this.observedTools.has(payload.stepIdx as number);
@@ -174,30 +175,50 @@ export class AgyChatHost {
     if (records.some(nativeWake)) this.restrictReuse('Unexpected native reminders were observed; this conversation is not reusable.');
     if (records.some(row => creationReceipt(row, this.sessionId, row.step_index))) this.restrictReuse('AGY background-task creation was observed; explicit clear is required before reuse.');
     const decision = this.monitor.accept(event, payload, records);
-    this.observeOrdinaryTool(event, payload, records, ordinaryForeground && this.active && !this.cancelled
-      && !this.blocked, decision.decision === 'allow' && !duplicateTool);
+    this.observeOrdinaryTool(event, payload, fullHistory, ordinaryForeground && this.active && !this.cancelled
+      && !this.blocked, decision.decision === 'allow' && !duplicateTool, commands);
     // A relay decision is only a request: native hook execution can fail open
     // after receiving it. Never grant continuity from a later DONE/Stop success.
     if (event === 'PreToolUse' && decision.decision === 'deny') {
       const step = payload.stepIdx as number;
       const call = payload.toolCall as { name?: unknown; args?: unknown; id?: unknown } | undefined;
       const start = this.monitor.foregroundInvocationStart;
-      const planner = records.at(-1);
+      const planner = toolPlanner(fullHistory, fullHistory.length - 1, step);
       if (allowForegroundManagement && this.active && !this.cancelled && !duplicateTool && !this.blocked && start !== undefined
         && Number.isSafeInteger(step) && step > start && typeof call?.id === 'string' && call.id.length > 0 && call.id.length <= 256
         && call.name === listCall.name && call.args && typeof call.args === 'object' && !Array.isArray(call.args)
         && planner && this.managementPlanner(planner, step, call.args)) {
+        if (isDeepStrictEqual(call.args, listCall.args)) {
+          this.ordinaryCalls.set(step, { call: structuredClone(call), planner: structuredClone(planner) });
+          return { decision: 'allow' as const };
+        }
         if (commands?.admitStatus(step, call.id, call.args, fullHistory)) {
           this.requiredTerminal ??= foregroundFailure;
           return { decision: 'allow' as const };
         }
-        if (commands?.admitKill(step, call.id, call.args, planner)) {
-          this.requiredTerminal ??= foregroundFailure;
-          this.admittedKill = true;
+        const args = call.args as Record<string, unknown>;
+        // Read-only same-session status delegates lookup and native errors to AGY.
+        // It does not reconstruct command ownership from historical task IDs.
+        if (args.Action === 'status' && typeof args.TaskId === 'string'
+          && args.TaskId.startsWith(this.sessionId + '/task-')
+          && /^\d+$/.test(args.TaskId.slice((this.sessionId + '/task-').length))
+          && isDeepStrictEqual(args, { Action: 'status', TaskId: args.TaskId })) {
+          this.ordinaryCalls.set(step, { call: structuredClone(call), planner: structuredClone(planner) });
           return { decision: 'allow' as const };
         }
-        let message = 'This native task management request is unavailable in ordinary chat';
-        if (isDeepStrictEqual(call.args, listCall.args)) message = 'Native task listing is unavailable in ordinary chat';
+        if (commands?.admitInput(step, call.args)) {
+          this.requiredTerminal ??= foregroundFailure;
+          this.admittedMutation = true;
+          this.ordinaryCalls.set(step, { call: structuredClone(call), planner: structuredClone(planner),
+            expectedReceipt: `Input sent to task "${args.TaskId}".` });
+          return { decision: 'allow' as const };
+        }
+        if (commands?.admitKill(step, call.id, call.args, planner)) {
+          this.requiredTerminal ??= foregroundFailure;
+          this.admittedMutation = true;
+          return { decision: 'allow' as const };
+        }
+        const message = 'This native task management request is unavailable in ordinary chat';
         const reason = message + ' (' + randomUUID() + ').';
         this.requiredTerminal = denialFailure;
         this.managementDenials.set(step, { planner: structuredClone(planner), reason });
@@ -214,7 +235,7 @@ export class AgyChatHost {
     return decision;
   }
   private observeOrdinaryTool(event: string, payload: HookPayload, records: TranscriptRecord[], foreground: boolean,
-    admitted: boolean): void {
+    admitted: boolean, commands?: AgyCommandTasks): void {
     // Keep these exceptions tied to the original planner and immutable receipt on this live host.
     if (this.toolErrors.size) {
       let verified = 0;
@@ -227,18 +248,26 @@ export class AgyChatHost {
     }
     // The error hook precedes its transcript receipt. Join it at the end of the same invocation.
     if (event === 'PostInvocation') {
+      if (foreground) this.observeRejections(payload, records);
       for (const [step, pending] of this.ordinaryCalls) {
         const index = records.findIndex(row => row.step_index === step);
         const row = records[index];
         if (!pending.error) {
-          if (row?.status !== 'DONE') this.restrictReuse(foregroundFailure);
+          if (row?.status !== 'DONE') {
+            if (pending.expectedReceipt) this.fence(foregroundFailure);
+            else this.restrictReuse(foregroundFailure);
+          }
+          else if (pending.expectedReceipt && (!pending.posted || row.source !== 'MODEL' || row.type !== 'GENERIC' || row.tool_calls?.length
+            || receiptText(row) !== pending.expectedReceipt)) this.fence(foregroundFailure);
           continue;
         }
         const proof = toolErrorAt(records, index);
         if (foreground && proof && row?.status === 'ERROR' && !row.tool_calls?.length
           && isDeepStrictEqual(proof.planner, pending.planner)
           && receiptText(row) === 'Encountered error in step execution: ' + pending.error) {
-          if (proof.siblings?.some(sibling => !this.observedTools.has(sibling.step_index) || !this.postedTools.has(sibling.step_index))) {
+          if (proof.siblings?.some(sibling => !this.toolErrors.has(sibling.step_index) && !this.managementDenials.has(sibling.step_index)
+            && (!this.observedTools.has(sibling.step_index) || !this.postedTools.has(sibling.step_index)
+              && !(this.ordinaryMain && sibling.status === 'RUNNING' && commands?.witnessedReceipt(sibling))))) {
             this.restrictReuse(foregroundFailure);
           } else this.toolErrors.set(step, structuredClone(proof));
         } else if (foreground && (!row || row.source === 'MODEL')
@@ -251,18 +280,25 @@ export class AgyChatHost {
         } else this.fence(foregroundFailure);
       }
       this.ordinaryCalls.clear();
-      if (foreground) this.observeRejections(payload, records);
       return;
     }
     const step = payload.stepIdx as number;
     const pending = this.ordinaryCalls.get(step);
     if (pending && event === 'PostToolUse') {
-      if (!payload.error && !pending.error) { this.ordinaryCalls.delete(step); return; }
+      if (!foreground || pending.posted || !isDeepStrictEqual(payload.toolCall, pending.call)
+        || !isDeepStrictEqual(records.find(row => row.step_index === pending.planner.step_index), pending.planner)) {
+        this.fence(foregroundFailure); return;
+      }
+      if (!payload.error && !pending.error) {
+        if (!pending.expectedReceipt) this.ordinaryCalls.delete(step);
+        else pending.posted = true;
+        return;
+      }
       this.requiredTerminal ??= foregroundFailure;
       if (!foreground || pending.error || !isDeepStrictEqual(payload.toolCall, pending.call)
         || !isDeepStrictEqual(records.find(row => row.step_index === pending.planner.step_index), pending.planner)
         || typeof payload.error !== 'string' || !payload.error.trim()
-        || payload.error.startsWith('tool call denied by pre-tool hook:')) this.fence(foregroundFailure);
+        || payload.error.startsWith('tool call denied by pre-tool hook:') && (pending.call as { name?: string }).name !== 'manage_task') this.fence(foregroundFailure);
       else pending.error = payload.error;
       return;
     }
@@ -289,10 +325,11 @@ export class AgyChatHost {
       const step = row.step_index;
       if (step <= (start as number) || row.type !== 'GENERIC' || row.status !== 'INVALID' || this.toolErrors.has(step)
         || this.observedTools.has(step) || this.postedTools.has(step)) continue;
-      const rejection = agyValidationRejection(this.nativeVersion, records[index - 1], row);
-      if (!rejection || records[index - 1].step_index < (start as number)) continue;
+      const proof = toolErrorAt(records, index);
+      const rejection = agyValidationRejection(this.nativeVersion, proof?.planner, row, this.ordinaryMain);
+      if (!rejection || !proof || proof.planner.step_index < (start as number)) continue;
       this.requiredTerminal ??= foregroundFailure;
-      this.toolErrors.set(step, { planner: structuredClone(records[index - 1]), receipt: structuredClone(row) });
+      this.toolErrors.set(step, structuredClone(proof));
       this.turnRejections.push(rejection);
     }
   }
@@ -303,21 +340,21 @@ export class AgyChatHost {
     if (this.dispatches.length > 4096) this.fence(foregroundFailure);
   }
   private managementPlanner(row: TranscriptRecord | undefined, step: number, args: unknown): boolean {
-    return row?.step_index === step - 1 && row.source === 'MODEL' && row.type === 'PLANNER_RESPONSE'
-      && row.status === 'DONE' && isDeepStrictEqual(row.tool_calls, [{ name: listCall.name, args }]);
+    return !!row && step > row.step_index && step - row.step_index <= maxToolBatch && row.source === 'MODEL' && row.type === 'PLANNER_RESPONSE'
+      && row.status === 'DONE' && isDeepStrictEqual(row.tool_calls?.[step - row.step_index - 1], { name: listCall.name, args });
   }
   private verifyManagementDenials(event: string, payload: HookPayload, records: TranscriptRecord[]): void {
     // The relay supplies unique, ordered steps from this session's anchored native transcript.
     let confirmed = 0;
-    for (const [index, row] of records.entries()) {
+    for (const row of records) {
       const denial = this.managementDenials.get(row.step_index);
       if (!denial) continue;
-      if (isDeepStrictEqual(records[index - 1], denial.planner) && row.status === 'ERROR' && !row.tool_calls?.length
+      if (isDeepStrictEqual(records.find(r => r.step_index === denial.planner.step_index), denial.planner) && row.source === 'MODEL' && row.type === 'GENERIC' && row.status === 'ERROR' && !row.tool_calls?.length
         && receiptText(row) === 'Encountered error in step execution: tool call denied by pre-tool hook: ' + denial.reason) confirmed++;
     }
-    if (confirmed !== this.managementDenials.size || this.pendingDenialStep !== undefined && event !== 'PostInvocation'
+    if ((confirmed !== this.managementDenials.size && (this.pendingDenialStep === undefined || ['PostInvocation', 'Stop', 'PreInvocation'].includes(event)))
       || (event === 'PreToolUse' || event === 'PostToolUse') && this.managementDenials.has(payload.stepIdx as number)) this.fence(denialFailure);
-    this.pendingDenialStep = undefined;
+    if (confirmed === this.managementDenials.size) this.pendingDenialStep = undefined;
   }
   /** At an explicit worker abort there may be no Stop to perform the usual hook coverage check. */
   hasForegroundToolCoverage(rows: TranscriptRecord[]): boolean {

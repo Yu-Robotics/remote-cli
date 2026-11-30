@@ -26,6 +26,66 @@ describe('owned AGY command evidence', () => {
     tasks.observeTool(4, call.name, call.id, call.args, home);
     return tasks;
   }
+  it('does not settle a background command when a parallel native status call fails', () => {
+    const tasks = fixture();
+    const planner: TranscriptRecord = { step_index: 5, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE',
+      tool_calls: [{ name: 'manage_task', args: { Action: 'status', TaskId: id } }, { name: 'run_command', args: {} }] };
+    const rows = [receipt, planner];
+    tasks.observe('PreToolUse', { ...hook('PreToolUse'), stepIdx: 6 }, rows, true);
+    expect(tasks.admitStatus(6, 'status-call', { Action: 'status', TaskId: id }, rows)).toBe(true);
+    tasks.observe('PostToolUse', { ...hook('PostToolUse'), stepIdx: 6, error: 'Native lookup failed',
+      toolCall: { id: 'status-call', name: 'manage_task', args: { Action: 'status', TaskId: id } } }, rows, true);
+    rows.push({ step_index: 6, source: 'MODEL', type: 'GENERIC', status: 'ERROR', content: 'Encountered error in step execution: Native lookup failed' });
+    rows.push({ step_index: 7, source: 'MODEL', type: 'GENERIC', status: 'DONE', content: 'Sibling output' });
+    tasks.observe('PostInvocation', hook('PostInvocation'), rows, true);
+    expect(tasks.hasPendingStatus(6)).toBe(false);
+    expect(tasks.pending).toBe(true);
+    expect(tasks.outstandingCount).toBe(1);
+    expect(tasks.liveManagementFailure).toBe(true);
+  });
+  it.each(['natural completion', 'two kills', 'status and kill'])('settles parallel management after %s', scenario => {
+    const tasks = fixture();
+    tasks.observe('PreToolUse', { ...hook('PreToolUse'), stepIdx: 6 }, [receipt], true);
+    const actions = scenario === 'two kills' ? ['kill', 'kill'] : scenario === 'status and kill' ? ['status', 'kill'] : ['kill'];
+    const planner: TranscriptRecord = { step_index: 5, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE',
+      tool_calls: actions.map(Action => ({ name: 'manage_task', args: { Action, TaskId: id } })) };
+    const rows = [receipt, planner];
+    for (const [index, action] of actions.entries()) {
+      const args = { Action: action, TaskId: id };
+      expect(action === 'kill' ? tasks.admitKill(6 + index, 'call-' + index, args, planner)
+        : tasks.admitStatus(6 + index, 'call-' + index, args, rows)).toBe(true);
+    }
+    for (const [index, action] of actions.entries()) {
+      tasks.observe('PostToolUse', { ...hook('PostToolUse'), stepIdx: 6 + index,
+        toolCall: { id: 'call-' + index, name: 'manage_task', args: { Action: action, TaskId: id } } }, rows, true);
+      rows.push({ step_index: 6 + index, source: 'MODEL', type: 'GENERIC', status: 'DONE',
+        content: action === 'kill' ? `Task "${id}" cancelled.` : `Task: ${id}\nStatus: RUNNING\nLog: ${log}` });
+    }
+    rows.push(scenario === 'natural completion' ? { ...terminal, step_index: 9 } : {
+      step_index: 9, source: 'SYSTEM', type: 'SYSTEM_MESSAGE', status: 'DONE',
+      content: NOTIFICATION_PREFIX + `[Message] timestamp=2026-01-01T00:00:00Z sender=${id} priority=MESSAGE_PRIORITY_LOW content=Task id "${id}" was canceled with result:\nTool execution was canceled\nLog: ${log}\n</SYSTEM_MESSAGE>` });
+    tasks.observe('PostInvocation', hook('PostInvocation'), rows, true);
+    tasks.observe('Stop', hook('Stop'), rows, true);
+    expect(tasks.pending).toBe(false);
+    expect(tasks.outstandingCount).toBe(0);
+  });
+  it('accepts status snapshots with missing sibling slots while rejecting rewritten observed rows', () => {
+    const tasks = fixture();
+    const planner: TranscriptRecord = { step_index: 5, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE',
+      tool_calls: [{ name: 'manage_task', args: { Action: 'status', TaskId: id } }, { name: 'run_command', args: {} }, { name: 'run_command', args: {} }] };
+    const later: TranscriptRecord = { step_index: 8, source: 'MODEL', type: 'GENERIC', status: 'DONE', content: 'Later sibling' };
+    const rows = [receipt, planner, later];
+    tasks.observe('PreToolUse', { ...hook('PreToolUse'), stepIdx: 6 }, rows, true);
+    expect(tasks.admitStatus(6, 'status', { Action: 'status', TaskId: id }, rows)).toBe(true);
+    tasks.observe('PostToolUse', { ...hook('PostToolUse'), stepIdx: 6,
+      toolCall: { id: 'status', name: 'manage_task', args: { Action: 'status', TaskId: id } } }, rows, true);
+    rows.splice(2, 0, { step_index: 6, source: 'MODEL', type: 'GENERIC', status: 'DONE', content: `Task: ${id}\nStatus: RUNNING\nLog: ${log}` },
+      { step_index: 7, source: 'MODEL', type: 'GENERIC', status: 'DONE', content: 'Earlier sibling' });
+    tasks.observe('PostInvocation', hook('PostInvocation'), rows, true);
+    expect(tasks.outstandingCount).toBe(1);
+    later.content = 'Rewritten';
+    expect(() => tasks.observe('Stop', hook('Stop'), rows, true)).toThrow('history changed');
+  });
   it('rejects an older tool index and a conflicting hook identity', () => {
     expect(() => fixture(5).observe('PostToolUse', hook('PostToolUse'), [receipt], true)).toThrow();
     expect(() => fixture().observeTool(4, 'other-tool', 'different', {}, home)).toThrow();

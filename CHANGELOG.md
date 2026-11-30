@@ -13,6 +13,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 - Corrected deployment, protocol, security, backend-switching, and release instructions; marked superseded plans and test reports as historical.
 
+## [1.6.302] - 2026-11-30
+
+### Fixed
+- Admit native input for owned ordinary commands with matched callbacks and acceptance receipts; delegate historical same-session status to AGY without inheriting mutation ownership.
+- Preserve pending commands across verified still-running timeout notifications, and accept late sibling receipt slots in native status batches without treating insertion as history rewriting.
+- Match ordinary tool errors against full planner slots across background, INVALID and denied siblings; accept native pre-dispatch validation evidence for main chat independently of version-specific schemas. Keep worker and unattended admission separate.
+- Settle parallel command kills from the same verified cancellation or natural exit without mistaking callback order for missing exit evidence.
+- Correlate ordinary AGY native management calls and receipts within parallel planner batches, allow native task listing, and preserve live foreground continuation after confirmed management errors without treating them as command exits.
+- Defer changed managed-tool connections on confirmed idle main hosts, including fresh hosts with verified tool errors, without granting worker, timer or reconnect admission.
+
 ## [1.6.301] - 2026-11-29
 
 ### Fixed

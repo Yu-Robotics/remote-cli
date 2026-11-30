@@ -142,3 +142,19 @@ describe('agyDispatchConflicts', () => {
     expect(agyDispatchConflicts(rejection, { name: 'write_file', rawInput: {} })).toBe(false);
   });
 });
+
+it.each(['1.5.20', undefined])('uses native nonexecution evidence for main chat on %s', version => {
+  const batch = { ...planner('read_file'), content: 'Checking arguments.',
+    tool_calls: [{ name: 'read_file', args: { Path: P } }, { name: 'manage_task', args: {} }] };
+  const row = receipt("invalid arguments:\n- missing property 'Action'", { step_index: 3 });
+  expect(agyValidationRejection(version, batch, row, true)).toEqual({ tool: 'manage_task', args: {} });
+  expect(agyValidationRejection(version, batch, row)).toBeUndefined();
+  expect(agyValidationRejection(version, batch, { ...row, status: 'ERROR' }, true)).toBeUndefined();
+});
+
+it.each([null, [], 'invalid'])('preserves rejected non-object arguments for dispatch conflict checks: %j', args => {
+  const row = receipt('invalid arguments:\n- got array, want object');
+  const result = agyValidationRejection('1.5.20', planner('mcp_remote-cli_fixture', args), row, true);
+  expect(result).toEqual({ tool: 'mcp_remote-cli_fixture', args });
+  expect(agyDispatchConflicts(result!, { name: 'mcp_remote-cli_fixture', rawInput: args })).toBe(true);
+});

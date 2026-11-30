@@ -1092,7 +1092,7 @@ export class AgyExecutor implements IExecutor {
         if (!id || !this.ownedPointerCurrent()) throw new Error('The original AGY conversation changed.');
         this.checkHostScheduleSession(id);
       }
-      if (this.acp.exitedBetweenTurns || this.acp.needsHumanContinuation || this.acp.reusable || verifiedError) {
+      if (this.acp.exitedBetweenTurns || this.acp.needsHumanContinuation || this.acp.reusable || this.acp.canDeferForegroundTools || verifiedError) {
         this.pendingDelegationConnection = { connection };
         return;
       }

@@ -192,8 +192,13 @@ export class AgyAcpRuntime {
   /** Reopening a recovered prefix requires its durable verification receipt. */
   get requiresVerifiedReconnect(): boolean { return !!this.recoveredHistory; }
   get canDeferToolsAfterVerifiedError(): boolean {
-    return this.options.validatedChatLoad === true && !this.options.worker && !this.busy && this.hostScheduleAvailable
+    return !this.options.worker && !this.busy && this.hostScheduleAvailable
       && !this.commands?.liveDenial && !this.permissionDeclined && !!this.chat?.hasForegroundToolErrors;
+  }
+  get canDeferForegroundTools(): boolean {
+    return !this.options.worker && !this.busy && this.running && !this.closing && !this.relayFault
+      && !this.permissionDeclined && !this.retained && !this.pendingMutation && !this.blocked && !this.commands?.pending
+      && (!!this.chat?.humanContinuation || this.foregroundReusable);
   }
   get needsHumanContinuation(): boolean {
     return !!this.chat?.humanContinuation && !this.chat.reusable && !this.commands?.pending && !this.blocked
@@ -220,7 +225,7 @@ export class AgyAcpRuntime {
     return !!this.options.beforeManualLoad && this.hostScheduleAvailable;
   }
   get waitingForCommand(): boolean {
-    return this.hostScheduleSafe && !this.active && this.hostScheduleSettled && this.commands?.pending === true;
+    return this.hostScheduleSafe && !this.active && this.hostScheduleSettled && this.commands?.pending === true && !this.commands.awaitingNotificationEvidence;
   }
 
   private reportCommandState(): void {
@@ -370,7 +375,7 @@ export class AgyAcpRuntime {
         if (!this.manualTurnPending || !this.active) this.chat?.fence('AGY command notification ownership is unconfirmed. Use explicit /clear to start a fresh conversation.');
       }
       const idleDecision = !this.active && observeChat && !this.blocked ? this.commands?.idleDecision : undefined;
-      const ordinaryCommands = ordinaryHost && !this.chat?.restrictedToHuman && this.active?.hostScheduleSessionId === undefined
+      const ordinaryCommands = this.ordinaryMain && this.active?.hostScheduleSessionId === undefined
         ? this.commands : undefined;
       const scheduledHost = ordinaryHost && this.active?.hostScheduleSessionId !== undefined
         && this.active.hostScheduleSessionId === this.sessionId && this.hostScheduleSafe;
@@ -392,7 +397,7 @@ export class AgyAcpRuntime {
       }
       if (this.options.worker && (decision.decision === 'deny' || this.blocked || event === 'PostToolUse' && payload.error
         || event === 'Stop' && (payload.error || payload.terminationReason !== 'NO_TOOL_CALL'))) this.workerFault = true;
-      if (!this.continuityUnsafe && (this.chat?.liveManagement
+      if (!this.continuityUnsafe && (this.chat?.liveManagement || this.commands?.liveManagementFailure
         || this.options.worker && this.commands?.observedBackgroundCommand
         || event === 'PreToolUse' && decision.decision === 'deny' && !idleDecision
         || controls.some(row => creationReceipt(row, payload.conversationId as string, row.step_index)))) {
@@ -419,7 +424,7 @@ export class AgyAcpRuntime {
           }
         }
         for (const [step, id] of this.tools) {
-          if (step === this.commands?.pendingStatusStep || this.blocked) continue;
+          if (this.commands?.hasPendingStatus(step) || this.blocked) continue;
           const row = rows.find(row => row.step_index === step && row.type === 'GENERIC' && row.status === 'DONE');
           if (row) { this.active.onToolResult?.({ tool_use_id: id, content: (row.content ?? '').slice(0, 32768), is_error: event === 'PostToolUse' && !!payload.error }); this.tools.delete(step); }
         }
