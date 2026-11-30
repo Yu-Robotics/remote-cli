@@ -3056,6 +3056,75 @@ describe('AGY production fresh-session entry (synthetic native records)', () => 
     return { id, pointer, client: last() };
   }
 
+  it.each(['manual recovery', 'verified checkpoint', 'accepted historical notice'].flatMap(history =>
+    ['intact', 'changed prefix', 'changed command receipt'].map(mutation => ({ history, mutation }))))(
+    'keeps recovered command status in its live history domain: $history, $mutation', async ({ history, mutation }) => {
+      let work: Promise<unknown>;
+      if (history === 'manual recovery') {
+        await savedManualChat();
+        work = resume('hold');
+      } else {
+        if (history === 'verified checkpoint') {
+          const { id, client, pointer } = await recoverVerifiedHistory();
+          await saveTranscript(client, id);
+          native.loadedRows = structuredClone(client.rows);
+          await executor.destroy();
+          expect(JSON.parse(await fs.readFile(pointer, 'utf8')).hostScheduleCheckpoint.verifiedHistory).toBeDefined();
+          executor = make();
+        } else await recoverWithRunningReceipt();
+        const priorClient = last();
+        const count = history === 'verified checkpoint' ? 0 : last().prompts.length;
+        work = executor.execute('hold');
+        if (history === 'verified checkpoint') await vi.waitFor(() => expect(last()).not.toBe(priorClient));
+        await vi.waitFor(() => expect(last().prompts).toHaveLength(count + 1));
+      }
+      work.catch(() => undefined);
+      await vi.waitFor(() => expect(last()?.release).toBeDefined());
+      const client = last();
+      const runtime = executor['acp']!;
+      expect(runtime['recoveredHistory']!.count).toBeGreaterThan(0);
+      if (history === 'accepted historical notice') expect(runtime['acceptedMessages'].size).toBeGreaterThan(0);
+      client.row('PLANNER_RESPONSE', '');
+      client.rows.at(-1).tool_calls = [{ name: 'run_command', args: {} }];
+      const task = yieldCommand(client);
+      client.hook('PostInvocation');
+      client.hook('PreInvocation', { initialNumSteps: client.cursor });
+      // Status is the second slot, after a completed ordinary sibling receipt.
+      const shell = { name: 'run_command', args: { CommandLine: 'echo synthetic' } };
+      const status = { name: 'manage_task', args: { Action: 'status', TaskId: task.id } };
+      client.row('PLANNER_RESPONSE', '');
+      client.rows.at(-1).tool_calls = [shell, status];
+      const first = { stepIdx: client.cursor++, toolCall: { id: 'sibling-shell', ...shell } };
+      const second = { stepIdx: client.cursor++, toolCall: { id: 'owned-status', ...status } };
+      expect(client.hook('PreToolUse', first).decision).toBe('allow');
+      client.hook('PostToolUse', first);
+      client.row('GENERIC', 'Command exited with code 0.\n\nCommand output:\nsynthetic', 'MODEL', 'DONE', first.stepIdx);
+      expect(client.hook('PreToolUse', second).decision).toBe('allow');
+      if (mutation === 'changed prefix') client.rows[0].content += 'changed';
+      if (mutation === 'changed command receipt') client.rows.find((row: TranscriptRecord) => row.step_index === task.step)!.content += 'changed';
+      client.hook('PostToolUse', second);
+      statusReply(client, second, task, 'RUNNING');
+      client.hook('PostInvocation');
+      if (mutation !== 'intact') {
+        expect(runtime.blocked).toMatch(/recovered history changed|command evidence changed/);
+        client.finish(); client.release({ stopReason: 'end_turn' });
+        await expect(work).rejects.toThrow();
+        await expect(executor.execute('following turn')).rejects.toThrow();
+        return;
+      }
+      expect(runtime.blocked).toBeUndefined();
+      expect(runtime['commands']!.outstandingCount).toBe(1);
+      deliverPost(client, task);
+      client.hook('PreInvocation', { initialNumSteps: client.cursor });
+      completion(client, task);
+      client.finish(); client.release({ stopReason: 'end_turn' });
+      await expect(work).resolves.toMatchObject({ success: true });
+      await expect(executor.execute('following turn')).resolves.toMatchObject({ success: true });
+      expect(executor.getSessionId()).toBe(client.session);
+      expect(last()).toBe(client);
+      expect(runtime.blocked).toBeUndefined();
+    });
+
   it.each(['scheduling', 'delegation and scheduling', 'removed'] as const)(
     'defers a %s tool-bridge change on a timer-fenced recovered host without a controlled reload', async change => {
       const { id, pointer, client } = await recoverWithRunningReceipt(change === 'removed');

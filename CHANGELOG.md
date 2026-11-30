@@ -16,6 +16,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [1.6.302] - 2026-11-30
 
 ### Fixed
+- Keep newly owned command status checks within the recovered main host's live history boundary, including parallel calls after accepted historical notices; retain independent prefix and command-receipt mutation checks.
 - Admit native input for owned ordinary commands with matched callbacks and acceptance receipts; delegate historical same-session status to AGY without inheriting mutation ownership.
 - Preserve pending commands across verified still-running timeout notifications, and accept late sibling receipt slots in native status batches without treating insertion as history rewriting.
 - Match ordinary tool errors against full planner slots across background, INVALID and denied siblings; accept native pre-dispatch validation evidence for main chat independently of version-specific schemas. Keep worker and unattended admission separate.

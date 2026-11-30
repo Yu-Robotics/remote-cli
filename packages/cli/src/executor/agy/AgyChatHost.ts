@@ -192,7 +192,9 @@ export class AgyChatHost {
           this.ordinaryCalls.set(step, { call: structuredClone(call), planner: structuredClone(planner) });
           return { decision: 'allow' as const };
         }
-        if (commands?.admitStatus(step, call.id, call.args, fullHistory)) {
+        // Snapshot live controls only: runtime prefix checks and command receipts
+        // separately protect rows excluded before command observation.
+        if (commands?.admitStatus(step, call.id, call.args, records)) {
           this.requiredTerminal ??= foregroundFailure;
           return { decision: 'allow' as const };
         }
