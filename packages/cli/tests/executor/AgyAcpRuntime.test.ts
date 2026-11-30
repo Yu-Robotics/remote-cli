@@ -17,7 +17,7 @@ import { NOTIFICATION_PREFIX, parseTranscript } from '../../src/scheduling/agy/t
 import { createExecutor } from '../../src/executor';
 import { AgyExecutor } from '../../src/executor/AgyExecutor';
 import { crashAgyOverlay } from '../scheduling/agyHookCrashFixture';
-import { created, syntheticHistory } from './agyRecoveredHistoryFixture';
+import { completedManagementHistory, unknownToolHistory, created, syntheticHistory } from './agyRecoveredHistoryFixture';
 import { DirectoryGuard } from '../../src/security/DirectoryGuard';
 import { MessageHandler } from '../../src/client/MessageHandler';
 import { ThreadExecutorPool } from '../../src/thread/ThreadExecutorPool';
@@ -2970,10 +2970,11 @@ describe('AGY production fresh-session entry (synthetic native records)', () => 
   it('admits a new timer after a retired command notification and failed schedule request', async () => {
     const history = syntheticHistory();
     history[2].status = 'RUNNING';
+    history[2].content = `Tool is running as a background task with task id: ${native.sessionId}/task-2\nTask Description: Fixture\nTask logs are available at: file:///synthetic/task-2.log`;
     history[9].content = JSON.stringify({ status: 'failed', scheduleId: created.scheduleId });
     history.push(
       { step_index: 14, source: 'SYSTEM', type: 'SYSTEM_MESSAGE', status: 'DONE',
-        content: NOTIFICATION_PREFIX + `[Message] timestamp=2026-01-01T00:00:00Z sender=${native.sessionId}/task-2 priority=MESSAGE_PRIORITY_HIGH content=Command exited.\n</SYSTEM_MESSAGE>` },
+        content: NOTIFICATION_PREFIX + `[Message] timestamp=2026-01-01T00:00:00Z sender=${native.sessionId}/task-2 priority=MESSAGE_PRIORITY_HIGH content=Task id "${native.sessionId}/task-2" finished with result:\nCommand exited with code 0.\n\nNo output from the command.\nLog: file:///synthetic/task-2.log\n</SYSTEM_MESSAGE>` },
       { step_index: 15, source: 'SYSTEM', type: 'CHECKPOINT', status: 'DONE' },
       { step_index: 16, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', tool_calls: [{ name: 'manage_task', args: { Action: 'list' } }] },
       { step_index: 17, source: 'MODEL', type: 'GENERIC', status: 'ERROR', content: 'No active task' },
@@ -2983,6 +2984,70 @@ describe('AGY production fresh-session entry (synthetic native records)', () => 
     await expect(executor.execute('new occurrence', { hostScheduleSessionId: id })).resolves.toMatchObject({ success: true });
     expect(client.prompts).toEqual(['hold', 'new occurrence']);
   });
+
+  it.each(['status', 'kill', 'send_input', 'unknown MCP'])(
+    'recovers archived %s on the original session and admits a real bound timer', async action => {
+      const history = action === 'unknown MCP' ? unknownToolHistory() : completedManagementHistory(native.sessionId, action);
+      const { id, client } = await recoverVerifiedHistory(history);
+      executor.checkHostScheduleSession(id);
+      await expect(executor.execute('next bound occurrence', { hostScheduleSessionId: id })).resolves.toMatchObject({ success: true });
+      expect(last()).toBe(client);
+      expect(client.prompts).toEqual(['hold', 'next bound occurrence']);
+      expect(client.tasks.size).toBe(0);
+      await saveTranscript(client, id);
+      await executor.destroy();
+      native.loadedRows = structuredClone(client.rows); executor = make();
+      await expect(executor.execute('later bound occurrence', { hostScheduleSessionId: id })).resolves.toMatchObject({ success: true });
+      expect(last().session).toBe(id);
+    });
+
+  it.each(['cold timer', 'foreground', 'worker', 'mismatched name', 'ACP dispatch', 'hook contradiction', 'pending sibling', 'missing Stop'])(
+    'checks native unknown-tool nonexecution and paired terminals: %s', async scenario => {
+      let run: (prompt: string) => Promise<unknown>;
+      let id: string;
+      if (scenario === 'cold timer') {
+        const saved = await savedManualChat(); id = saved.id;
+        native.loadedRows = syntheticHistory();
+        await fs.writeFile(transcriptPath(saved.threadHome, id), native.loadedRows.map(row => JSON.stringify(row)).join('\n'));
+        await executor.prepareAgyHostSchedule(id, created.scheduleId);
+        run = prompt => executor.execute(prompt, { hostScheduleSessionId: id, resolvePrompt: () => prompt, beforeHostScheduleDispatch: () => {} });
+      } else {
+        const { runtime } = initialRuntime({ hostScheduleChat: true, worker: scenario === 'worker', env: { HOME: home } });
+        id = native.sessionId;
+        run = prompt => runtime.execute(prompt, {});
+      }
+      const turn = run('hold'); turn.catch(() => undefined);
+      await vi.waitFor(() => expect(last()?.release).toBeDefined());
+      const client = last();
+      const fixture = unknownToolHistory();
+      const calls = fixture[0].tool_calls as Array<{ name: string; args: Record<string, unknown> }>;
+      client.row('PLANNER_RESPONSE', 'Checking state'); client.rows.at(-1).tool_calls = calls;
+      const shell = { stepIdx: client.cursor++, toolCall: { ...calls[0], id: 'shell' } };
+      const rejectedStep = client.cursor++;
+      client.hook('PreToolUse', shell); client.hook('PostToolUse', shell);
+      client.row('GENERIC', fixture[1].content, 'MODEL', scenario === 'pending sibling' ? 'RUNNING' : 'DONE', shell.stepIdx);
+      const error = `unknown tool: "${scenario === 'mismatched name' ? 'other_tool' : calls[1].name}"`
+        + (scenario === 'cold timer' ? ' — check spelling' : '');
+      if (scenario === 'hook contradiction') client.hook('PreToolUse', { stepIdx: rejectedStep, toolCall: { ...calls[1], id: 'impossible' } });
+      client.row('GENERIC', 'Created At: synthetic\nError invalid tool call: ' + error, 'MODEL', 'INVALID', rejectedStep);
+      client.rows.at(-1).error = error;
+      client.callbacks.onToolCall?.({ sessionUpdate: 'tool_call', toolCallId: 'native-rejection', name: calls[1].name,
+        rawInput: calls[1].args, status: 'failed', rawOutput: error,
+        content: [{ type: 'content', content: { type: 'text', text: error } }] });
+      if (scenario === 'ACP dispatch') client.callbacks.onToolCall?.({ toolCallId: 'impossible', name: calls[1].name, rawInput: calls[1].args, status: 'in_progress' });
+      client.hook('PostInvocation'); client.hook('PreInvocation', { initialNumSteps: client.cursor });
+      if (scenario !== 'missing Stop') client.finish();
+      client.release({ stopReason: 'end_turn' });
+      if (scenario === 'cold timer' || scenario === 'foreground') {
+        await expect(turn).resolves.toMatchObject({ success: true });
+        await expect(run('next occurrence')).resolves.toMatchObject({ success: true });
+        expect(client.prompts).toEqual(['hold', 'next occurrence']);
+        if (scenario === 'cold timer') executor.checkHostScheduleSession(id);
+      } else {
+        await turn.catch(() => undefined);
+        await expect(run('next occurrence')).rejects.toThrow();
+      }
+    });
 
   it('allows host timing after an ordinary completed tool in the live recovery turn', async () => {
     const { id } = await recoverVerifiedHistory(syntheticHistory(), 'browser_open');

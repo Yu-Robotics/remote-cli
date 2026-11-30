@@ -93,7 +93,7 @@ export class ScheduleToolScope {
   async invoke(name: string, args: Record<string, unknown>): Promise<unknown> {
     if (!this.active || !this.options.current()) throw new Error('Scheduling turn is no longer active. Use /schedule list.');
     if (this.options.readOnly && !['remote_cli_schedule_list', 'remote_cli_schedule_capabilities', 'remote_cli_schedule_operation'].includes(name)) {
-      throw new Error('Only schedule list, capabilities and their receipts are available during AGY recovery.');
+      throw new Error('Only schedule list, capabilities and their receipts are available during this read-only turn.');
     }
     if (!object(args)) throw new Error('Invalid scheduling arguments.');
     if (name === 'remote_cli_schedule_capabilities') {

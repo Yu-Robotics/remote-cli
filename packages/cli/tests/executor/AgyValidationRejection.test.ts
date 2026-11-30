@@ -141,6 +141,19 @@ describe('agyDispatchConflicts', () => {
     expect(agyDispatchConflicts(rejection, { name: 'read_file', rawInput: { Path: '/x' } })).toBe(false);
     expect(agyDispatchConflicts(rejection, { name: 'write_file', rawInput: {} })).toBe(false);
   });
+  it('distinguishes an exact native unknown-tool rejection update from dispatch', () => {
+    const error = 'unknown tool: "unavailable_tool" — check spelling';
+    const proof = { tool: 'unavailable_tool', args: {}, nativeError: error };
+    const update = { sessionUpdate: 'tool_call', name: proof.tool, rawInput: {}, status: 'failed', rawOutput: error,
+      content: [{ type: 'content', content: { type: 'text', text: error } }] };
+    expect(agyDispatchConflicts(proof, update)).toBe(false);
+    for (const patch of [{ status: 'pending' }, { status: 'in_progress' }, { status: 'completed' },
+      { sessionUpdate: 'tool_call_update' }, { rawOutput: 'Other failure' }, { content: [] },
+      { name: undefined }, { rawInput: undefined }]) {
+      expect(agyDispatchConflicts(proof, { ...update, ...patch })).toBe(true);
+    }
+    expect(agyDispatchConflicts({ tool: proof.tool, args: proof.args }, update)).toBe(true);
+  });
 });
 
 it.each(['1.5.20', undefined])('uses native nonexecution evidence for main chat on %s', version => {

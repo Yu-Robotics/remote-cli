@@ -30,7 +30,10 @@ const KNOWN_SCHEMAS: Readonly<Record<string, Readonly<Record<string, KnownSchema
   },
 };
 
-export interface AgyValidationRejection { tool: string; args: unknown }
+export interface AgyValidationRejection { tool: string; args: unknown; nativeError?: string }
+export interface AgyDispatchUpdate {
+  name?: unknown; rawInput?: unknown; status?: unknown; rawOutput?: unknown; content?: unknown; sessionUpdate?: unknown;
+}
 
 const plainObject = (value: unknown): value is Record<string, unknown> =>
   !!value && typeof value === 'object' && !Array.isArray(value) && Object.getPrototypeOf(value) === Object.prototype;
@@ -126,8 +129,35 @@ export function agyValidationRejection(version: string | undefined, planner: Tra
   return { tool: call.name, args: structuredClone(args) };
 }
 
+/** Native rejects an undeclared name before dispatch. The caller must additionally
+ * exclude hook/ACP contradictions and verify the invocation's paired terminal.
+ * The quoted name, assigned slot and duplicate error fields must all agree. */
+export function agyUnknownToolRejection(planner: TranscriptRecord | undefined,
+  receipt: TranscriptRecord | undefined): AgyValidationRejection | undefined {
+  if (!planner || !receipt || planner.source !== 'MODEL' || planner.type !== 'PLANNER_RESPONSE' || planner.status !== 'DONE'
+    || !planner.tool_calls?.length || planner.tool_calls.length > 64) return;
+  const slot = receipt.step_index - planner.step_index - 1;
+  const call = planner.tool_calls[slot];
+  if (!Number.isSafeInteger(slot) || slot < 0 || !plainObject(call) || typeof call.name !== 'string'
+    || !/^[A-Za-z_][A-Za-z0-9_.:-]{0,255}$/.test(call.name)
+    || Object.keys(call).some(key => key !== 'name' && key !== 'args')) return;
+  const baseError = `unknown tool: "${call.name}"`;
+  const error = (receipt as TranscriptRecord & { error?: unknown }).error;
+  if (error !== baseError && error !== baseError + ' — check spelling') return;
+  if (receipt.source !== 'MODEL' || receipt.type !== 'GENERIC' || receipt.status !== 'INVALID' || receipt.tool_calls?.length
+    || receiptText(receipt) !== 'Error invalid tool call: ' + error) return;
+  return { tool: call.name, args: structuredClone(call.args === undefined ? {} : call.args), nativeError: error };
+}
+
 /** True when an ACP tool update could be the dispatch of a rejected call. */
-export function agyDispatchConflicts(rejection: AgyValidationRejection, update: { name?: unknown; rawInput?: unknown }): boolean {
+export function agyDispatchConflicts(rejection: AgyValidationRejection, update: AgyDispatchUpdate): boolean {
   if (update.name !== undefined && update.name !== rejection.tool) return false;
+  // Native emits a failed initial tool_call for an unknown name even though it
+  // never dispatches it. Accept only its exact duplicate of the INVALID receipt.
+  // Earlier pending/in_progress updates remain separate conflicting observations.
+  if (rejection.nativeError && update.sessionUpdate === 'tool_call' && update.status === 'failed'
+    && update.name === rejection.tool && isDeepStrictEqual(update.rawInput, rejection.args)
+    && update.rawOutput === rejection.nativeError
+    && isDeepStrictEqual(update.content, [{ type: 'content', content: { type: 'text', text: rejection.nativeError } }])) return false;
   return update.rawInput === undefined || isDeepStrictEqual(update.rawInput, rejection.args);
 }

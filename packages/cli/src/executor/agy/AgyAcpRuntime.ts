@@ -574,7 +574,7 @@ export class AgyAcpRuntime {
     setStage('host-admission');
     if (this.relayFault) throw new Error('AGY hook relay failed before session admission.');
     if (this.options.worker || this.options.sessionId || this.options.hostScheduleChat) {
-      this.chat = new AgyChatHost(this.client, session.sessionId, this.options.cwd, this.options.threadId, [], restoredErrors, this.nativeVersion);
+      this.chat = new AgyChatHost(this.client, session.sessionId, this.options.cwd, this.options.threadId, [], restoredErrors, this.nativeVersion, !this.options.worker);
       if (this.options.hostScheduleChat || this.options.worker) {
         this.commands ??= new AgyCommandTasks(session.sessionId, this.options.home, this.options.commandCheckpoint);
       }
@@ -669,7 +669,7 @@ export class AgyAcpRuntime {
       }
       if (result.stopReason === 'cancelled' && !this.retained && !this.relayFault && !this.continuityUnsafe && !this.chat
         && this.host?.schedules.status.blocked?.startsWith('AGY foreground cancelled:')) {
-        this.chat = new AgyChatHost(this.client!, this.sessionId!, this.options.cwd, this.options.threadId, this.latestRecords, [], this.nativeVersion);
+        this.chat = new AgyChatHost(this.client!, this.sessionId!, this.options.cwd, this.options.threadId, this.latestRecords, [], this.nativeVersion, !this.options.worker);
         this.host = undefined;
       }
       this.options.settledPrompt?.(this.reusable && result.stopReason !== 'cancelled'
@@ -872,7 +872,7 @@ export class AgyAcpRuntime {
       if (requested.resetModel && !selection.model || requested.resetEffort && !selection.effort) throw new Error('AGY native setting default is unavailable.');
       if (abortedModelChange) this.hostScheduleUnsafe = true;
       // Controls revoke the original scheduling token. No later setting recreates it.
-      if (!this.chat) this.chat = new AgyChatHost(this.client!, this.sessionId!, this.options.cwd, this.options.threadId, this.latestRecords, [], this.nativeVersion);
+      if (!this.chat) this.chat = new AgyChatHost(this.client!, this.sessionId!, this.options.cwd, this.options.threadId, this.latestRecords, [], this.nativeVersion, !this.options.worker);
       this.host = undefined;
       this.confirmedModel = await applyAgySessionSettings(this.settings!, async (id, value) => {
         const result = await this.client!.setConfigOption(this.sessionId!, id, value);

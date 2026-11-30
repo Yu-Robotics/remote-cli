@@ -597,6 +597,15 @@ connection change takes effect on the next verified reload.
 A confirmed AGY scheduled failure retains its original error and output when
 the same conversation becomes unavailable for future timers.
 
+From CLI 1.6.303, scheduled AGY turns initialize managed tools after a cold
+restart as well as on an existing host. They can inspect their owner's schedules
+and scheduling capabilities, but cannot create, cancel or purge schedules, perform
+native cleanup, or launch delegated workers. A later eligibility check preserves
+the original execution error when the scheduled turn has already failed.
+Verified native tool rejections before dispatch and historical read-only task
+status queries no longer permanently prevent recovery of the same conversation.
+Recovery does not import command mutation ownership or replay unknown outcomes.
+
 From CLI 1.6.266, `/abort` interrupts the current scheduled run. A recurring
 task keeps its next scheduled time. To stop future runs, use `/schedule cancel <id>`.
 Clearing the conversation with `/clear` or `/new` also removes its locally

@@ -6,6 +6,7 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import { pathToFileURL } from 'url';
+import { DelegationBridge } from '../src/delegation/DelegationBridge';
 import { AgyExecutor } from '../src/executor/AgyExecutor';
 import * as acp from '../src/executor/acp/AcpClient';
 import * as hooks from '../src/scheduling/agy/AgyHookRelay';
@@ -181,6 +182,14 @@ describe('MessageHandler schedule management and delivery', () => {
   });
 
   const invoke = (name: string, args: Record<string, unknown>) => (f.handler as any).delegationBridges.get('thread-a').handler(name, args, 'native-call');
+  async function initializeForegroundTools(executor: AgyExecutor) {
+    // These direct-executor fixtures stand in for an authenticated foreground
+    // turn, which registers its bridge before starting the native conversation.
+    const bridge = new DelegationBridge();
+    (f.handler as any).delegationBridges.set('thread-a', bridge);
+    await executor.configureManagedTools(await bridge.start(['scheduling']));
+  }
+
   const createArgs = { requestId: 'create-one', when: { kind: 'after', amount: 5, unit: 'm' }, prompt: 'Synthetic scheduled task' };
 
   async function dispatchFixture() {
@@ -192,6 +201,123 @@ describe('MessageHandler schedule management and delivery', () => {
       service.options.hostDispatch(record, occurrenceId, admit, signal);
     return { record, dispatch, deliver: () => service.options.deliver({ schedule: record, id: 'host-task:run', occurrenceId: 'run', success: true, output: 'Synthetic result' }) };
   }
+
+  it.each([false, true])('initializes read-only scheduled tools with delegation %s and reuses the bridge', async delegation => {
+    f.setBackend('agy'); f.threads[0].delegation = delegation;
+    const { dispatch, record } = await dispatchFixture();
+    const service = (f.handler as any).schedules;
+    vi.spyOn(service, 'list').mockResolvedValue([{ ...record, state: 'active' }]);
+    let retained: any;
+    f.executor.execute.mockImplementation(async () => {
+      expect(f.executor.configureManagedTools).toHaveBeenCalled();
+      retained = (f.handler as any).delegationBridges.get('thread-a').handler;
+      expect(await invoke('remote_cli_schedule_list', { requestId: 'list' })).toMatchObject({
+        status: 'succeeded', records: [{ id: record.id, state: 'active' }],
+      });
+      expect(await invoke('remote_cli_schedule_capabilities', {})).toMatchObject({ backend: 'agy' });
+      for (const name of ['create', 'cancel', 'purge', 'cleanup_review', 'cleanup_delete']) {
+        await expect(invoke('remote_cli_schedule_' + name, {})).rejects.toThrow();
+      }
+      await expect(invoke('remote_cli_delegate', {})).rejects.toThrow();
+      return { success: true };
+    });
+    const admit = vi.fn(async () => {
+      expect(f.executor.configureManagedTools).toHaveBeenCalled();
+      await expect(invoke('remote_cli_schedule_capabilities', {})).rejects.toThrow('not active');
+      return true;
+    });
+    expect(await dispatch(admit)).toMatchObject({ success: true });
+    const connection = f.executor.configureManagedTools.mock.calls[0][0];
+    expect(connection.groups).toEqual(delegation ? ['delegation', 'scheduling'] : ['scheduling']);
+    expect((f.handler as any).delegationBridges.get('thread-a').handler).toBeUndefined();
+    await expect(retained('remote_cli_schedule_list', { requestId: 'late' })).rejects.toThrow();
+    expect(await dispatch(undefined, undefined, 'second')).toMatchObject({ success: true });
+    expect(f.executor.configureManagedTools.mock.calls[1][0]).toEqual(connection);
+  });
+
+  it.each(['cancel', 'disconnect', 'reconnect', 'update', 'token', 'owner', 'executor'])('revokes scheduled tool setup on %s before admission', async change => {
+    f.setBackend('agy');
+    const { dispatch } = await dispatchFixture();
+    const controller = new AbortController();
+    f.executor.configureManagedTools.mockImplementationOnce(async () => {
+      if (change === 'cancel') controller.abort();
+      if (change === 'disconnect') f.disconnect();
+      if (change === 'reconnect') (f.handler as any).imageConnectionEpoch++;
+      if (change === 'update') (f.handler as any).automaticUpdateInProgress = true;
+      if (change === 'token') (f.handler as any).beginThreadOperation('thread-a');
+      if (change === 'owner') (f.handler as any).scheduleBinding = { ...binding, epoch: 'replacement' };
+      if (change === 'executor') vi.spyOn(f.pool, 'getExistingExecutor').mockReturnValue({ ...f.executor });
+    });
+    const admit = vi.fn(async () => true);
+    const result = await dispatch(admit, controller.signal);
+    if (['cancel', 'disconnect', 'reconnect', 'update'].includes(change)) expect(result).toBeUndefined();
+    else expect(result).toMatchObject({ success: false });
+    expect(admit).not.toHaveBeenCalled();
+    expect(f.executor.execute).not.toHaveBeenCalled();
+    expect((f.handler as any).delegationBridges.get('thread-a').handler).toBeUndefined();
+  });
+
+  it('marks a transport setup eligibility failure as skipped before admission', async () => {
+    f.setBackend('agy');
+    const { dispatch, record } = await dispatchFixture();
+    Object.assign(record, { rule: { kind: 'cron', cron: '0 * * * *', timezone: 'Etc/UTC' } });
+    f.executor.configureManagedTools.mockRejectedValueOnce(new AgyHostScheduleUnavailable('Unavailable during setup'));
+    const admit = vi.fn(async () => true);
+    expect(await dispatch(admit)).toMatchObject({ success: false, skippedBeforeAdmission: true });
+    expect(admit).not.toHaveBeenCalled();
+    expect(f.executor.execute).not.toHaveBeenCalled();
+  });
+
+  it.each(['cancel', 'disconnect', 'token', 'owner', 'session'])('revokes active scheduled tool authority on %s', async change => {
+    f.setBackend('agy');
+    const { dispatch } = await dispatchFixture();
+    const controller = new AbortController();
+    f.executor.execute.mockImplementationOnce(async () => {
+      expect(await invoke('remote_cli_schedule_capabilities', {})).toMatchObject({ backend: 'agy' });
+      if (change === 'cancel') controller.abort();
+      if (change === 'disconnect') f.disconnect();
+      if (change === 'token') (f.handler as any).beginThreadOperation('thread-a');
+      if (change === 'owner') (f.handler as any).scheduleBinding = { ...binding, epoch: 'replacement' };
+      if (change === 'session') f.executor.getSessionId.mockReturnValue('replacement');
+      await expect(invoke('remote_cli_schedule_list', { requestId: 'revoked' })).rejects.toThrow();
+      return { success: true };
+    });
+    await dispatch(undefined, controller.signal);
+    expect((f.handler as any).delegationBridges.get('thread-a').handler).toBeUndefined();
+  });
+
+  it('preserves a thrown native error when final timer eligibility also fails', async () => {
+    f.setBackend('agy');
+    const { dispatch } = await dispatchFixture();
+    f.executor.execute.mockImplementationOnce(async () => {
+      f.executor.checkHostScheduleSession.mockImplementation(() => { throw new AgyHostScheduleUnavailable('Generic timing failure'); });
+      throw new Error('Native INVALID: unknown remembered tool');
+    });
+    expect(await dispatch()).toMatchObject({ success: false, outcomeUnknown: true, error: 'Native INVALID: unknown remembered tool' });
+    expect(f.executor.execute).toHaveBeenCalledOnce();
+    expect((f.handler as any).delegationBridges.get('thread-a').handler).toBeUndefined();
+  });
+
+  it('retires scheduled tools before waiting for input-stop cleanup', async () => {
+    f.setBackend('agy');
+    const { dispatch } = await dispatchFixture();
+    let finish!: (stopped: boolean) => void;
+    const stopped = new Promise<boolean>(resolve => { finish = resolve; });
+    let returned = false;
+    f.executor.execute.mockImplementationOnce(async () => {
+      (f.handler as any).hostOccurrences.get('thread-a').inputStop = stopped;
+      await expect(invoke('remote_cli_schedule_capabilities', {})).rejects.toThrow();
+      returned = true;
+      return { success: true };
+    });
+    const running = dispatch();
+    try {
+      await vi.waitFor(() => {
+        expect(returned).toBe(true);
+        expect((f.handler as any).delegationBridges.get('thread-a').handler).toBeUndefined();
+      });
+    } finally { finish(true); await running; }
+  });
 
   it.each(['unavailable', 'consumed', 'unconfirmed', 'changed session', 'changed executor', 'eligible'])(
     'settles a failed AGY occurrence independently of future admission (%s)', async state => {
@@ -208,12 +334,12 @@ describe('MessageHandler schedule management and delivery', () => {
           ...(state !== 'unconfirmed' && { confirmedHostScheduleFailure: true as const }) };
       });
       const result = await dispatch();
-      if (['unconfirmed', 'changed session', 'changed executor'].includes(state)) {
+      if (['changed session', 'changed executor'].includes(state)) {
         expect(result).toMatchObject({ success: false, outcomeUnknown: true });
         expect(result.output).toBeUndefined();
       } else {
         expect(result).toMatchObject({ success: false, error: 'Native failure', output: 'Native output' });
-        expect(result.outcomeUnknown).toBeUndefined();
+        expect(result.outcomeUnknown).toBe(state === 'unconfirmed' ? true : undefined);
         expect(result.stopSchedule).toBe(state === 'eligible' ? undefined : true);
       }
     });
@@ -691,6 +817,7 @@ describe('MessageHandler schedule management and delivery', () => {
     vi.spyOn(f.pool, 'getExistingExecutor').mockReturnValue(executor as unknown as typeof f.executor);
     try {
       await f.bind();
+      await initializeForegroundTools(executor);
       await expect(executor.execute('Initialize')).resolves.toMatchObject({ success: true });
       await f.send('/schedule cron "0 9 * * *" --tz UTC -- Synthetic scheduled task');
       const [job] = await records();
@@ -775,7 +902,8 @@ describe('MessageHandler schedule management and delivery', () => {
     vi.spyOn(f.pool, 'getExecutor').mockReturnValue(executor as unknown as typeof f.executor);
     vi.spyOn(f.pool, 'getExistingExecutor').mockReturnValue(executor as unknown as typeof f.executor);
     try {
-      await f.bind(); await expect(executor.execute('Initialize')).resolves.toMatchObject({ success: true });
+      await f.bind(); await initializeForegroundTools(executor);
+      await expect(executor.execute('Initialize')).resolves.toMatchObject({ success: true });
       await f.send('/schedule after 5m -- ' + scheduled);
       expect(f.responses().at(-1)).toMatchObject({ success: true });
       const [job] = await records();
@@ -860,7 +988,8 @@ describe('MessageHandler schedule management and delivery', () => {
     vi.spyOn(f.pool, 'getExecutor').mockReturnValue(executor as unknown as typeof f.executor);
     vi.spyOn(f.pool, 'getExistingExecutor').mockReturnValue(executor as unknown as typeof f.executor);
     try {
-      await f.bind(); await expect(executor.execute('Initialize')).resolves.toMatchObject({ success: true });
+      await f.bind(); await initializeForegroundTools(executor);
+      await expect(executor.execute('Initialize')).resolves.toMatchObject({ success: true });
       await f.send('/schedule after 5m -- ' + first);
       const [firstJob] = await records();
       expect(firstJob.sessionId).toBe(executor.getSessionId());
@@ -1480,7 +1609,11 @@ describe('MessageHandler schedule management and delivery', () => {
     const replies: any[] = [];
     f.executor.execute.mockImplementation(async () => {
       try {
-        replies.push(await invoke('remote_cli_schedule_purge', { requestId: 'purge-history', scheduleIds: ['historical-0'] }));
+        const pending = await invoke('remote_cli_schedule_purge', { requestId: 'purge-history', scheduleIds: ['historical-0'] }) as any;
+        expect(pending.status).toBe('pending');
+        // The bounded first receipt can precede native inventory admission.
+        await vi.waitFor(() => expect(inventory).toHaveBeenCalledOnce());
+        replies.push(pending.nativeAction ? pending : await invoke('remote_cli_schedule_operation', { requestId: 'purge-history' }));
         release();
         replies.push(await invoke('remote_cli_schedule_operation', { requestId: 'purge-history' }));
         replies.push(await invoke('remote_cli_schedule_purge', { requestId: 'purge-history', scheduleIds: ['historical-0'] }));

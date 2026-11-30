@@ -1,4 +1,5 @@
 import { createHash } from 'crypto';
+import { agyUnknownToolRejection } from './AgyValidationRejection';
 import { MAX_RECORDS, NOTIFICATION_PREFIX, nativeWake, nativeRestartNotice, receiptText, type TranscriptRecord } from '../../scheduling/agy/transcript';
 
 /** Exact transcript prefix whose terminal history was verified before host timing resumed. */
@@ -93,8 +94,8 @@ function terminalReceipt(name: string, args: Record<string, unknown>, receipt: T
   return false;
 }
 
-/** Verify contiguous native history containing only settled synchronous calls.
- * Native background receipts, wakes, foreign input, pending calls and unknown tools fail closed.
+/** Verify contiguous native history containing settled calls or exact native unknown-tool rejections.
+ * Native background receipts, wakes, foreign input, pending calls and unproven tool results fail closed.
  * Questions are only accepted from a live foreground suffix that answered them. */
 export function verifyAgyTerminalHistory(rows: TranscriptRecord[], start = 0, liveRecovery = false): void {
   if (rows.length > MAX_RECORDS) throw new Error(unverified);
@@ -107,8 +108,9 @@ export function verifyAgyTerminalHistory(rows: TranscriptRecord[], start = 0, li
       || !calls?.length || calls.length > maxBatch) throw new Error(unverified);
     for (const [offset, call] of calls.entries()) {
       const receipt = rows[index + 1 + offset];
-      if (!record(call) || !exactKeys(call, ['name', 'args']) || typeof call.name !== 'string' || !record(call.args)
-        || receipt?.step_index !== row.step_index + 1 + offset) throw new Error(unverified);
+      if (receipt?.step_index !== row.step_index + 1 + offset) throw new Error(unverified);
+      if (agyUnknownToolRejection(row, receipt)) continue;
+      if (!record(call) || !exactKeys(call, ['name', 'args']) || typeof call.name !== 'string' || !record(call.args)) throw new Error(unverified);
       // toolSummary is native display metadata. Keep it in the history digest.
       const { toolSummary, ...args } = call.args;
       if (toolSummary !== undefined && typeof toolSummary !== 'string'
@@ -118,29 +120,93 @@ export function verifyAgyTerminalHistory(rows: TranscriptRecord[], start = 0, li
   }
 }
 
+interface ArchivedCommand { log?: string; args: Record<string, unknown>; exited: boolean; mutation: boolean }
+
+/** Archived controls never reconstitute live ownership. Mutations additionally
+ * require the original command's independently matched terminal in this prefix. */
+function archivedManagement(args: Record<string, unknown>, receipt: TranscriptRecord | undefined,
+  session: string | undefined, commands: Map<string, ArchivedCommand>): boolean {
+  const { toolSummary, ...input } = args;
+  if (toolSummary !== undefined && typeof toolSummary !== 'string') return false;
+  if (input.Action === 'list') return exactKeys(input, ['Action']);
+  const id = input.TaskId;
+  if (!session || typeof id !== 'string' || !id.startsWith(session + '/task-')
+    || !/^\d+$/.test(id.slice((session + '/task-').length)) || !receipt
+    || receipt.source !== 'MODEL' || receipt.type !== 'GENERIC' || receipt.tool_calls?.length) return false;
+  const action = input.Action;
+  if (!['status', 'kill', 'send_input'].includes(action as string)
+    || !exactKeys(input, action === 'send_input' ? ['Action', 'TaskId', 'Input'] : ['Action', 'TaskId'])
+    || action === 'send_input' && typeof input.Input !== 'string') return false;
+  const command = commands.get(id);
+  if (action !== 'status') {
+    if (!command?.log) return false;
+    command.mutation = true;
+  }
+  const text = receiptText(receipt);
+  if (!text) return false;
+  if (receipt.status === 'ERROR') return text.startsWith(errorPrefix) && text.length > errorPrefix.length && text.length <= 8192;
+  if (receipt.status !== 'DONE') return false;
+  if (action === 'kill') return text === `Task "${id}" cancelled.`;
+  if (action === 'send_input') return text === `Input sent to task "${id}".`;
+  const header = `Task: ${id}\nStatus: `;
+  if (!text.startsWith(header)) return false;
+  const status = /^(RUNNING|DONE)\nLog: (file:\/\/[^\r\n]+)(?:\n(?:Log output:\n[\s\S]*)?)?$/.exec(text.slice(header.length));
+  return !!status && (!command?.log || status[2] === command.log);
+}
+
+function archivedNotice(row: TranscriptRecord, commands: Map<string, ArchivedCommand>): boolean {
+  if (row.source !== 'SYSTEM' || row.type !== 'SYSTEM_MESSAGE' || row.status !== 'DONE' || row.tool_calls?.length) return false;
+  const wake = nativeWake(row);
+  if (wake) {
+    const command = commands.get(wake.sender);
+    if (!command?.log || !Number.isFinite(Date.parse(wake.timestamp))) return false;
+    const heading = `Task id "${wake.sender}" finished with result:\nCommand exited with code `;
+    if (wake.prompt.startsWith(heading) && /^-?\d+\.\n\n(?:Command output:[\s\S]*|No output from the command\.)\nLog: [^\r\n]+$/.test(wake.prompt.slice(heading.length))
+      && wake.prompt.endsWith('\nLog: ' + command.log)) { command.exited = true; return true; }
+    return typeof command.args.NotificationTimeoutSeconds === 'number' && command.args.NotificationTimeoutSeconds > 0
+      && typeof command.args.CommandLine === 'string'
+      && wake.prompt === `Background command is still running after ${command.args.NotificationTimeoutSeconds}s: ${command.args.CommandLine}`;
+  }
+  if (!row.content?.startsWith(NOTIFICATION_PREFIX)) return false;
+  const message = row.content.slice(NOTIFICATION_PREFIX.length);
+  const match = /^\[Message\] timestamp=(\S+) sender=(\S+) priority=MESSAGE_PRIORITY_LOW content=/.exec(message);
+  if (!match || !Number.isFinite(Date.parse(match[1]))) return false;
+  const command = commands.get(match[2]);
+  if (!command?.log || message.slice(match[0].length) !== `Task id "${match[2]}" was canceled with result:\nTool execution was canceled\nLog: ${command.log}\n</SYSTEM_MESSAGE>`) return false;
+  command.exited = true; return true;
+}
+
 /** Validate a retired process's transcript as context. Ordinary tool results can be
  * incomplete. Native scheduling, management, and system messages still need their
  * original evidence because they can represent autonomous work on session load. */
 export function verifyAgyContextHistory(rows: TranscriptRecord[], scheduleId?: string, sessionId?: string): void {
-  const archivedCommands = new Set<string>();
+  const archivedCommands = new Map<string, ArchivedCommand>();
   let foundSchedule = false;
   if (rows.length > MAX_RECORDS) throw new Error(unverified);
   let nextStep = 0;
   for (let i = 0; i < rows.length;) {
     const row = rows[i];
     if (row.step_index !== nextStep++) throw new Error(unverified);
-    const wake = nativeWake(row);
     if (plainRow(row) || !row.tool_calls?.length && (nativeRestartNotice(row, 'user force cancellation')
       || row.source === 'SYSTEM' && row.type === 'CHECKPOINT' && row.status === 'DONE'
-      || wake && archivedCommands.has(wake.sender))) { i++; continue; }
+      || archivedNotice(row, archivedCommands))) { i++; continue; }
     const calls = row.tool_calls;
     if (row.type !== 'PLANNER_RESPONSE' || row.source !== 'MODEL' || !calls?.length || calls.length > maxBatch) throw new Error(unverified);
     i++;
     for (const call of calls) {
-      if (!record(call) || !exactKeys(call, ['name', 'args']) || typeof call.name !== 'string' || !record(call.args)
-        || call.name === 'schedule' || call.name === 'manage_task' && call.args.Action !== 'list') throw new Error(unverified);
       const receipt = rows[i];
-      if (sessionId && call.name === 'run_command') archivedCommands.add(sessionId + '/task-' + nextStep);
+      const rejected = receipt?.step_index === nextStep && agyUnknownToolRejection(row, receipt);
+      if (rejected) { nextStep++; i++; continue; }
+      if (!record(call) || !exactKeys(call, ['name', 'args']) || typeof call.name !== 'string' || !record(call.args)) throw new Error(unverified);
+      if (call.name === 'schedule') throw new Error(unverified);
+      if (call.name === 'manage_task' && (row.status !== 'DONE' || !archivedManagement(call.args, receipt, sessionId, archivedCommands))) throw new Error(unverified);
+      if (sessionId && call.name === 'run_command') {
+        const id = sessionId + '/task-' + nextStep;
+        const text = receiptText(receipt);
+        const log = row.status === 'DONE' && receipt && ['RUNNING', 'DONE'].includes(receipt.status) && text?.startsWith(`Tool is running as a background task with task id: ${id}\nTask Description: `)
+          ? /\nTask logs are available at: (file:\/\/[^\r\n]+)/.exec(text)?.[1] : undefined;
+        archivedCommands.set(id, { log, args: call.args, exited: false, mutation: false });
+      }
       if (call.name.startsWith(scheduleTool)) {
         // Archived management output never grants new authority. Only an exact
         // successful creation receipt can establish a legacy timer binding.
@@ -163,6 +229,7 @@ export function verifyAgyContextHistory(rows: TranscriptRecord[], scheduleId?: s
       i++;
     }
   }
+  if ([...archivedCommands.values()].some(command => command.mutation && !command.exited)) throw new Error(unverified);
   if (scheduleId && !foundSchedule) throw new Error(unverified);
 }
 

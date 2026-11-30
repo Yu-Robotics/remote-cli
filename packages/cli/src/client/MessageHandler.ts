@@ -3953,6 +3953,8 @@ You can also use natural language commands to control Claude Code CLI.`,
       let stopSchedule = false;
       let admitted = false;
       let executionStarted = false;
+      let scheduleScope: ScheduleToolScope | undefined;
+      let retireActivation: (() => void) | undefined;
       this.hostOccurrences.set(threadId, occurrence);
       this.messageOpenIds.set(messageId, openId);
       try {
@@ -3998,6 +4000,57 @@ You can also use natural language commands to control Claude Code CLI.`,
         assertWorkingDirectoryExists(cwd);
         await this.delegation.assertExecutionSafe(cwd, threadId);
         if (!check(false, true)) return undefined;
+        // Register the same declarations as foreground chat before a cold native
+        // session starts. Only read-only owner-scoped tools are active for timers.
+        if (executor.configureManagedTools) {
+          const epoch = this.imageConnectionEpoch;
+          const deferSetup = () => occurrence.cancelled || signal?.aborted || this.automaticUpdateInProgress
+            || !this.wsClient.isConnected() || epoch !== this.imageConnectionEpoch;
+          const current = () => {
+            try {
+              checkOwner();
+              return !deferSetup() && !occurrence.inputStop
+                && this.threadPool.getExistingExecutor(threadId) === executor
+                && executor.getSessionId?.() === sessionId && executor.getCurrentWorkingDirectory() === cwd;
+            } catch { return false; }
+          };
+          const assertCurrent = () => { if (!current()) throw new Error('Scheduled tool context changed before dispatch.'); };
+          if (deferSetup()) return undefined;
+          assertCurrent();
+          const thread = this.threadManager.getThread(threadId)!;
+          const groups: ManagedToolConnection['groups'] = isDelegationEnabled(thread) ? ['delegation', 'scheduling'] : ['scheduling'];
+          const bridge = this.delegationBridges.get(threadId) ?? new DelegationBridge();
+          this.delegationBridges.set(threadId, bridge);
+          const connection = await bridge.start(groups, { preserveExistingGroups: true });
+          if (deferSetup()) return undefined;
+          assertCurrent();
+          try { await executor.configureManagedTools(connection); }
+          catch (error) {
+            if (deferSetup()) return undefined;
+            if (error instanceof AgyHostScheduleUnavailable) stopSchedule = true;
+            throw error;
+          }
+          if (deferSetup()) return undefined;
+          assertCurrent();
+          if (!executor.hasDeferredManagedTools?.()) bridge.setGroups(groups);
+          const owner = this.scheduleOwner(threadId, openId);
+          scheduleScope = this.scheduleToolOperations.scope({ owner, messageId, backend: record.backend,
+            bindingEpoch: record.bindingEpoch, readOnly: true, current,
+            run: async command => {
+              assertCurrent();
+              if (command.kind !== 'list') throw new Error('Scheduled turns cannot mutate schedules.');
+              const service = await this.initializeSchedules();
+              assertCurrent();
+              return service.list(owner);
+            },
+            present: async () => 'Use /schedule list to manage schedules.',
+          });
+          retireActivation = bridge.activate((name, args) => {
+            if (!admitted || !executionStarted) return Promise.reject(new Error('Scheduled execution is not active.'));
+            return scheduleScope!.invoke(name, args);
+          });
+          if (!check(false, true)) return undefined;
+        }
         if (occurrence.cancelled || signal?.aborted || !await admit()) return undefined;
         admitted = true;
         const beforePrompt = () => {
@@ -4047,6 +4100,7 @@ You can also use natural language commands to control Claude Code CLI.`,
           onApprovalResolved: (id, status) => this.resolveApprovalCard(id, status),
         }).catch((error: unknown) => ({ success: false, output: undefined, outcomeUnknown: executionStarted,
           error: error instanceof Error ? error.message : 'Scheduled execution failed.' }));
+        retireActivation?.();
         // Hold the thread until executor cleanup settles, even if a successful result won the race.
         const aborted = occurrence.abort && await occurrence.abort.catch(error => {
           if (!result.success) throw error;
@@ -4054,7 +4108,7 @@ You can also use natural language commands to control Claude Code CLI.`,
         });
         // An observed AGY command may still be pending when this admitted turn returns its answer.
         // The result belongs to this occurrence. Only a later prompt needs to wait.
-        const outcomeUnknown = 'outcomeUnknown' in result && result.outcomeUnknown === true;
+        let outcomeUnknown = 'outcomeUnknown' in result && result.outcomeUnknown === true;
         if (occurrence.inputStop) {
           const interrupted = await occurrence.inputStop;
           checkOwner(true);
@@ -4073,10 +4127,11 @@ You can also use natural language commands to control Claude Code CLI.`,
         }
         try { check(true, true); }
         catch (error) {
-          // A verified failure belongs to this slot. Recheck the original host at the next cron slot.
-          if (record.backend !== 'agy' || result.success || outcomeUnknown || !stopSchedule
-            || !('confirmedHostScheduleFailure' in result && result.confirmedHostScheduleFailure === true)
+          // Eligibility for the next turn must not replace this turn's native
+          // failure. Identity/owner failures still take the outer unknown path.
+          if (record.backend !== 'agy' || result.success || !stopSchedule
             || !(error instanceof AgyHostScheduleUnavailable)) throw error;
+          if (!('confirmedHostScheduleFailure' in result && result.confirmedHostScheduleFailure === true)) outcomeUnknown = true;
           if (record.rule.kind === 'cron') stopSchedule = false;
         }
         // Prefer the public display stream, but preserve the executor's final
@@ -4093,6 +4148,8 @@ You can also use natural language commands to control Claude Code CLI.`,
         return { success: false, error: error instanceof Error ? error.message : 'Scheduled execution failed.',
           ...(executionStarted && { outcomeUnknown: true }), ...(stopSchedule && !unavailableCron ? { stopSchedule: true } : {}) };
       } finally {
+        retireActivation?.();
+        await scheduleScope?.close();
         for (const [id, pending] of this.pendingApprovalCards) {
           if (pending.request.taskMessageId === messageId) this.resolveApprovalCard(id, 'expired');
         }

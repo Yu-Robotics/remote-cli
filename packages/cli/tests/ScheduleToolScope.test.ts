@@ -36,7 +36,7 @@ describe('ScheduleToolScope', () => {
     const read = f.operations.scope({ ...f.options, readOnly: true, run });
     try {
       await expect(read.invoke('remote_cli_schedule_operation', { requestId: args.requestId })).rejects.toThrow('Unknown operation');
-      await expect(read.invoke('remote_cli_launch', {})).rejects.toThrow('Only schedule list');
+      await expect(read.invoke('remote_cli_launch', {})).rejects.toThrow('Only schedule list, capabilities and their receipts are available during this read-only turn.');
       const query = { requestId: 'inventory' };
       expect(await read.invoke('remote_cli_schedule_list', query)).toMatchObject({ status: 'pending' });
       expect(await read.invoke('remote_cli_schedule_operation', query)).toMatchObject({ status: 'pending' });

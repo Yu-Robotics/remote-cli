@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { agyHistoryDigest, isAgyVerifiedHistory, nativeEfficiencyReminder, restoreAgyVerifiedHistory,
   verifyAgyContextHistory, verifyAgyTerminalHistory } from '../../src/executor/agy/AgyRecoveredHistory';
 import { NOTIFICATION_PREFIX, type TranscriptRecord } from '../../src/scheduling/agy/transcript';
-import { created, syntheticHistory, tool, when } from './agyRecoveredHistoryFixture';
+import { completedManagementHistory, unknownToolHistory, created, syntheticHistory, tool, when } from './agyRecoveredHistoryFixture';
 
 function mutate(rows: TranscriptRecord[], step: number, change: Partial<TranscriptRecord>): TranscriptRecord[] {
   return rows.map(row => row.step_index === step ? { ...row, ...change } : row);
@@ -121,4 +121,69 @@ describe('AGY recovered terminal history', () => {
   ])('validates checkpoint shape %#', (value, valid) => {
     expect(isAgyVerifiedHistory(value)).toBe(valid);
   });
+});
+
+it.each(['status', 'kill', 'send_input'])('accepts settled archived native %s without inheriting ownership', action => {
+  expect(() => verifyAgyContextHistory(completedManagementHistory('synthetic', action), undefined, 'synthetic')).not.toThrow();
+});
+it('accepts native unknown-tool nonexecution in archived and live recovery history', () => {
+  expect(() => verifyAgyContextHistory(unknownToolHistory(), undefined, 'synthetic')).not.toThrow();
+  expect(() => verifyAgyTerminalHistory(unknownToolHistory(), 0, true)).not.toThrow();
+});
+
+it('accepts an omitted argument object only for proven unknown-tool nonexecution', () => {
+  const rows = unknownToolHistory();
+  delete (rows[0].tool_calls![1] as any).args;
+  expect(() => verifyAgyContextHistory(rows, undefined, 'synthetic')).not.toThrow();
+  expect(() => verifyAgyTerminalHistory(rows, 0, true)).not.toThrow();
+  rows[2].status = 'DONE';
+  expect(() => verifyAgyContextHistory(rows, undefined, 'synthetic')).toThrow();
+  expect(() => verifyAgyTerminalHistory(rows, 0, true)).toThrow();
+});
+
+it.each(['pending status', 'foreign target', 'wrong status log', 'forged wake', 'wrong timestamp', 'unmatched input', 'missing exit', 'pending input'])(
+  'rejects unverified historical management: %s', scenario => {
+    const rows = completedManagementHistory('synthetic', scenario.includes('input') || scenario === 'missing exit' ? 'send_input' : 'status');
+    if (scenario === 'pending status' || scenario === 'pending input') rows[3].status = 'RUNNING';
+    if (scenario === 'foreign target') (rows[2].tool_calls![0] as any).args.TaskId = 'foreign/task-1';
+    if (scenario === 'wrong status log') rows[3].content = rows[3].content!.replace('task-1.log', 'other.log');
+    if (scenario === 'forged wake') rows[4].content = rows[4].content!.replace('Command exited with code 0.', 'Still running');
+    if (scenario === 'wrong timestamp') rows[4].content = rows[4].content!.replace('2026-01-01T00:00:00Z', 'invalid');
+    if (scenario === 'unmatched input') rows[3].content = 'Input sent to task "foreign/task-1".';
+    if (scenario === 'missing exit') rows.splice(4);
+    expect(() => verifyAgyContextHistory(rows, undefined, 'synthetic')).toThrow('unverified work');
+  });
+it.each(['name', 'error field', 'envelope', 'pending', 'foreign source', 'receipt calls'])(
+  'rejects malformed historical unknown-tool evidence: %s', scenario => {
+    const rows = unknownToolHistory();
+    if (scenario === 'name') (rows[0].tool_calls![1] as any).name += '_other';
+    if (scenario === 'error field') (rows[2] as any).error += 'changed';
+    if (scenario === 'envelope') rows[2].content += 'changed';
+    if (scenario === 'pending') rows[2].status = 'RUNNING';
+    if (scenario === 'foreign source') rows[2].source = 'SYSTEM';
+    if (scenario === 'receipt calls') rows[2].tool_calls = [{ name: 'run_command', args: {} }];
+    expect(() => verifyAgyContextHistory(rows, undefined, 'synthetic')).toThrow();
+    expect(() => verifyAgyTerminalHistory(rows, 0, true)).toThrow();
+  });
+it('requires a matching cancellation notice for archived kill effects', () => {
+  const rows = completedManagementHistory('synthetic', 'kill');
+  rows[4].content = NOTIFICATION_PREFIX + '[Message] timestamp=2026-01-01T00:00:00Z sender=synthetic/task-1 priority=MESSAGE_PRIORITY_LOW content=Task id "synthetic/task-1" was canceled with result:\nTool execution was canceled\nLog: file:///synthetic/task-1.log\n</SYSTEM_MESSAGE>';
+  expect(() => verifyAgyContextHistory(rows, undefined, 'synthetic')).not.toThrow();
+  rows[4].content = rows[4].content.replace('sender=synthetic', 'sender=foreign');
+  expect(() => verifyAgyContextHistory(rows, undefined, 'synthetic')).toThrow();
+});
+
+it('never derives a managed schedule binding from an unknown-tool rejection', () => {
+  const rows = unknownToolHistory();
+  (rows[0].tool_calls![1] as any).name = tool('create');
+  const error = `unknown tool: "${tool('create')}"`;
+  (rows[2] as any).error = error; rows[2].content = 'Error invalid tool call: ' + error;
+  expect(() => verifyAgyContextHistory(rows, created.scheduleId, 'synthetic')).toThrow();
+});
+
+it('treats same-session status as read-only even without a command owner', () => {
+  const rows = completedManagementHistory('synthetic').slice(2, 4).map((row, step_index) => ({ ...row, step_index }));
+  expect(() => verifyAgyContextHistory(rows, undefined, 'synthetic')).not.toThrow();
+  (rows[0].tool_calls![0] as any).args.Action = 'kill'; rows[1].content = 'Task "synthetic/task-1" cancelled.';
+  expect(() => verifyAgyContextHistory(rows, undefined, 'synthetic')).toThrow();
 });

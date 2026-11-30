@@ -13,6 +13,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 - Corrected deployment, protocol, security, backend-switching, and release instructions; marked superseded plans and test reports as historical.
 
+## [1.6.303] - 2026-11-30
+
+### Fixed
+- Initialize managed tools for cold scheduled AGY turns and scope unattended access to inspection of the original owner's schedules.
+- Preserve original scheduled execution errors when a later timer-eligibility check also fails, without replaying an occurrence whose outcome is unknown.
+- Recognize verified native tool rejection before dispatch and historical read-only task status during AGY recovery without importing command mutation ownership.
+
 ## [1.6.302] - 2026-11-30
 
 ### Fixed

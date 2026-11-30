@@ -34,3 +34,32 @@ export function syntheticHistory(): TranscriptRecord[] {
   ];
   return rows.map((row, step_index) => ({ step_index, ...row }));
 }
+
+export function unknownToolHistory(): TranscriptRecord[] {
+  const name = tool('list');
+  const error = `unknown tool: "${name}" — check spelling`;
+  return [
+    { step_index: 0, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', content: 'Check state', tool_calls: [
+      { name: 'run_command', args: { CommandLine: 'echo fixture' } },
+      { name, args: { requestId: 'list-fixture', toolSummary: 'List schedules' } },
+    ] },
+    { step_index: 1, source: 'MODEL', type: 'GENERIC', status: 'DONE', content: 'Command exited with code 0.\n\nCommand output:\nfixture' },
+    { step_index: 2, source: 'MODEL', type: 'GENERIC', status: 'INVALID', content: 'Error invalid tool call: ' + error, error } as TranscriptRecord,
+    { step_index: 3, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', content: 'Unavailable' },
+  ];
+}
+
+export function completedManagementHistory(session: string, action = 'status'): TranscriptRecord[] {
+  const id = session + '/task-1';
+  const log = 'file:///synthetic/task-1.log';
+  return [
+    { step_index: 0, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', tool_calls: [{ name: 'run_command', args: { CommandLine: 'echo fixture' } }] },
+    { step_index: 1, source: 'MODEL', type: 'GENERIC', status: 'RUNNING', content: `Tool is running as a background task with task id: ${id}\nTask Description: Fixture\nTask logs are available at: ${log}` },
+    { step_index: 2, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', tool_calls: [{ name: 'manage_task', args: { Action: action, TaskId: id, ...(action === 'send_input' ? { Input: 'fixture' } : {}) } }] },
+    { step_index: 3, source: 'MODEL', type: 'GENERIC', status: 'DONE', content: action === 'status' ? `Task: ${id}\nStatus: RUNNING\nLog: ${log}`
+      : action === 'kill' ? `Task "${id}" cancelled.` : `Input sent to task "${id}".` },
+    { step_index: 4, source: 'SYSTEM', type: 'SYSTEM_MESSAGE', status: 'DONE', content: NOTIFICATION_PREFIX
+      + `[Message] timestamp=2026-01-01T00:00:00Z sender=${id} priority=MESSAGE_PRIORITY_HIGH content=Task id "${id}" finished with result:\nCommand exited with code 0.\n\nNo output from the command.\nLog: ${log}\n</SYSTEM_MESSAGE>` },
+    { step_index: 5, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', content: 'Finished' },
+  ];
+}

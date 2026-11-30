@@ -5,7 +5,7 @@ import type { AcpContentBlock } from '../acp/AcpTypes';
 import type { AgyCommandTasks } from './AgyCommandTasks';
 import { AgySessionSchedules, type HookPayload } from '../../scheduling/agy/AgySessionSchedules';
 import { creationReceipt, nativeWake, receiptText, type TranscriptRecord } from '../../scheduling/agy/transcript';
-import { agyDispatchConflicts, agyValidationRejection, type AgyValidationRejection } from './AgyValidationRejection';
+import { agyDispatchConflicts, agyUnknownToolRejection, agyValidationRejection, type AgyDispatchUpdate, type AgyValidationRejection } from './AgyValidationRejection';
 
 const listCall = { name: 'manage_task', args: { Action: 'list' } };
 const denialFailure = 'AGY tool denial enforcement is unconfirmed; explicit clear is required before reuse.';
@@ -83,7 +83,7 @@ export class AgyChatHost {
   private checkingLoadedHistory: boolean;
   // Native argument rejections before dispatch. They have no tool hooks by design.
   private readonly turnRejections: AgyValidationRejection[] = [];
-  private readonly dispatches: Array<{ name?: unknown; rawInput?: unknown }> = [];
+  private readonly dispatches: AgyDispatchUpdate[] = [];
   private invocationStart?: number;
   private admittedMutation = false;
   // Same-process human admission never grants management, worker or checkpoint
@@ -119,7 +119,7 @@ export class AgyChatHost {
   private timer?: ReturnType<typeof setTimeout>;
   constructor(private readonly client: AcpTransport, readonly sessionId: string,
     private readonly cwd: string, private readonly threadId: string, initialRecords: TranscriptRecord[] = [],
-    restoredErrors: ToolError[] = [], private readonly nativeVersion?: string) {
+    restoredErrors: ToolError[] = [], private readonly nativeVersion?: string, private readonly mainHost = false) {
     this.records = initialRecords;
     for (const proof of restoredErrors) this.toolErrors.set(proof.receipt.step_index, proof);
     this.checkingLoadedHistory = restoredErrors.length > 0;
@@ -325,10 +325,14 @@ export class AgyChatHost {
     if (!Number.isSafeInteger(start) || start !== this.invocationStart || (start as number) < (this.turnStart ?? Infinity)) return;
     for (const [index, row] of records.entries()) {
       const step = row.step_index;
-      if (step <= (start as number) || row.type !== 'GENERIC' || row.status !== 'INVALID' || this.toolErrors.has(step)
-        || this.observedTools.has(step) || this.postedTools.has(step)) continue;
+      if (step <= (start as number) || row.type !== 'GENERIC' || row.status !== 'INVALID' || this.toolErrors.has(step)) continue;
       const proof = toolErrorAt(records, index);
-      const rejection = agyValidationRejection(this.nativeVersion, proof?.planner, row, this.ordinaryMain);
+      const unknown = (this.mainHost || this.ordinaryMain) ? agyUnknownToolRejection(proof?.planner, row) : undefined;
+      if (this.observedTools.has(step) || this.postedTools.has(step)) {
+        if (unknown) this.fence(foregroundFailure);
+        continue;
+      }
+      const rejection = unknown ?? agyValidationRejection(this.nativeVersion, proof?.planner, row, this.ordinaryMain);
       if (!rejection || !proof || proof.planner.step_index < (start as number)) continue;
       this.requiredTerminal ??= foregroundFailure;
       this.toolErrors.set(step, structuredClone(proof));
@@ -336,9 +340,10 @@ export class AgyChatHost {
     }
   }
   /** ACP tool updates of the active turn. A rejected call must never appear as dispatched. */
-  observeDispatch(update: { name?: unknown; rawInput?: unknown }): void {
+  observeDispatch(update: AgyDispatchUpdate): void {
     if (!this.active) return;
-    this.dispatches.push({ name: update.name, rawInput: structuredClone(update.rawInput) });
+    this.dispatches.push(structuredClone({ name: update.name, rawInput: update.rawInput, status: update.status,
+      sessionUpdate: update.sessionUpdate, rawOutput: update.rawOutput, content: update.content }));
     if (this.dispatches.length > 4096) this.fence(foregroundFailure);
   }
   private managementPlanner(row: TranscriptRecord | undefined, step: number, args: unknown): boolean {
