@@ -648,15 +648,17 @@ use existing approval cards or text replies.
 When AGY asks a native question in a foreground turn, reply in the same thread.
 The answer resumes the active conversation, and the original turn completes
 when AGY confirms its result. Use `/abort` to stop waiting for a reply.
-Cancellation uses ACP cancel. Completed tool effects remain. From CLI 1.6.304,
-ordinary main conversations use native request completion rather than reconstructed
-tool-success receipts to admit the next human message or idle model control.
+Cancellation uses ACP cancel. Completed tool effects remain. From CLI 1.6.306,
+AGY main chats and live workers use ACP request completion to admit the next
+prompt or idle model control. Missing tool receipts, rejected tools and incomplete
+observational hooks do not create a permanent conversation lock.
 A returned native error, missing observational hooks, or incomplete tool history
 does not permanently block the conversation. Native failures still report failure.
 Failed AGY worker startup retains its runtime until exact process-group exit can
-be checked. Missing allocation or native-history receipts keep their recovery and
-deletion restrictions, but do not independently block ordinary workspace execution
-after the original worker group is confirmed stopped.
+be checked. Stale allocation, checkpoint-transition and native-schedule records
+are archived before reuse or explicit clear, preserving the original evidence
+without blocking ordinary conversation. Native history deletion still requires
+ownership and process-exit proof.
 An outstanding native request, including one whose local cancellation wait timed
 out, must settle or undergo confirmed process retirement before another request.
 Automation, worker reuse, task mutation and durable checkpoints keep their separate
@@ -746,8 +748,9 @@ overlays, changed files, unresolved launches and uncertain descendant exit are
 refused with ownership guidance; preserve the affected thread/lane and use a new
 one pending inspection. Windows crash leftovers without an exact tree-exit receipt
 remain refused until same-host reboot evidence is available. No saved conversation
-is loaded by overlay restoration. Worker-card Clear refuses unidentified allocation
-or schedule ownership instead of reporting success while leaving execution blocked.
+is loaded by overlay restoration. Worker-card Clear archives AGY recovery records
+after the common lane admission and live process checks pass. It does not erase
+the saved native history.
 
 With CLI and Router 1.6.286, send a regular message in your original Feishu
 thread after a restart. If the AGY main conversation lost its host before
@@ -791,8 +794,10 @@ tools wait while chat continues on the current connection. A verified session
 can reconnect with its new tools once the CLI confirms the saved history.
 
 Explicit `/clear` may archive a selection when ownership guards permit,
-without executing or erasing its native history. Unconfirmed allocation and schedule
-ownership remain blockers; use a new thread when guided to do so. Thread data erasure
+without executing or erasing its native history. Old AGY recovery markers alone
+do not prevent clear. Active native requests and live schedule mutations must
+finish or be retired first. Shared incomplete-reset checks remain unchanged for
+all backends, including AGY. Thread data erasure
 has stricter proof requirements than selection reset. From CLI 1.6.270, an idle
 thread with only detached main ACP history can be deleted with `/thread delete`.
 Its name and thread slot become available immediately. On supported local Linux
@@ -1549,12 +1554,13 @@ waits for tool calls and worker cleanup, recognizes historical delivery, and rea
 validated durable receipts; reading a result or claiming completion is not enough.
 No-change, applied, and explicitly retained artifacts pass. Pending changes,
 failed collection, unavailable records, and unretained recovery state remain
-unresolved until verified closeout. From CLI 1.6.241, the coordinator continues
-in the same request and session without a fixed round limit, without replaying
-completed worker work, the original request, or its attachments. The first closeout
-continuation is immediate; repeated checks without a resolved obligation wait
-1 second, doubling up to 30 seconds between turns. Resolving an existing obligation
-resets that delay; adding workers does not. From CLI 1.6.298, when the only remaining
+unresolved until verified closeout. From CLI 1.6.306, each request permits at most
+two additional artifact closeout rounds, restoring the limit removed in 1.6.241.
+Completed worker work, the original request, and attachments are not replayed.
+The first continuation is immediate; an unchanged obligation waits one second before
+the second. New workers and partial progress do not reset the round limit.
+If obligations remain after round two, the request ends with a failure listing them.
+Files, artifacts, and recovery evidence remain preserved for explicit later handling. From CLI 1.6.298, when the only remaining
 obligations are missing artifacts whose checkouts are explicitly preserved for manual
 recovery, the request ends with an error identifying those tasks. Review them locally
 with `remote-cli delegation storage scan`. Other actionable artifacts are handled first.

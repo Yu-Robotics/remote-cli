@@ -690,7 +690,7 @@ describe('MessageHandler schedule management and delivery', () => {
       const execute = vi.spyOn(executor, 'execute');
       const admit = vi.fn(async () => true);
       const saved = await readFile(file, 'utf8');
-      expect(await dispatch(admit)).toMatchObject(scenario === 'original'
+      expect(await dispatch(admit)).toMatchObject(scenario === 'original' || scenario === 'native owner'
         ? { success: false, skippedBeforeAdmission: true, error: expect.stringContaining('normal Feishu message') }
         : scenario === 'consumed' ? { success: false, skippedBeforeAdmission: true, error: expect.stringContaining('already consumed') }
         : { success: false, stopSchedule: true });

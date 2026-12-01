@@ -2,7 +2,7 @@ import fs from 'fs';
 import path from 'path';
 import os from 'os';
 import { isWorkerLaneExecutorId, type DelegatedWorkerLane } from '../../delegation/DelegatedWorkerSessionStore';
-import { createHash } from 'crypto';
+import { createHash, randomUUID } from 'crypto';
 import { syncDirectory } from '../../delegation/OwnershipRuntime';
 
 export const agyOwnershipReview = 'Keep this thread and ask the device operator to inspect AGY ownership. Use /thread list to choose another thread if needed.';
@@ -32,7 +32,28 @@ export function agyHostScheduleHistory(home: string, session: string, beforeFirs
   }
   return fingerprint.digest('hex');
 }
-export function assertAgySelectionResettable(pointer: string): void {
+/** Keep old recovery records as evidence without making them an execution lock.
+ * Call only after live retirement or while holding the native HOME lease. */
+export function archiveAgyRecoveryRecords(pointer: string): void {
+  const records = ['.allocation-unconfirmed', '.checkpoint.lock', '.native-schedules']
+    .map(suffix => pointer + suffix).filter(present);
+  if (!records.length) return;
+  const parent = path.dirname(pointer);
+  if (fs.realpathSync(parent) !== parent) throw new Error('AGY recovery directory is redirected.');
+  const archive = pointer + '.recovery-records';
+  fs.mkdirSync(archive, { recursive: true, mode: 0o700 });
+  if (!fs.lstatSync(archive).isDirectory() || fs.realpathSync(archive) !== archive) throw new Error('AGY recovery archive is redirected.');
+  const batch = path.join(archive, randomUUID());
+  fs.mkdirSync(batch, { mode: 0o700 });
+  for (const record of records) {
+    fs.renameSync(record, path.join(batch, path.basename(record)));
+    syncDirectory(batch); syncDirectory(parent);
+  }
+  syncDirectory(archive);
+}
+
+export function assertAgyHistoryDeletable(pointer: string): void {
+  if (present(pointer + '.recovery-records')) throw new Error('AGY archived recovery evidence must be retained before native data erasure.');
   if (present(pointer + '.allocation-unconfirmed')) throw new Error('AGY allocation ownership is unconfirmed; retained evidence cannot be discarded.');
   if (present(pointer + '.checkpoint.lock')) throw new Error('AGY checkpoint transition is unconfirmed; retained state cannot be discarded.');
   if (present(pointer + '.native-schedules')) throw new Error('AGY native schedule ownership remains; keep the original selection and use a new thread.');
@@ -41,7 +62,7 @@ export function assertAgySelectionResettable(pointer: string): void {
 /** Archive an unconfirmed ACP selection before unlinking it. Returns false for
  * legacy or absent pointers. Never edits native history or starts a process. */
 export function detachAgySelection(pointer: string): boolean {
-  assertAgySelectionResettable(pointer);
+  archiveAgyRecoveryRecords(pointer);
   let session: { id?: unknown; transport?: unknown };
   try { session = JSON.parse(fs.readFileSync(pointer, 'utf8')); }
   catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false; throw error; }
@@ -63,17 +84,6 @@ export function detachAgySelection(pointer: string): boolean {
   return true;
 }
 
-/** Card reset shares the main AGY ownership preflight. It is a pointer reset,
- * not native data erasure or discharge of an unidentified allocation. */
-export function assertAgyWorkerSelectionResettable(pointer: string): void {
-  try { assertAgySelectionResettable(pointer); }
-  catch {
-    // Use the existing card handler's safe, actionable error category. No path
-    // or native identifier from storage is forwarded to the remote caller.
-    throw new Error('The Worker context has changed. AGY allocation or schedule ownership is unconfirmed; Clear did not discard it. Preserve this lane and use a new thread or worker lane.');
-  }
-}
-
 /** Parent thread deletion removes the whole lane HOME. A worker archive cannot
  * use the main thread's storage-preserving deletion path. */
 export function assertAgyWorkerLaneDeletable(lane: DelegatedWorkerLane): void {
@@ -84,7 +94,7 @@ export function assertAgyWorkerLaneDeletable(lane: DelegatedWorkerLane): void {
   for (const home of new Set([process.env.HOME, os.homedir()])) {
     if (!home) continue;
     const pointer = path.join(home, '.remote-cli', 'agy-sessions', lane.executorThreadId + '.json');
-    assertAgySelectionResettable(pointer);
+    assertAgyHistoryDeletable(pointer);
     if (present(pointer + '.detached-acp')) throw new Error('Detached AGY worker history must be retained.');
     if (!present(pointer)) continue;
     const stat = fs.lstatSync(pointer);

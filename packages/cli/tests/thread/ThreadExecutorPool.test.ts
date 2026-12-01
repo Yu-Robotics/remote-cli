@@ -53,6 +53,18 @@ describe('ThreadExecutorPool', () => {
     else process.env.HOME = previousHome;
   });
 
+  it.each(['agy', 'codex', 'claude'] as const)('retains the shared incomplete-reset check for %s', async backend => {
+    const thread = manager.getDefaultThread();
+    await manager.updateThread(thread.id, { backend });
+    await manager.contextResets.begin(thread.id);
+    expect(() => pool.getExecutor(thread.id)).toThrow('incomplete');
+    await expect(pool.switchThreadBackend(thread.id, 'pi')).rejects.toThrow('incomplete');
+    expect(mockExecutorFactory).not.toHaveBeenCalled();
+    await manager.contextResets.complete(thread.id);
+    expect(() => pool.getExecutor(thread.id)).not.toThrow();
+    expect(mockExecutorFactory).toHaveBeenCalledOnce();
+  });
+
   it('passes only the catalog path for native resume refusal without starting an executor during setup', () => {
     const id = manager.getDefaultThread().id;
     const catalog = path.join(tmpDir, 'schedules', 'schedule-catalog.json');

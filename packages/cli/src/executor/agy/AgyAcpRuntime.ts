@@ -54,6 +54,7 @@ export interface AgyAcpRuntimeOptions {
   beforeManualLoad?(): void;
   saveSession(id: string, initialModel?: string): void | Promise<void>;
   beforeAllocation?(): void;
+  recoverStoredRecords?(): void;
   beforePrompt?(): void;
   settledPrompt?(reusable: boolean): void;
   /** Exact local group release only; this cannot certify empty native queues. */
@@ -214,13 +215,13 @@ export class AgyAcpRuntime {
   /** Native idle is a foreground-only property. Never use it for checkpoints,
    * timers, worker reuse, or retiring an unconfirmed process group. */
   private get ordinaryIdle(): boolean {
-    return !this.options.worker && this.running && !this.busy && !this.closing && !this.mainProcessExited
+    return this.running && !this.busy && !this.closing && !this.mainProcessExited
       && !this.relayFault && !this.retained && !this.pendingMutation && !this.blocked
       && !this.permissions.waiting && !this.answerQuestion;
   }
   get canDeferForegroundTools(): boolean { return this.ordinaryIdle; }
   get needsHumanContinuation(): boolean {
-    return this.ordinaryIdle && !!this.chat?.humanContinuation
+    return !this.options.worker && this.ordinaryIdle && !!this.chat?.humanContinuation
       && (!this.reusable || this.permissionDeclined || this.hostScheduleUnsafe);
   }
 
@@ -384,7 +385,7 @@ export class AgyAcpRuntime {
           this.hostScheduleUnsafe = true;
           const reason = this.commands.liveDenial ? 'AGY idle command denial is unconfirmed.'
             : error instanceof Error ? error.message : 'AGY command evidence is unconfirmed.';
-          this.chat?.fence(reason + ' Use explicit /clear to start a fresh conversation.');
+          this.chat?.restrictAutomation(reason);
         }
       } else if (this.options.hostScheduleChat && !this.active && event !== 'SessionStart') this.hostScheduleUnsafe = true;
       this.controlRecords = controls;
@@ -395,7 +396,7 @@ export class AgyAcpRuntime {
       }
       if (this.options.hostScheduleChat && controls.some(row => foreignMessage(row) && !this.acceptedMessages.has(row.step_index))) {
         this.hostScheduleUnsafe = true;
-        if (!this.manualTurnPending || !this.active) this.chat?.fence('AGY command notification ownership is unconfirmed. Use explicit /clear to start a fresh conversation.');
+        if (!this.manualTurnPending || !this.active) this.chat?.restrictAutomation('AGY command notification ownership is unconfirmed.');
       }
       const idleDecision = !this.active && observeChat && !this.blocked ? this.commands?.idleDecision : undefined;
       const ordinaryCommands = this.ordinaryMain && this.active?.hostScheduleSessionId === undefined
@@ -464,6 +465,7 @@ export class AgyAcpRuntime {
     });
     this.restore = await installAgyScheduleHooks(this.options.home, await this.relay.start());
     if (this.closing) throw new Error('AGY startup was retired.');
+    if (this.options.recoverStoredRecords) this.restore.run(this.options.recoverStoredRecords);
     if (this.options.consumeManualConfirmation) this.restore.run(this.options.consumeManualConfirmation);
     // Consume a clean checkpoint under the per-HOME kernel gate, before spawning.
     let restoredErrors: ReturnType<typeof restoreAgyToolErrors> | undefined;
@@ -636,16 +638,6 @@ export class AgyAcpRuntime {
     const ordinaryMain = !this.options.worker && options.hostScheduleSessionId === undefined
       && (!this.options.managedCoordinator || options.agyHumanMessage || this.manualTurnPending || !!confirmHuman);
     if (this.blocked) throw new Error(this.blocked);
-    const explicitHuman = !!options.agyHumanMessage || !!confirmHuman || this.manualTurnPending;
-    if (ordinaryMain && this.prompted && !explicitHuman
-      && (this.chat && !this.chat.reusable || this.commands?.pending || this.permissionDeclined)) {
-      throw new Error('AGY pending history requires a fresh authenticated human message.');
-    }
-    if (this.commands?.pending && !ordinaryMain) {
-      if (this.blocked) throw new Error(this.blocked);
-      throw new Error(this.commands.outstandingCount ? 'AGY command completion is pending.' : 'AGY command completion is pending. Waiting for the notification Stop.');
-    }
-    if (!ordinaryMain && this.chat && !this.chat.reusable && this.permissionDeclined) throw new Error('AGY permission outcome prevents continuation.');
     this.active = options; this.permissionDeclined = false; this.streamed = ''; this.tools.clear(); this.tracker.setCallback(options.onActivity); this.tracker.reset();
     this.hostScheduleSettled = false;
     this.questionAuth = questionAuth;
@@ -687,13 +679,12 @@ export class AgyAcpRuntime {
         return this.promptWithQuestions(input);
       };
       this.ordinaryMain = ordinaryMain;
-      const admission = confirmHuman ? 'confirmed-human' : this.ordinaryMain ? 'main' : 'strict';
-      const work = this.chat ? this.chat.prompt(blocks, dispatch, admission) : this.host!.prompt(blocks, dispatch);
+      const work = this.chat ? this.chat.prompt(blocks, dispatch) : this.host!.prompt(blocks, dispatch);
       const result = await work;
       if (this.options.worker && this.commands?.observedBackgroundCommand) {
         // The current turn can consume its own command exit. Its history still
         // contains the native RUNNING row and cannot authorize another worker.
-        this.chat!.fence('AGY worker observed a background command; this conversation is not reusable.');
+        this.chat!.restrictAutomation('AGY worker observed a background command.');
         if (result.success && result.stopReason !== 'end_turn') throw new Error('AGY worker command turn did not complete.');
       }
       if (result.stopReason === 'cancelled' && !this.retained && !this.relayFault && !this.continuityUnsafe && !this.chat
@@ -704,7 +695,7 @@ export class AgyAcpRuntime {
       this.options.settledPrompt?.(this.reusable && result.stopReason !== 'cancelled'
         && (!this.options.worker || result.success && result.stopReason === 'end_turn'));
       const nativeError = !this.options.worker && 'nativeFailureError' in result && typeof result.nativeFailureError === 'string' ? result.nativeFailureError : undefined;
-      const nativeFailureError = options.hostScheduleSessionId !== undefined && options.hostScheduleSessionId === this.sessionId
+      const nativeFailureError = result.stopReason === 'end_turn' && options.hostScheduleSessionId !== undefined && options.hostScheduleSessionId === this.sessionId
         && !this.options.worker && this.hostScheduleSafe && !this.permissionDeclined && !this.commands?.pending
         && 'nativeFailureError' in result && typeof result.nativeFailureError === 'string' ? result.nativeFailureError : undefined;
       const completed = result.success && result.stopReason === 'end_turn';
@@ -722,7 +713,7 @@ export class AgyAcpRuntime {
         if (!this.idleStop || !this.verifiedRecovery()) this.hostScheduleUnsafe = true;
       }
       // A paired idle Stop(ERROR) and ACP end_turn settle this slot even though its task failed.
-      const pairedFailure = 'nativeFailureError' in result && !!result.nativeFailureError && !this.options.worker && !this.permissionDeclined && !this.commands?.pending;
+      const pairedFailure = result.stopReason === 'end_turn' && 'nativeFailureError' in result && !!result.nativeFailureError && !this.options.worker && !this.permissionDeclined && !this.commands?.pending;
       this.hostScheduleSettled = (completed || pairedFailure) && this.foregroundReusable;
       // Confirmed foreground command management keeps ordinary chat live. continuityUnsafe already
       // disqualifies this host from scheduling, reconnect and durable checkpoints.
@@ -905,8 +896,7 @@ export class AgyAcpRuntime {
       }, selection);
     } catch (error) {
       this.confirmedModel = undefined;
-      if (this.options.worker) this.chat?.fence('AGY setting outcome is unconfirmed; no further prompt was sent.');
-      else this.chat?.restrictAutomation('AGY setting outcome is unconfirmed.');
+      this.chat?.restrictAutomation('AGY setting outcome is unconfirmed.');
       throw error;
     }
     finally { this.settingsBusy = false; }

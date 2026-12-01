@@ -189,16 +189,20 @@ describe('thread-wide conversation reset', () => {
     expect(await fs.readdir(pointer('agy', worker.executorThreadId) + '.detached-acp')).toHaveLength(1);
     expect(existsSync(pointer('agy', worker.executorThreadId))).toBe(false);
   });
-  it.each(['.allocation-unconfirmed', '.native-schedules', '.checkpoint.lock'])('reports a truthful worker-card refusal while %s remains', async suffix => {
+  it.each(['.allocation-unconfirmed', '.native-schedules', '.checkpoint.lock'])('archives AGY-specific %s evidence while clearing the worker context', async suffix => {
     const worker = await lane('agy'); await ready(worker);
+    await write(pointer('agy', worker.executorThreadId), JSON.stringify({ id: 'synthetic-old-worker', transport: 'acp' }));
     const saved = await fs.readFile(pointer('agy', worker.executorThreadId));
     const evidence = await write(pointer('agy', worker.executorThreadId) + suffix, 'Synthetic unresolved evidence');
     (handler as any).workerContextResetSupported = true;
     await handler.handleMessage({ type: 'worker_context_reset', messageId: 'uncertain-clear', threadId, laneId: worker.id, generation: 0 } as any);
-    expect(sent).toContainEqual(expect.objectContaining({ type: 'worker_context_reset_result', messageId: 'uncertain-clear', success: false,
-      error: expect.stringContaining('Clear did not discard it') }));
-    expect(await fs.readFile(pointer('agy', worker.executorThreadId))).toEqual(saved);
-    expect(await fs.readFile(evidence, 'utf8')).toBe('Synthetic unresolved evidence');
+    expect(sent).toContainEqual(expect.objectContaining({ type: 'worker_context_reset_result', messageId: 'uncertain-clear', success: true }));
+    const selection = pointer('agy', worker.executorThreadId);
+    expect(existsSync(selection)).toBe(false);
+    const [snapshot] = await fs.readdir(selection + '.detached-acp');
+    expect(JSON.parse(await fs.readFile(path.join(selection + '.detached-acp', snapshot), 'utf8')).session).toEqual(JSON.parse(saved.toString()));
+    const [batch] = await fs.readdir(selection + '.recovery-records');
+    expect(await fs.readFile(path.join(selection + '.recovery-records', batch, path.basename(evidence)), 'utf8')).toBe('Synthetic unresolved evidence');
     expect(factory).not.toHaveBeenCalled();
   });
 

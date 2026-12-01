@@ -415,11 +415,14 @@ describe('ThreadManager', () => {
       await fs.writeFile(pointer + '.native-schedules', JSON.stringify({ sessionId: 'synthetic-session', hostId: 'synthetic-host', retired: true }));
       await expect(manager.deleteThread(thread.id)).rejects.toThrow(/Schedule ownership was retained.*device operator/);
       expect(manager.getThread(thread.id)).toBeDefined();
-      await expect(manager.clearBackendSessionPointers(thread.id)).rejects.toThrow('schedule ownership');
       await fs.writeFile(pointer + '.native-schedules', 'synthetic invalid JSON');
       await expect(manager.deleteThread(thread.id)).rejects.toThrow(/ownership is ambiguous.*device operator/);
       expect(await fs.readFile(pointer + '.native-schedules', 'utf8')).toBe('synthetic invalid JSON');
       expect(await fs.stat(pointer)).toBeDefined();
+      await expect(manager.clearBackendSessionPointers(thread.id)).resolves.toBeUndefined();
+      const [batch] = await fs.readdir(pointer + '.recovery-records');
+      expect(await fs.readFile(path.join(pointer + '.recovery-records', batch, path.basename(pointer + '.native-schedules')), 'utf8')).toBe('synthetic invalid JSON');
+      await expect(fs.stat(pointer)).rejects.toMatchObject({ code: 'ENOENT' });
     });
 
     it('retains inactive AGY data until exact host retirement, then permits explicit deletion', async () => {

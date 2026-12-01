@@ -13,6 +13,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 - Corrected deployment, protocol, security, backend-switching, and release instructions; marked superseded plans and test reports as historical.
 
+## [1.6.306] - 2026-12-01
+
+### Fixed
+- Remove AGY conversation admission failures based solely on missing or contradictory observational tool receipts after native request settlement. Main chats and live workers can continue and change idle settings after native failures; actual pending requests, transport identity, shared reset checks and permanent deletion ownership remain enforced. Archive stale AGY allocation, checkpoint-transition and native-schedule records during startup or explicit clear without deleting native history. Other backends retain their existing admission behavior.
+- Restore the two-round artifact closeout limit per request. Missing or unresolved artifacts now end the request with a failure after the limit, preserving files and recovery obligations. Additional workers and partial progress cannot reset the limit.
+
 ## [1.6.305] - 2026-12-01
 
 ### Fixed

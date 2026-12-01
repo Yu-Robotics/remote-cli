@@ -146,25 +146,50 @@ describe('code-enforced delegated artifact closeout', { timeout: 30_000 }, () =>
     }
   });
 
-  it('continues beyond two rounds and resolves without replaying completed work', async () => {
-    vi.spyOn(closeout, 'waitForArtifactCloseout').mockResolvedValue(undefined);
-    main.execute.mockResolvedValueOnce({ success: true }).mockResolvedValueOnce({ success: true })
-      .mockImplementationOnce(async (prompt: string, options: ExecuteOptions) => {
-        expect(prompt).toContain('closeout round 3');
-        expect(prompt).not.toContain('Original task');
-        expect(options.attachments).toBeUndefined();
-        expect(response()).toBeUndefined();
-        expect(pool.isThreadBusy(threads.getDefaultThread().id)).toBe(true);
-        await retain(); return { success: true };
-      });
+  it('stops after two unresolved closeout rounds without applying or discarding work', async () => {
+    const wait = vi.spyOn(closeout, 'waitForArtifactCloseout').mockResolvedValue(undefined);
     await run();
-    expect(main.execute).toHaveBeenCalledTimes(4);
+    expect(main.execute).toHaveBeenCalledTimes(3);
+    expect(main.execute.mock.calls[2][0]).toContain('closeout round 2 of 2');
+    expect(wait).toHaveBeenCalledOnce();
     expect(workerExecutions).toBe(1);
-    expect(response()).toMatchObject({ success: true });
-    expect(await artifact()).toMatchObject({ disposition: 'retained' });
+    expect(response()).toMatchObject({ success: false, error: expect.stringContaining('incomplete after 2 rounds') });
+    expect(await artifact()).toMatchObject({ disposition: 'pending' });
     expect(await fs.readFile(path.join(fixture.root, 'source.txt'), 'utf8')).toBe('first\nsecond\nthird\n');
     expect(await gitText(fixture.root, ['rev-parse', 'HEAD'])).toBe(fixture.head);
     expect(pool.isThreadBusy(threads.getDefaultThread().id)).toBe(false);
+  });
+
+  it('stops repeated missing-artifact inspections without recreating the artifact', async () => {
+    vi.spyOn(closeout, 'waitForArtifactCloseout').mockResolvedValue(undefined);
+    main.execute.mockReset().mockImplementationOnce(async () => {
+      await delegate();
+      await fs.rm(artifactPath());
+      return { success: true };
+    }).mockImplementation(async (prompt: string) => {
+      if (prompt.includes('Inspect preserved work')) {
+        const missingId = taskId;
+        await delegate();
+        await retain();
+        taskId = missingId;
+        return { success: true };
+      }
+      expect(prompt).toContain('unavailable');
+      await expect(call('remote_cli_integrate', { taskId, action: 'inspect' })).rejects.toThrow('Worker artifact not found');
+      return { success: true };
+    });
+    await run();
+    expect(main.execute).toHaveBeenCalledTimes(3);
+    expect(response()).toMatchObject({ success: false, error: expect.stringContaining('incomplete after 2 rounds') });
+    await expect(fs.stat(artifactPath())).rejects.toMatchObject({ code: 'ENOENT' });
+    expect(workerExecutions).toBe(1);
+    main.execute.mockClear();
+    await handler.handleMessage(message('later', 'Inspect preserved work'));
+    expect(main.execute).toHaveBeenCalledTimes(3);
+    expect(main.execute.mock.calls[1][0]).toContain('stored-worker');
+    expect(response('later')).toMatchObject({ success: false, error: expect.stringContaining('incomplete after 2 rounds') });
+    expect(workerExecutions).toBe(2);
+    expect(await fs.readFile(path.join(fixture.root, 'source.txt'), 'utf8')).toBe('first\nsecond\nthird\n');
   });
 
   it.each(['apply', 'retain'])('finishes after a durable %s without replaying the request or attachments', async action => {
@@ -410,7 +435,9 @@ describe('code-enforced delegated artifact closeout', { timeout: 30_000 }, () =>
         expect(prompt).toContain('Fixture worker result');
         expect(prompt).toContain('artifact closeout');
       }
-      if (ids.length < DELEGATION_LIMITS.launches) ids.push(await delegate(false));
+      if (!ids.length) {
+        for (let i = 0; i < DELEGATION_LIMITS.launches; i++) ids.push(await delegate(false));
+      }
       else {
         await expect(delegate(false)).rejects.toThrow('Delegated task limit reached');
         for (const id of ids) await retain(id);
@@ -418,12 +445,26 @@ describe('code-enforced delegated artifact closeout', { timeout: 30_000 }, () =>
       return { success: true };
     });
     await run();
-    expect(main.execute).toHaveBeenCalledTimes(DELEGATION_LIMITS.launches + 1);
+    expect(main.execute).toHaveBeenCalledTimes(2);
     expect(workerExecutions).toBe(DELEGATION_LIMITS.launches);
     expect(response()).toMatchObject({ success: true });
     expect(main.configureDelegation).toHaveBeenCalledOnce();
     for (const id of ids) expect(await artifact(id)).toMatchObject({ disposition: 'retained' });
   }, (DELEGATION_LIMITS.launches + 1) * 30000);
+
+  it('does not reset the closeout limit when each round launches another worker', async () => {
+    vi.spyOn(closeout, 'waitForArtifactCloseout').mockResolvedValue(undefined);
+    const ids: string[] = [];
+    main.execute.mockReset().mockImplementation(async () => {
+      ids.push(await delegate());
+      return { success: true };
+    });
+    await run();
+    expect(main.execute).toHaveBeenCalledTimes(3);
+    expect(workerExecutions).toBe(3);
+    expect(response()).toMatchObject({ success: false, error: expect.stringContaining('incomplete after 2 rounds') });
+    for (const id of ids) expect(await artifact(id)).toMatchObject({ disposition: 'pending' });
+  });
 
   it('preserves compact retry semantics without consuming another closeout round', async () => {
     main.compactWhenFull = vi.fn(async () => ({ success: true }));
@@ -456,17 +497,17 @@ describe('code-enforced delegated artifact closeout', { timeout: 30_000 }, () =>
   });
 
   it.each(['abort', 'shutdown', 'clear'])('cancels repeated unchanged closeout during backoff on %s', async action => {
-    const hold = holdWait(3);
+    const hold = holdWait();
     const active = run();
-    expect(await enterWait(hold.waiting, active)).toBe(4000);
-    expect(hold.spy.mock.calls.map(([delay]) => delay)).toEqual([1000, 2000, 4000]);
-    expect(main.execute).toHaveBeenCalledTimes(4);
+    expect(await enterWait(hold.waiting, active)).toBe(1000);
+    expect(hold.spy.mock.calls.map(([delay]) => delay)).toEqual([1000]);
+    expect(main.execute).toHaveBeenCalledTimes(2);
     expect(response()).toBeUndefined();
     const threadId = threads.getDefaultThread().id;
     expect(pool.isThreadBusy(threadId)).toBe(true);
     expect((handler as any).activeThreadOperations.get(threadId).messageId).toBe('parent');
     expect(await artifact()).toMatchObject({ disposition: 'pending' });
-    expect(JSON.stringify(socket.send.mock.calls)).toContain('Continuing in 4s; use /abort to stop.');
+    expect(JSON.stringify(socket.send.mock.calls)).toContain('Continuing in 1s; use /abort to stop.');
     if (action === 'abort') {
       await handler.handleMessage(message('queued', 'Synthetic queued request'));
       const confirmation = socket.send.mock.calls.map(([value]: any[]) => value)
@@ -474,7 +515,7 @@ describe('code-enforced delegated artifact closeout', { timeout: 30_000 }, () =>
       expect(confirmation).toBeDefined();
       await handler.handleMessage(message('confirm', `/queue confirm ${confirmation.id}`));
       expect((handler as any).threadQueues.get(threadId)).toHaveLength(1);
-      expect(main.execute).toHaveBeenCalledTimes(4);
+      expect(main.execute).toHaveBeenCalledTimes(2);
       expect(response()).toBeUndefined();
     }
     // The bridge is retired while waiting; it must not admit work between turns.
@@ -482,8 +523,8 @@ describe('code-enforced delegated artifact closeout', { timeout: 30_000 }, () =>
     if (action === 'shutdown') await handler.destroy();
     else await handler.handleMessage(message('cancel', action === 'clear' ? '/clear' : '/abort'));
     await active;
-    expect(hold.spy.mock.calls[2][1]?.aborted).toBe(true);
-    expect(main.execute).toHaveBeenCalledTimes(4);
+    expect(hold.spy.mock.calls[0][1]?.aborted).toBe(true);
+    expect(main.execute).toHaveBeenCalledTimes(2);
     expect(workerExecutions).toBe(1);
     expect(response()).toMatchObject({ success: false });
     expect(await artifact()).toMatchObject({ disposition: 'pending' });

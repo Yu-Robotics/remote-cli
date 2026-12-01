@@ -1,5 +1,5 @@
 import fs from 'fs/promises';
-import { assertAgyWorkerSelectionResettable, detachAgySelection } from '../executor/agy/AgySessionSelection';
+import { detachAgySelection } from '../executor/agy/AgySessionSelection';
 import os from 'os';
 import path from 'path';
 import type { DelegatedWorkerLane } from './DelegatedWorkerSessionStore';
@@ -73,11 +73,8 @@ export async function cleanupDelegatedWorkerLane(lane: DelegatedWorkerLane, home
 export async function clearDelegatedWorkerContext(lane: DelegatedWorkerLane, home?: string): Promise<void> {
   if (!isWorkerLaneExecutorId(lane.executorThreadId)) throw new Error('Invalid delegated worker executor ID');
   const homes = home ? [home] : [...new Set([process.env.HOME, os.homedir()].filter((value): value is string => Boolean(value)))];
-  // AGY-only preflight all roots before unlinking any selection. Shared lane
-  // admission, generation, artifact and exact-exit guards remain the caller's.
-  if (lane.backend === 'agy') for (const candidate of homes) {
-    assertAgyWorkerSelectionResettable(path.join(candidate, '.remote-cli', 'agy-sessions', `${lane.executorThreadId}.json`));
-  }
+  // Live lane admission and exact-exit checks belong to the caller. Old AGY
+  // recovery records are archived alongside the detached selection.
   for (const candidate of homes) {
     const directory = path.join(candidate, '.remote-cli', `${lane.backend}-sessions`);
     const pointer = path.join(directory, `${lane.executorThreadId}.json`);

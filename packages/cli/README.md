@@ -631,8 +631,11 @@ for current Git workers and durable unresolved artifacts from the matching threa
 and workspace generation. No-change, applied, and explicitly
 retained outcomes pass; unread results and unresolved artifacts are separate checks.
 Actionable pending, missing, invalid, or unretained recovery state continues in
-coordinator closeout rounds with capped backoff, without replaying the request or
-attachments. Preserved non-retryable recovery holds end the request with a failure.
+at most two additional coordinator closeout rounds per request from CLI 1.6.306,
+without replaying the request or attachments. New workers and partial progress do
+not reset this limit. Remaining obligations end the request with a failure and are
+preserved for explicit later handling. Preserved non-retryable recovery holds end
+the request with a failure.
 From CLI 1.6.305, unconfirmed worker cleanup that quarantines the delivery workspace ends automatic closeout immediately with a failure and the affected task IDs. No further model rounds or artifact actions are attempted in that request. Files, pending artifacts, recovery evidence, and workspace guards remain intact. Confirm that the workers have stopped, restart the CLI, and inspect `remote-cli delegation storage scan` locally before resolving the remaining artifacts. A restart alone does not prove artifact delivery or authorize deletion.
 Coordinator errors, abort, and shutdown do not start more closeout rounds. This
 does not guarantee functional correctness or replay old tasks. Retained artifacts
@@ -680,6 +683,11 @@ settings intact; archived native transcripts are not erased. The next delegation
 starts fresh, with no automatic retry of the failed task.
 Only the original user can operate the control on its original device. Running
 workers, unconfirmed shutdowns, and stale cards after lane reuse are rejected.
+From CLI 1.6.306, AGY archives stale allocation, checkpoint and native-schedule
+records during clear instead of refusing solely because those records exist.
+Missing observational tool receipts also no longer override a completed ACP turn
+or block its successor. Actual native failures remain failures. Shared reset,
+concurrency, authorization and permanent-history deletion checks remain in place.
 **Context cleared** appears only after CLI acknowledgement; timeouts and failures
 allow explicit retry. An interrupted clear stays non-resumable until a retry
 finishes. From CLI 1.6.138, retrying an old shared-directory lane's clear after a

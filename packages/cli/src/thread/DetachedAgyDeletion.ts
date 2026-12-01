@@ -62,6 +62,7 @@ export async function inspectAgyDeletion(root: string, id: string, allowCurrent 
   await directory(home);
   if (!await directory(sessions)) return [];
   const pointer = path.join(sessions, id + '.json');
+  if (await stat(pointer + '.recovery-records')) throw new Error('AGY archived recovery evidence must be retained before native data erasure.');
   if (await stat(pointer + '.allocation-unconfirmed')) throw new Error(`AGY allocation ownership is unconfirmed. ${agyOwnershipReview}`);
   if (await stat(pointer + '.checkpoint.lock')) throw new Error('AGY checkpoint transition is unconfirmed. Retry deletion after the transition finishes. If it stays blocked, ask the device operator to inspect the checkpoint.');
   const archive = pointer + '.detached-acp';

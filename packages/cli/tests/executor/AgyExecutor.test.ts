@@ -25,6 +25,7 @@ vi.mock('../../src/executor/agy/AgyAcpRuntime', () => ({ AgyAcpRuntime: class {
   async start() {
     if (this.sessionId) return;
     if (fixture.startup) throw new Error('Synthetic ACP startup refusal');
+    this.options.recoverStoredRecords?.();
     this.running = true;
     this.sessionId = this.options.sessionId ?? `synthetic-${++fixture.id}`;
     if (!this.options.sessionId) this.options.beforeAllocation?.();
@@ -175,9 +176,28 @@ describe('AGY ACP-only executor policies', () => {
     expect(last().closed).toBe(false);
     expect(fs.existsSync(pointer())).toBe(true);
   });
-  it('retains allocation uncertainty across executor reconstruction and blocks clear', async () => {
-    fs.writeFileSync(pointer() + '.allocation-unconfirmed', '{}'); executor = make();
-    await expect(executor.execute('retry')).rejects.toThrow('allocation'); await expect(executor.resetContext()).rejects.toThrow('allocation');
+  it.each(['.allocation-unconfirmed', '.checkpoint.lock', '.native-schedules'])('archives %s and permits AGY chat and clear', async suffix => {
+    fs.writeFileSync(pointer() + suffix, 'old recovery evidence'); executor = make();
+    await expect(executor.execute('retry')).resolves.toMatchObject({ success: true });
+    expect(fs.existsSync(pointer() + suffix)).toBe(false);
+    const archive = pointer() + '.recovery-records';
+    const batch = fs.readdirSync(archive)[0];
+    expect(fs.readFileSync(path.join(archive, batch, path.basename(pointer() + suffix)), 'utf8')).toBe('old recovery evidence');
+    await expect(executor.resetContext()).resolves.toBeUndefined();
+    expect(fs.existsSync(archive)).toBe(true);
+    expect(fixture.runtimes).toHaveLength(1);
+  });
+  it.each(['.allocation-unconfirmed', '.checkpoint.lock', '.native-schedules'])('clears %s without starting a native process', async suffix => {
+    fs.writeFileSync(pointer() + suffix, 'old recovery evidence'); executor = make();
+    await expect(executor.resetContext()).resolves.toBeUndefined();
+    expect(fs.existsSync(pointer() + suffix)).toBe(false);
+    expect(fs.existsSync(pointer() + '.recovery-records')).toBe(true);
+    expect(fixture.runtimes).toHaveLength(0);
+  });
+  it.each(['.allocation-unconfirmed', '.checkpoint.lock', '.native-schedules', '.recovery-records'])('retains native history on a destructive delete with %s', async suffix => {
+    fs.writeFileSync(pointer() + suffix, 'retained evidence'); executor = make();
+    await expect(executor.deleteThreadData('synthetic-thread')).rejects.toThrow();
+    expect(fs.readFileSync(pointer() + suffix, 'utf8')).toBe('retained evidence');
     expect(fixture.runtimes).toHaveLength(0);
   });
   it('keeps the pointer and refuses new work until exact reset retirement completes', async () => {

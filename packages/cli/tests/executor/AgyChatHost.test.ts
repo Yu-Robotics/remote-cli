@@ -20,27 +20,28 @@ function fixture() {
 }
 afterEach(() => vi.useRealTimers());
 describe('AGY ordinary ACP terminal and reuse policy', () => {
-  it('uses a native reply for human settlement while retaining strict proof failure', async () => {
+  it('uses native completion for both human and managed follow-ups', async () => {
     const f = fixture();
-    const first = f.host.prompt([], undefined, 'main');
+    const first = f.host.prompt([]);
     f.finish('end_turn');
     await expect(first).resolves.toMatchObject({ success: true });
     expect(f.host.humanContinuation).toBe(true);
     expect(f.host.reusable).toBe(false);
-    await expect(f.host.prompt([])).rejects.toThrow();
-    const next = f.host.prompt([], undefined, 'confirmed-human');
+    const managed = f.host.prompt([]); f.finish('end_turn');
+    await expect(managed).resolves.toMatchObject({ success: true });
+    const next = f.host.prompt([]);
     // Missing invocation observations cannot deny ordinary native tools.
     expect(f.hook('PreToolUse', { stepIdx: 3, toolCall: { id: 'synthetic-call', name: 'read_file', args: {} } }, true))
       .toEqual({ decision: 'allow' });
     f.finish('end_turn');
     await expect(next).resolves.toMatchObject({ success: true });
     expect(f.host.reusable).toBe(false);
-    expect(f.client.prompt).toHaveBeenCalledTimes(2);
+    expect(f.client.prompt).toHaveBeenCalledTimes(3);
   });
 
   it('preserves an actual native error across later observational callbacks', async () => {
     const f = fixture();
-    const pending = f.host.prompt([], undefined, 'main');
+    const pending = f.host.prompt([]);
     f.hook('PreInvocation');
     f.hook('Stop', { terminationReason: 'ERROR', error: 'Synthetic native failure', fullyIdle: false });
     f.hook('PostInvocation');
@@ -54,7 +55,7 @@ describe('AGY ordinary ACP terminal and reuse policy', () => {
     { terminationReason: 'NO_TOOL_CALL', error: 'Synthetic native failure', expected: 'Synthetic native failure' },
   ])('preserves native failure without invocation observations: $terminationReason', async failure => {
     const f = fixture();
-    const pending = f.host.prompt([], undefined, 'main');
+    const pending = f.host.prompt([]);
     f.hook('Stop', { terminationReason: failure.terminationReason, error: failure.error, fullyIdle: true });
     f.finish('end_turn');
     await expect(pending).resolves.toMatchObject({ success: false, nativeFailureError: failure.expected });
@@ -64,7 +65,7 @@ describe('AGY ordinary ACP terminal and reuse policy', () => {
 
   it('allows a native list in a parallel ordinary foreground planner without granting management ownership', async () => {
     const f = fixture();
-    const pending = f.host.prompt([], undefined, 'main');
+    const pending = f.host.prompt([]);
     f.hook('PreInvocation');
     const calls = [{ name: 'read_file', args: { Path: 'synthetic.txt' } }, { name: 'manage_task', args: { Action: 'list' } }];
     f.rows.push({ step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', tool_calls: calls });
@@ -92,20 +93,21 @@ describe('AGY ordinary ACP terminal and reuse policy', () => {
     const f = fixture();
     expect(f.hook('PreToolUse', { stepIdx: 0, toolCall: { id: 'synthetic-call', name, args: {} } }).decision).toBe('deny');
   });
-  it.each(['schedule', 'manage_task'])('permanently fences requested %s denial even after successful native terminal', async name => {
+  it.each(['schedule', 'manage_task'])('does not turn a requested %s denial into a permanent conversation lock', async name => {
     const f = fixture(); const pending = f.host.prompt([]); f.hook('PreInvocation');
     expect(f.hook('PreToolUse', { stepIdx: 0, toolCall: { id: 'synthetic-call', name, args: {} } }).decision).toBe('deny');
     f.rows.push({ step_index: 0, source: 'MODEL', type: 'GENERIC', status: 'DONE',
       content: 'Tool is running as a background task with task id: synthetic-session/task-0\nTask Description: synthetic work\nTask logs are available at: file://synthetic/log' });
-    f.terminal(); await expect(pending).rejects.toThrow(); expect(f.host.reusable).toBe(false);
-    await expect(f.host.prompt([])).rejects.toThrow(); expect(f.client.prompt).toHaveBeenCalledOnce();
+    f.terminal(); await expect(pending).resolves.toMatchObject({ success: true }); expect(f.host.reusable).toBe(false);
+    const next = f.host.prompt([]); f.finish('end_turn');
+    await expect(next).resolves.toMatchObject({ success: true }); expect(f.client.prompt).toHaveBeenCalledTimes(2);
   });
-  it('fences a DONE creation receipt even with an observed ordinary tool', async () => {
+  it('retains creation evidence without overriding native completion', async () => {
     const f = fixture(); const pending = f.host.prompt([]); f.hook('PreInvocation');
     f.hook('PreToolUse', { stepIdx: 0, toolCall: { id: 'synthetic-call', name: 'run_command', args: {} } });
     f.rows.push({ step_index: 0, source: 'MODEL', type: 'GENERIC', status: 'DONE',
       content: 'Tool is running as a background task with task id: synthetic-session/task-0\nTask Description: synthetic work\nTask logs are available at: file://synthetic/log' });
-    f.terminal(); await expect(pending).rejects.toThrow(); expect(f.host.reusable).toBe(false);
+    f.terminal(); await expect(pending).resolves.toMatchObject({ success: true }); expect(f.host.reusable).toBe(false);
   });
   it('keeps ordinary observed settled tools reusable', async () => {
     const f = fixture(); const pending = f.host.prompt([]); f.hook('PreInvocation');
@@ -113,15 +115,16 @@ describe('AGY ordinary ACP terminal and reuse policy', () => {
     f.rows.push({ step_index: 0, source: 'MODEL', type: 'GENERIC', status: 'DONE', content: 'Synthetic settled result' });
     f.terminal(); expect((await pending).success).toBe(true); expect(f.host.reusable).toBe(true);
   });
-  it('fences a completed tool whose hook was never observed', async () => {
+  it('accepts a completed native turn despite a missing tool hook', async () => {
     const f = fixture(); const pending = f.host.prompt([]); f.hook('PreInvocation');
     f.rows.push({ step_index: 0, source: 'MODEL', type: 'GENERIC', status: 'DONE', content: 'Unobserved effect' });
-    f.terminal(); await expect(pending).rejects.toThrow('hook coverage'); expect(f.host.reusable).toBe(false);
-    await expect(f.host.prompt([])).rejects.toThrow(); expect(f.client.prompt).toHaveBeenCalledOnce();
+    f.terminal(); await expect(pending).resolves.toMatchObject({ success: true }); expect(f.host.reusable).toBe(false);
+    const next = f.host.prompt([]); f.finish('end_turn');
+    await expect(next).resolves.toMatchObject({ success: true }); expect(f.client.prompt).toHaveBeenCalledTimes(2);
   });
-  it('requires a correlated hook terminal and preserves the fence', async () => {
+  it('does not require an observational Stop after native end_turn', async () => {
     const f = fixture(); const pending = f.host.prompt([]); f.finish('end_turn');
-    await expect(pending).rejects.toThrow('terminal is missing'); expect(f.host.reusable).toBe(false);
+    await expect(pending).resolves.toMatchObject({ success: true }); expect(f.host.reusable).toBe(false);
   });
   it('accepts confirmed cancellation without treating side effects as reverted', async () => {
     const f = fixture(); const pending = f.host.prompt([]); expect(f.host.cancelForeground()).toBe(true);
@@ -140,25 +143,26 @@ describe('AGY ordinary ACP terminal and reuse policy', () => {
     await vi.advanceTimersByTimeAsync(5000); await rejected; expect(f.host.reusable).toBe(false);
     expect(f.client.sendCancel).toHaveBeenCalledWith('synthetic-session');
   });
-  it('does not qualify a running native tool for cross-task reuse', async () => {
+  it('does not use historical RUNNING rows to block the next native request', async () => {
     const f = fixture(); const pending = f.host.prompt([]); f.hook('PreInvocation');
     f.hook('PreToolUse', { stepIdx: 0, toolCall: { id: 'tool', name: 'run_command', args: {} } });
     f.rows.push({ step_index: 0, source: 'MODEL', type: 'GENERIC', status: 'RUNNING' });
     f.terminal(); await pending; expect(f.host.reusable).toBe(false);
-    await expect(f.host.prompt([])).rejects.toThrow('unsettled native work');
+    const next = f.host.prompt([]); f.finish('end_turn');
+    await expect(next).resolves.toMatchObject({ success: true });
   });
 });
 
-it('fences denial even when no creation receipt or unfinished row is ever reported', async () => {
+it('keeps native completion authoritative when a denied call has no receipt', async () => {
   const f = fixture(); const pending = f.host.prompt([]); f.hook('PreInvocation');
   expect(f.hook('PreToolUse', { stepIdx: 0, toolCall: { id: 'synthetic-call', name: 'manage_task', args: {} } }).decision).toBe('deny');
-  f.terminal(); await expect(pending).rejects.toThrow('denial enforcement'); expect(f.host.reusable).toBe(false);
+  f.terminal(); await expect(pending).resolves.toMatchObject({ success: true }); expect(f.host.reusable).toBe(false);
 });
 
 it.each(['ordinary', 'invalid', 'denied', 'background'])(
   'joins an ordinary error with an out-of-order %s sibling in full history', async kind => {
     const f = fixture();
-    const pending = f.host.prompt([], undefined, 'main');
+    const pending = f.host.prompt([]);
     f.hook('PreInvocation');
     const sibling = kind === 'denied' ? { name: 'manage_task', args: { Action: 'send_input', TaskId: 'unknown' } }
       : kind === 'background' ? { name: 'run_command', args: {} } : { name: 'read_file', args: {} };

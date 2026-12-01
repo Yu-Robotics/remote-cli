@@ -47,7 +47,7 @@ import type { ExecutorConfig } from '../types/config';
 import { backendKeyOf } from '../types/config';
 import { v4 as uuidv4 } from 'uuid';
 import { isZCodeAvailable } from '../executor/zcode/ZCodeCommand';
-import { DelegationManager, workspacesOverlap, type DelegationScope, type DelegatedTaskResult } from '../delegation/DelegationManager';
+import { DELEGATION_LIMITS, DelegationManager, workspacesOverlap, type DelegationScope, type DelegatedTaskResult } from '../delegation/DelegationManager';
 import { ArtifactCloseoutContinuation, waitForArtifactCloseout } from '../delegation/ArtifactCloseoutContinuation';
 import { DelegationBridge } from '../delegation/DelegationBridge';
 import { DelegatedWorkerSessionStore } from '../delegation/DelegatedWorkerSessionStore';
@@ -3359,6 +3359,12 @@ You can also use natural language commands to control Claude Code CLI.`,
             + 'Automatic closeout retries have stopped. Files and unresolved artifact obligations are preserved. '
             + 'Confirm the workers have stopped, then restart the CLI and inspect remote-cli delegation storage scan locally.');
         }
+        if (unresolved.length && closeoutRounds >= DELEGATION_LIMITS.closeoutRounds) {
+          const detail = unresolved.map(issue => `- ${issue.taskId} (${issue.backend}): ${issue.status}`).join('\n');
+          return complete(false, `Worker artifact closeout is incomplete after ${closeoutRounds} rounds.\n${detail}\n`
+            + 'Automatic closeout retries have stopped. Files and unresolved artifact obligations are preserved. '
+            + 'Use remote_cli_integrate for available artifacts; unavailable records require local inspection with remote-cli delegation storage scan.');
+        }
         const delayMs = closeoutContinuation.nextDelay(unresolved.filter(issue => issue.status !== 'manual-recovery'));
         if (delayMs) {
           showState('Waiting to recheck worker artifacts');
@@ -3397,8 +3403,8 @@ You can also use natural language commands to control Claude Code CLI.`,
             + 'Verified output-commit ancestry also counts as delivery. Inspect any unresolved failed or recovery-bearing artifact before choosing a disposition. '
             + 'A prose claim of completion is not a disposition. Do not delete artifacts, reset files, or launch replacement workers merely to satisfy this check. '
             + 'Do not repeat the original request or attachments. If safe resolution is impossible, report what remains unresolved. '
-            + `This is closeout round ${closeoutRounds} in the same request. The existing worker-launch and tool-call limits still apply; `
-            + 'new workers do not reset them. Unresolved obligations remain active until verified resolution or cancellation.\n\n'
+            + `This is closeout round ${closeoutRounds} of ${DELEGATION_LIMITS.closeoutRounds} in the same request. The existing worker-launch and tool-call limits still apply; `
+            + 'new workers do not reset these budgets or the closeout limit. Unresolved obligations are preserved when the limit is reached.\n\n'
             + JSON.stringify(unresolved);
         }
         options = { ...executeOptions, attachments: undefined };

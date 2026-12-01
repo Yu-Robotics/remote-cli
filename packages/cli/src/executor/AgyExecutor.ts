@@ -1,6 +1,6 @@
 import { AgyHostScheduleUnavailable, AgyManualResumeScheduleSkip } from '../scheduling/types';
 import { AgyAcpRuntime } from './agy/AgyAcpRuntime';
-import { agyHostScheduleHistory, agyOwnershipReview, agySavedSelectionDeletion, assertAgySelectionResettable, detachAgySelection } from './agy/AgySessionSelection';
+import { agyHostScheduleHistory, agyOwnershipReview, agySavedSelectionDeletion, archiveAgyRecoveryRecords, detachAgySelection } from './agy/AgySessionSelection';
 import { createHash, randomUUID } from 'crypto';
 import { isDeepStrictEqual } from 'util';
 import type { AgyCommandCheckpoint } from './agy/AgyCommandTasks';
@@ -180,11 +180,7 @@ export class AgyExecutor implements IExecutor {
       if (typeof pointer.id !== 'string' || !/^[a-zA-Z0-9_-]{1,128}$/.test(pointer.id)) throw new Error('Saved AGY identity is invalid; retained state was not changed.');
       this.conversationId = pointer.id; this.legacy = pointer.transport !== 'acp'; this.acpLeaseUnconfirmed = !this.legacy;
     }
-    if (fs.existsSync(this.sessionFilePath + '.native-schedules')) {
-      const owner = JSON.parse(fs.readFileSync(this.sessionFilePath + '.native-schedules', 'utf8'));
-      if (!this.conversationId || typeof owner.sessionId !== 'string' || typeof owner.hostId !== 'string' || typeof owner.retired !== 'boolean') throw new Error('AGY schedule ownership journal is unreadable; admission is blocked.');
-      this.scheduleOwner = owner;
-    }
+    // Persisted recovery records describe old hosts; only this runtime can own live schedules.
     if (this.delegationWorker && fs.existsSync(this.sessionFilePath + '.worker-policy')) {
       this.workerProof = this.readWorkerProof();
     }
@@ -197,7 +193,6 @@ export class AgyExecutor implements IExecutor {
     if (file === this.sessionFilePath) this.ownedPointer = fs.lstatSync(file, { bigint: true });
   }
   private hostSelection(id: string) {
-    assertAgySelectionResettable(this.sessionFilePath);
     const stat = fs.lstatSync(this.sessionFilePath);
     if (!stat.isFile() || stat.nlink !== 1 || stat.size > 65536) throw new Error('Unsafe AGY selection.');
     const pointer = JSON.parse(fs.readFileSync(this.sessionFilePath, 'utf8'));
@@ -365,7 +360,7 @@ export class AgyExecutor implements IExecutor {
   }
   private assertHostScheduleOwner(id: string, allowTransitioning = false): void {
     if (!id || id !== this.conversationId || this.isDestroyed || this.shutdownUncertain || (!allowTransitioning && this.transitioning)
-      || this.delegationWorker || this.legacy || this.allocationUnconfirmed || this.scheduleOwner) {
+      || this.delegationWorker || this.legacy || this.scheduleOwner) {
       throw new Error('The original AGY scheduled conversation is unavailable.');
     }
   }
@@ -405,6 +400,8 @@ export class AgyExecutor implements IExecutor {
     if (this.acp?.hasJobs || this.scheduleOwner) throw new Error('AGY native notifications remain owned and unconfirmed. Settings and transport changes are unavailable; inspect /schedule list.');
   }
   private assertScheduleResettable(allowOwnedRetirement = false, detachSelection = false): void {
+    if (fs.existsSync(this.sessionFilePath + '.recovery-records')) throw new Error('Archived AGY recovery records must be retained before native data erasure.');
+    if (!this.scheduleOwner && fs.existsSync(this.sessionFilePath + '.native-schedules')) throw new Error('Saved AGY schedule ownership must be verified before native data erasure.');
     if (this.allocationUnconfirmed || fs.existsSync(this.sessionFilePath + '.allocation-unconfirmed')) throw new Error(`AGY allocation ownership is unconfirmed. ${agyOwnershipReview}`);
     if (fs.existsSync(this.sessionFilePath + '.checkpoint.lock')) throw new Error('AGY checkpoint transition is unconfirmed. Retry after it finishes. If it stays blocked, ask the device operator to inspect the checkpoint.');
     if (this.acpLeaseUnconfirmed && !this.acp && !detachSelection) {
@@ -508,7 +505,6 @@ export class AgyExecutor implements IExecutor {
   private async runtime(legacyNativeScheduling = false, manual?: { selection: ReturnType<AgyExecutor['manualSelection']>; history: string; source: AgyHumanConfirmation }, recoverPinned = false): Promise<AgyAcpRuntime> {
     if (this.acp) return this.acp;
     this.applyPendingDelegationConnection();
-    if (this.allocationUnconfirmed) throw new Error('AGY allocation reply was lost. Native ownership is unconfirmed; do not retry this worker or conversation automatically.');
     if (this.isDestroyed || this.shutdownUncertain) throw new Error('AGY executor is closed or its process exit is unconfirmed.');
     if (!this.threadId || !this.agyHome) throw new Error('AGY ACP requires a thread-scoped HOME. Select a thread before chatting.');
     if (this.legacy) throw new Error(this.delegationWorker
@@ -604,6 +600,10 @@ export class AgyExecutor implements IExecutor {
     let firstManualPrompt = !!manual;
     this.acp = new AgyAcpRuntime({ command: this.agyCommand, home: this.agyHome, cwd: this.currentWorkingDirectory,
       threadId: this.threadId, env,
+      recoverStoredRecords: () => {
+        archiveAgyRecoveryRecords(this.sessionFilePath);
+        this.allocationUnconfirmed = false;
+      },
       model: this.model ?? (original && !this.delegationWorker ? this.nativeDefaultModel(this.hostSelection(original)) : undefined),
       effort: this.effort, autoApprove: this.autoApprove,
       sessionId: original ?? undefined, worker: this.delegationWorker,
@@ -1055,7 +1055,7 @@ export class AgyExecutor implements IExecutor {
         }
         if (!runtime.running && !this.delegationWorker) {
           this.acp = undefined;
-          if (this.conversationId && !this.delegationWorker && !this.allocationUnconfirmed) this.awaitingManualRecovery = true;
+          if (this.conversationId && !this.delegationWorker) this.awaitingManualRecovery = true;
         }
         throw error;
       }
@@ -1119,12 +1119,14 @@ export class AgyExecutor implements IExecutor {
     await this.resetContext(); this.currentWorkingDirectory = resolved;
   }
   async resetContext(): Promise<void> {
-    if (this.allocationUnconfirmed) throw new Error('AGY allocation ownership is unconfirmed; use a new thread and retain this evidence.');
     if (this.isBusy()) throw new Error('Cannot clear AGY while work, native notifications or process retirement is pending.');
-    const detach = !this.acp && !!this.conversationId && !this.scheduleOwner;
-    this.assertScheduleResettable(true, detach); this.transitioning = true;
+    if (this.acp?.running && !this.acp.canRetireForContextReset) throw new Error('Cannot clear AGY while native notifications or task mutations are active.');
+    this.transitioning = true;
     try {
-      if (this.acp) { await this.acp.close(); this.assertScheduleResettable(); this.acp = undefined; }
+      if (this.acp) { await this.acp.close(); this.acp = undefined; }
+      archiveAgyRecoveryRecords(this.sessionFilePath);
+      this.allocationUnconfirmed = false;
+      this.scheduleOwner = undefined;
       this.applyPendingDelegationConnection();
       if (this.acpLeaseUnconfirmed && !this.legacy) {
         if (!detachAgySelection(this.sessionFilePath)) throw new Error('AGY selection changed; clear was refused.');
@@ -1135,7 +1137,6 @@ export class AgyExecutor implements IExecutor {
       this.unpromptedReconnect = undefined;
       this.pendingContextSeed = null; this.workerProof = undefined;
       fs.rmSync(this.sessionFilePath + '.worker-policy', { force: true });
-      if (this.scheduleOwner?.retired) { fs.rmSync(this.sessionFilePath + '.native-schedules', { force: true }); this.scheduleOwner = undefined; }
     } finally { this.transitioning = false; }
   }
   async stopForContextReset(): Promise<void> {

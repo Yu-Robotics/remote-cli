@@ -33,6 +33,7 @@ vi.mock('../../src/executor/agy/AgyAcpRuntime', () => ({ AgyAcpRuntime: class {
   constructor(public options: any) { state.clients.push(this); }
   async start() {
     if (this.started) return; this.started = true;
+    this.options.recoverStoredRecords?.();
     if (this.options.sessionId) { this.options.claimWorkerLoad?.(); this.options.verifyWorkerLoad?.(); }
     else this.options.beforeAllocation?.();
     this.running = true;
@@ -50,6 +51,7 @@ vi.mock('../../src/executor/agy/AgyAcpRuntime', () => ({ AgyAcpRuntime: class {
     this.options.settledPrompt?.(true); return { success: true, output: 'Synthetic terminal' };
   }
   async close() { if (this.closed) return; if (!state.group) throw new Error('Unconfirmed group'); if (this.running) this.options.workerClosed?.(state.closedPrefix, !!state.closedPrefix); this.running = false; this.closed = true; this.options.ownedSessionClosed(this.options.sessionId ?? state.id); }
+  get canRetireForContextReset() { return true; }
   async waitForManagedProcessGroupExit() { if (!state.group) throw new Error('Unconfirmed group'); }
 } }));
 const lane = 'delegate-lane-33333333-3333-4333-8333-333333333333';
@@ -229,12 +231,15 @@ describe('ACP worker creation receipts before dispatch', () => {
     observe(); await expect(executor.execute('unsafe')).rejects.toThrow('receipt');
     expect(targets).toEqual([]); expect(failures).toHaveBeenCalledOnce(); expect(state.clients[0].prompts).toEqual([]);
   });
-  it('keeps ambiguous allocation evidence across restart without retrying or clearing', async () => {
+  it('archives ambiguous allocation evidence across restart and allows explicit clear', async () => {
     observe(); state.lostReply = true;
     await expect(executor.execute('uncertain')).rejects.toThrow('lost'); expect(failures).toHaveBeenCalledOnce();
     expect(fs.existsSync(pointer() + '.allocation-unconfirmed')).toBe(true); await executor.destroy();
-    executor = make(); await expect(executor.execute('retry')).rejects.toThrow('allocation');
-    await expect(executor.resetContext()).rejects.toThrow('allocation'); expect(state.clients).toHaveLength(1);
+    executor = make(); await expect(executor.execute('retry')).rejects.toThrow('lost allocation reply');
+    await expect(executor.resetContext()).resolves.toBeUndefined();
+    expect(state.clients).toHaveLength(2);
+    expect(fs.existsSync(pointer() + '.allocation-unconfirmed')).toBe(false);
+    expect(fs.readdirSync(pointer() + '.recovery-records')).toHaveLength(2);
   });
   it('preserves native receipt failures independently of exact process-group exit', async () => {
     observe(async () => { throw new Error('Synthetic persistence failure'); });

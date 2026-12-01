@@ -10,7 +10,7 @@ import {
   THREAD_NAME_REGEX,
 } from './types';
 import type { BackendKey } from '../types/config';
-import { assertAgySelectionResettable, detachAgySelection } from '../executor/agy/AgySessionSelection';
+import { detachAgySelection } from '../executor/agy/AgySessionSelection';
 import { ThreadContextReset } from './ThreadContextReset';
 import { auxiliaryFiles, collectDetachedDeletion, inspectAgyDeletion, observeDetachedDeletion, threadUuid, type DetachedDeletion } from './DetachedAgyDeletion';
 import { DamagedCatalog, readCatalog, UnreadableCatalog, withCatalogLock, writeCatalog } from '../config/CatalogFile';
@@ -328,7 +328,7 @@ export class ThreadManager {
     for (const root of roots) {
       for (const backend of namespaces) {
         const pointer = path.join(root, `${backend}-sessions`, `${threadId}.json`);
-        if (backend === 'agy') { assertAgySelectionResettable(pointer); agyPointers.add(pointer); }
+        if (backend === 'agy') agyPointers.add(pointer);
         try {
           const stat = await fs.lstat(pointer);
           if (!stat.isFile() && !stat.isSymbolicLink()) throw new Error(`Session binding is not a file: ${pointer}`);
