@@ -94,7 +94,9 @@ describe('ACP worker creation receipts before dispatch', () => {
     observe(); await expect(executor.execute('refuse alias')).rejects.toThrow('Native path is redirected');
     expect(state.captureError).toBe('Native path is redirected');
     expect(targets).toEqual([]); expect(failures).toHaveBeenCalledOnce(); expect(state.clients[0].prompts).toEqual([]);
-    await executor.destroy(); await expect(executor.waitForManagedProcessGroupExit()).rejects.toThrow('unconfirmed');
+    await executor.destroy(); await expect(executor.waitForManagedProcessGroupExit()).resolves.toBeUndefined();
+    expect(fs.existsSync(pointer())).toBe(true);
+    expect(targets).toEqual([]);
   });
 
   it.runIf(process.platform === 'win32')('reproduces the Windows noncanonical drive spelling refusal without weakening receipt checks', async () => {
@@ -234,11 +236,18 @@ describe('ACP worker creation receipts before dispatch', () => {
     executor = make(); await expect(executor.execute('retry')).rejects.toThrow('allocation');
     await expect(executor.resetContext()).rejects.toThrow('allocation'); expect(state.clients).toHaveLength(1);
   });
-  it('preserves native receipt failures and refuses process-group disposal proof', async () => {
+  it('preserves native receipt failures independently of exact process-group exit', async () => {
     observe(async () => { throw new Error('Synthetic persistence failure'); });
-    await expect(executor.execute('task')).rejects.toThrow('receipt'); await executor.destroy();
-    await expect(executor.waitForManagedProcessGroupExit()).rejects.toThrow('unconfirmed');
+    await expect(executor.execute('task')).rejects.toThrow('receipt');
+    state.group = false;
+    await expect(executor.waitForManagedProcessGroupExit()).rejects.toThrow('Unconfirmed group');
+    await expect(executor.destroy()).rejects.toThrow('Unconfirmed group');
+    state.group = true;
+    await executor.destroy();
+    await expect(executor.waitForManagedProcessGroupExit()).resolves.toBeUndefined();
     expect(failures).toHaveBeenCalledOnce(); expect(fs.existsSync(pointer())).toBe(true);
+    expect(state.clients[0].prompts).toEqual([]);
+    expect(targets).toEqual([]);
   });
   it('retains group uncertainty and refuses a replacement worker after unconfirmed close', async () => {
     observe(); await executor.execute('task'); state.group = false;
