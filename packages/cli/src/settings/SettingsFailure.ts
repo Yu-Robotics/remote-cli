@@ -1,3 +1,4 @@
+import { canonicalAgySettingsFailure } from '../executor/agy/AgySessionSettings';
 import type { SettingsBackend } from '../types/Settings';
 
 /**
@@ -46,6 +47,8 @@ const AGY_GENERIC = 'AGY did not confirm the setting, so its outcome is unknown.
 /** Map a backend failure to a fixed, bounded reason, or undefined when it is not recognized. */
 export function knownSettingsFailure(backend: SettingsBackend, message: unknown): string | undefined {
   if (backend !== 'agy' || typeof message !== 'string') return undefined;
+  const diagnostic = canonicalAgySettingsFailure(message);
+  if (diagnostic) return diagnostic;
   if (message.startsWith(AGY_OWNERSHIP_PREFIX)) return AGY_OWNERSHIP_REASON;
   return AGY_FAILURE_RULES.find(rule => rule.message === message)?.reason;
 }

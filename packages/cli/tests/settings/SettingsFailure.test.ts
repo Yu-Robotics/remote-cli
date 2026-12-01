@@ -1,3 +1,5 @@
+import { AgyAcpStartupError } from '../../src/executor/agy/AgyAcpDiagnostics';
+import { agyNativeSettingsError, AgySessionSettingsError } from '../../src/executor/agy/AgySessionSettings';
 import fs from 'fs';
 import path from 'path';
 import { describe, expect, it, vi } from 'vitest';
@@ -163,4 +165,34 @@ describe('precise, privacy-safe AGY failure reasons', () => {
     expect(fs.readFileSync(path.join(__dirname, '..', '..', 'src/executor/AgyExecutor.ts'), 'utf8'))
       .toContain('AGY allocation ownership is unconfirmed.');
   });
+});
+
+
+it.each(['direct', 'startup', 'cleanup'])('preserves canonical native model diagnostics through the %s settings card boundary', async layer => {
+  const f = fixture();
+  const native = Object.assign(new Error('PRIVATE'), { code: -32602, rpcMessage: 'Unknown model ID: PRIVATE', data: 'PRIVATE' });
+  const direct = agyNativeSettingsError('model', native);
+  const startup = new AgyAcpStartupError('session-settings', direct);
+  const error = layer === 'direct' ? direct : layer === 'startup' ? startup
+    : new AgyAcpStartupError('startup', startup, new Error('ACP initial session setup timed out.'));
+  const menu = await f.service.open('model', 'thread-a', 'owner-a');
+  vi.mocked(f.dependencies.preference).mockRejectedValueOnce(error);
+  const result = await f.service.action(f.action(menu));
+  expect(result).toMatchObject({ success: false, invalidated: true, error: error.message });
+  expect(result.error).toContain('reason=unknown-model, rpc=-32602');
+  expect(result.error).not.toContain('PRIVATE');
+  expect(settingsFailureReason('agy', error.message)).toBe(error.message);
+  for (const malformed of [error.message + ' PRIVATE', error.message.replace('-32602', '-99999'),
+    error.message.replace('reason=unknown-model', 'reason=PRIVATE'), 'PRIVATE' + error.message, error.message.repeat(20)]) {
+    expect(knownSettingsFailure('agy', malformed)).toBeUndefined();
+  }
+  expect(knownSettingsFailure('codex', error.message)).toBeUndefined();
+});
+it.each(['model', 'thought_level', 'mode'] as const)('keeps non-model-removal explanations for %s exact and bounded', setting => {
+  for (const reason of ['missing-control', 'invalid-effort', 'native-rejection', 'authentication-required', 'timeout', 'confirmation-mismatch', 'unknown'] as const) {
+    const error = new AgySessionSettingsError(setting, reason);
+    expect(settingsFailureReason('agy', error.message)).toBe(error.message);
+    expect(error.message).not.toContain('explicitly reported');
+    expect(error.message.length).toBeLessThan(1024);
+  }
 });

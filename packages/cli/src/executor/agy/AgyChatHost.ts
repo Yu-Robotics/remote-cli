@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'crypto';
 import { isDeepStrictEqual } from 'util';
-import type { AcpTransport } from '../acp/AcpClient';
+import { AcpResponseError, type AcpTransport } from '../acp/AcpClient';
 import type { AcpContentBlock } from '../acp/AcpTypes';
 import type { AgyCommandTasks } from './AgyCommandTasks';
 import { AgySessionSchedules, type HookPayload } from '../../scheduling/agy/AgySessionSchedules';
@@ -65,8 +65,8 @@ export function restoreAgyToolErrors(records: TranscriptRecord[], digest: string
   return errors;
 }
 
-/** Ordinary ACP chat with scheduling permanently unavailable. The hook terminal
- * remains authoritative. This host never supplies original schedule admission. */
+/** ACP chat with separate native foreground settlement and strict history auditing.
+ * This host never supplies original native schedule admission. */
 export class AgyChatHost {
   private records: TranscriptRecord[] = [];
   private turnStart?: number;
@@ -87,7 +87,7 @@ export class AgyChatHost {
   private invocationStart?: number;
   private admittedMutation = false;
   // Same-process human admission never grants management, worker or checkpoint
-  // authority. Only the current foreground's paired hook and ACP terminals set it.
+  // authority. Native replies settle a request; hook evidence only qualifies reuse.
   private ordinaryMain = false;
   private policyFailure?: string;
   private idleStop = false;
@@ -96,14 +96,20 @@ export class AgyChatHost {
   // A human-only terminal is local to this host and its unchanged native history.
   private humanHistory?: { count: number; digest: string };
   private settledHumanTurn = false;
-  get humanContinuation(): boolean { return this.settledHumanTurn && !this.blocked && !this.active; }
+  private ordinarySession = false;
+  private nativePending = false;
+  get humanContinuation(): boolean { return this.settledHumanTurn && !this.blocked && !this.active && !this.nativePending; }
+  get requestPending(): boolean { return this.nativePending; }
+  get ordinaryRequestPending(): boolean { return this.nativePending && this.ordinaryMain; }
+  /** Observational evidence limits automation, never authenticates a human message. */
+  restrictAutomation(reason: string): void { this.policyFailure ??= reason; }
 
   private restrictReuse(reason: string): void {
-    if (this.ordinaryMain && this.active) this.policyFailure ??= reason;
+    if (this.mainHost || this.ordinarySession) this.restrictAutomation(reason);
     else this.fence(reason);
   }
 
-  get reusable(): boolean { return !this.policyFailure && !this.blocked && this.pendingDenialStep === undefined && !this.records.some(row =>
+  get reusable(): boolean { return !this.policyFailure && !this.monitor.status.blocked && !this.blocked && this.pendingDenialStep === undefined && !this.records.some(row =>
     creationReceipt(row, this.sessionId, row.step_index) || nativeWake(row)
     || row.type === 'GENERIC' && row.status !== 'DONE' && !this.managementDenials.has(row.step_index)
       && !this.toolErrors.has(row.step_index)); }
@@ -130,10 +136,13 @@ export class AgyChatHost {
       timezone: Intl.DateTimeFormat().resolvedOptions().timeZone, isCurrent: () => !this.failure,
       manage: async () => { throw new Error('Native scheduling is unavailable on this ACP chat host.'); } });
   }
-  get blocked(): string | undefined { return this.failure ?? this.monitor.status.blocked; }
+  get blocked(): string | undefined { return this.failure ?? (this.mainHost || this.ordinarySession ? undefined : this.monitor.status.blocked); }
   fence(reason: string): void { this.failure ??= reason; }
   accept(event: string, payload: HookPayload, records: TranscriptRecord[], allowForegroundManagement = false,
     commands?: AgyCommandTasks, fullHistory = records, ordinaryForeground = allowForegroundManagement) {
+    if (payload.conversationId !== this.sessionId || payload.cwd !== this.cwd || payload.hookEventName !== event) {
+      this.fence('AGY hook session or working directory changed.');
+    }
     this.records = records;
     if (this.humanHistory) {
       const prefix = fullHistory.slice(0, this.humanHistory.count);
@@ -141,9 +150,13 @@ export class AgyChatHost {
         this.fence('AGY foreground history changed after its confirmed terminal.');
       }
     }
-    this.settledHumanTurn = false;
     this.idleStop = this.active && event === 'Stop' && payload.fullyIdle === true && payload.continuationActive === false;
-    if (this.nativeErrorStop !== undefined) this.nativeErrorStop = null;
+    if (this.ordinaryMain) {
+      const nativeError = typeof payload.error === 'string' && payload.error.trim() ? payload.error : undefined;
+      if (this.active && event === 'Stop' && (payload.terminationReason === 'ERROR' || nativeError)) {
+        this.nativeErrorStop ??= nativeError ?? 'AGY native turn failed without an error description.';
+      }
+    } else if (this.nativeErrorStop !== undefined) this.nativeErrorStop = null;
     else if (event === 'Stop') this.nativeErrorStop = this.idleStop && this.invocationStart !== undefined
       && payload.terminationReason === 'ERROR' && typeof payload.error === 'string' && payload.error.trim() ? payload.error : null;
     if (this.checkingLoadedHistory) {
@@ -162,19 +175,33 @@ export class AgyChatHost {
       this.restrictReuse('AGY tool hook coverage is incomplete; this conversation is not reusable.');
     }
     if (event === 'Stop' && this.active && this.ordinaryMain && (payload.continuationActive === true
-      || payload.fullyIdle === false && !commands?.outstandingCount)) this.fence('AGY native foreground still has active work.');
+      || payload.fullyIdle === false && !commands?.outstandingCount)) this.restrictReuse('AGY native foreground still has active work.');
     const start = this.turnStart ?? Infinity;
     if (event === 'Stop' && this.active && records.some(row => row.step_index >= start
       && this.toolErrors.has(row.step_index))) {
       const last = records.at(-1);
       const settled = payload.fullyIdle === true || payload.fullyIdle === false && !!commands?.outstandingCount;
-      if (payload.continuationActive !== false || !settled) this.fence(foregroundFailure);
+      if (payload.continuationActive !== false || !settled) this.restrictReuse(foregroundFailure);
       else if (last?.type !== 'PLANNER_RESPONSE' || last.source !== 'MODEL' || last.status !== 'DONE'
         || last.tool_calls?.length) this.restrictReuse(foregroundFailure);
     }
     if (records.some(nativeWake)) this.restrictReuse('Unexpected native reminders were observed; this conversation is not reusable.');
     if (records.some(row => creationReceipt(row, this.sessionId, row.step_index))) this.restrictReuse('AGY background-task creation was observed; explicit clear is required before reuse.');
-    const decision = this.monitor.accept(event, payload, records);
+    let decision = this.monitor.accept(event, payload, records);
+    if (this.ordinaryMain && this.active && !this.failure) {
+      if (this.monitor.status.blocked) this.restrictAutomation(this.monitor.status.blocked);
+      // Scheduling's transcript reconstruction is observational on a human turn.
+      // Native management still passes the ownership gates below.
+      if (event === 'PreInvocation') decision = {};
+      if (event === 'PreToolUse') {
+        const call = payload.toolCall as { name?: unknown; id?: unknown } | undefined;
+        if (typeof call?.name === 'string' && typeof call.id === 'string' && call.id.length > 0 && call.id.length <= 256
+          && Number.isSafeInteger(payload.stepIdx) && (payload.stepIdx as number) >= 0) {
+          decision = ['schedule', 'manage_task'].includes(call.name)
+            ? { decision: 'deny', reason: 'Use the exact authorized native schedule operation.' } : { decision: 'allow' };
+        }
+      }
+    }
     this.observeOrdinaryTool(event, payload, fullHistory, ordinaryForeground && this.active && !this.cancelled
       && !this.blocked, decision.decision === 'allow' && !duplicateTool, commands);
     // A relay decision is only a request: native hook execution can fail open
@@ -182,7 +209,7 @@ export class AgyChatHost {
     if (event === 'PreToolUse' && decision.decision === 'deny') {
       const step = payload.stepIdx as number;
       const call = payload.toolCall as { name?: unknown; args?: unknown; id?: unknown } | undefined;
-      const start = this.monitor.foregroundInvocationStart;
+      const start = this.ordinaryMain ? this.invocationStart : this.monitor.foregroundInvocationStart;
       const planner = toolPlanner(fullHistory, fullHistory.length - 1, step);
       if (allowForegroundManagement && this.active && !this.cancelled && !duplicateTool && !this.blocked && start !== undefined
         && Number.isSafeInteger(step) && step > start && typeof call?.id === 'string' && call.id.length > 0 && call.id.length <= 256
@@ -255,12 +282,9 @@ export class AgyChatHost {
         const index = records.findIndex(row => row.step_index === step);
         const row = records[index];
         if (!pending.error) {
-          if (row?.status !== 'DONE') {
-            if (pending.expectedReceipt) this.fence(foregroundFailure);
-            else this.restrictReuse(foregroundFailure);
-          }
+          if (row?.status !== 'DONE') this.restrictReuse(foregroundFailure);
           else if (pending.expectedReceipt && (!pending.posted || row.source !== 'MODEL' || row.type !== 'GENERIC' || row.tool_calls?.length
-            || receiptText(row) !== pending.expectedReceipt)) this.fence(foregroundFailure);
+            || receiptText(row) !== pending.expectedReceipt)) this.restrictReuse(foregroundFailure);
           continue;
         }
         const proof = toolErrorAt(records, index);
@@ -272,10 +296,7 @@ export class AgyChatHost {
               && !(this.ordinaryMain && sibling.status === 'RUNNING' && commands?.witnessedReceipt(sibling))))) {
             this.restrictReuse(foregroundFailure);
           } else this.toolErrors.set(step, structuredClone(proof));
-        } else if (foreground && (!row || row.source === 'MODEL')
-          && (!receiptText(row)?.startsWith('Encountered error in step execution: ')
-            || receiptText(row) === 'Encountered error in step execution: ' + pending.error)
-          && isDeepStrictEqual(records.find(r => r.step_index === pending.planner.step_index), pending.planner)) {
+        } else if (foreground && isDeepStrictEqual(records.find(r => r.step_index === pending.planner.step_index), pending.planner)) {
           // A new receipt shape has no durable tool proof. A contradictory
           // authenticated hook or rewritten planner still fences the live host.
           this.restrictReuse(foregroundFailure);
@@ -297,17 +318,21 @@ export class AgyChatHost {
         return;
       }
       this.requiredTerminal ??= foregroundFailure;
+      if (this.ordinaryMain && typeof payload.error === 'string'
+        && payload.error.startsWith('tool call denied by pre-tool hook:') && (pending.call as { name?: string }).name !== 'manage_task') {
+        this.restrictAutomation('AGY native tool permission was declined.');
+      }
       if (!foreground || pending.error || !isDeepStrictEqual(payload.toolCall, pending.call)
         || !isDeepStrictEqual(records.find(row => row.step_index === pending.planner.step_index), pending.planner)
         || typeof payload.error !== 'string' || !payload.error.trim()
-        || payload.error.startsWith('tool call denied by pre-tool hook:') && (pending.call as { name?: string }).name !== 'manage_task') this.fence(foregroundFailure);
+        || !this.ordinaryMain && payload.error.startsWith('tool call denied by pre-tool hook:') && (pending.call as { name?: string }).name !== 'manage_task') this.fence(foregroundFailure);
       else pending.error = payload.error;
       return;
     }
     if (!foreground) return;
     if (pending && event === 'PreToolUse') { this.fence(foregroundFailure); return; }
     const call = payload.toolCall as { id?: unknown; name?: unknown; args?: unknown } | undefined;
-    const start = this.monitor.foregroundInvocationStart;
+    const start = this.ordinaryMain ? this.invocationStart : this.monitor.foregroundInvocationStart;
     if (event === 'PreToolUse' && admitted && !this.postedTools.has(step) && start !== undefined && step > start
       && typeof call?.name === 'string' && !['run_command', 'manage_task', 'schedule', 'ask_question'].includes(call.name)
       && typeof call.id === 'string' && call.id.length > 0 && call.id.length <= 256
@@ -329,7 +354,7 @@ export class AgyChatHost {
       const proof = toolErrorAt(records, index);
       const unknown = (this.mainHost || this.ordinaryMain) ? agyUnknownToolRejection(proof?.planner, row) : undefined;
       if (this.observedTools.has(step) || this.postedTools.has(step)) {
-        if (unknown) this.fence(foregroundFailure);
+        if (unknown) this.restrictReuse(foregroundFailure);
         continue;
       }
       const rejection = unknown ?? agyValidationRejection(this.nativeVersion, proof?.planner, row, this.ordinaryMain);
@@ -344,7 +369,7 @@ export class AgyChatHost {
     if (!this.active) return;
     this.dispatches.push(structuredClone({ name: update.name, rawInput: update.rawInput, status: update.status,
       sessionUpdate: update.sessionUpdate, rawOutput: update.rawOutput, content: update.content }));
-    if (this.dispatches.length > 4096) this.fence(foregroundFailure);
+    if (this.dispatches.length > 4096) { this.restrictReuse(foregroundFailure); this.dispatches.length = 4096; }
   }
   private managementPlanner(row: TranscriptRecord | undefined, step: number, args: unknown): boolean {
     return !!row && step > row.step_index && step - row.step_index <= maxToolBatch && row.source === 'MODEL' && row.type === 'PLANNER_RESPONSE'
@@ -369,11 +394,23 @@ export class AgyChatHost {
     return this.active && start !== undefined && rows.every(row =>
       row.type !== 'GENERIC' || row.step_index < start || this.observedTools.has(row.step_index));
   }
-  suspendForeground(): boolean { return this.monitor.suspendForeground(); }
+  suspendForeground(): boolean {
+    const suspended = this.monitor.suspendForeground();
+    return suspended || this.ordinaryMain && this.active && !this.blocked;
+  }
   async prompt(blocks: AcpContentBlock[], promptNative = (input: AcpContentBlock[]) => this.client.prompt(this.sessionId, input),
     admission: 'strict' | 'main' | 'confirmed-human' = 'strict'): Promise<{ success: boolean; output: string; stopReason: string; nativeFailureError?: string }> {
-    if (this.active || this.blocked || !this.reusable && !(admission === 'confirmed-human' && this.humanContinuation)) throw new Error(this.blocked ?? this.policyFailure ?? 'AGY chat is busy or has unsettled native work.');
+    if (this.active || this.nativePending || this.blocked || admission === 'strict' && !this.reusable) throw new Error(this.blocked ?? this.policyFailure ?? 'AGY chat is busy or has unsettled native work.');
     this.ordinaryMain = admission !== 'strict';
+    if (this.ordinaryMain) {
+      this.ordinarySession = true;
+      // A new human turn gets a fresh observer. Its old audit cannot regain
+      // checkpoint or timer authority merely because the next turn succeeds.
+      if (!this.reusable) {
+        this.restrictAutomation(foregroundFailure);
+        this.monitor = this.newMonitor();
+      }
+    }
     this.settledHumanTurn = false;
     this.idleStop = false;
     this.nativeErrorStop = undefined;
@@ -381,7 +418,33 @@ export class AgyChatHost {
     this.turnRejections.length = 0; this.dispatches.length = 0; this.invocationStart = undefined;
     this.monitor.beginForeground(); this.active = true; this.cancelled = false;
     try {
-      const terminal = await Promise.race([promptNative(blocks), new Promise<never>((_, reject) => { this.rejectCancel = reject; })]);
+      this.nativePending = true;
+      const ordinary = this.mainHost || this.ordinaryMain;
+      const native = promptNative(blocks).then(terminal => {
+        this.nativePending = false;
+        if (ordinary) this.settledHumanTurn = true;
+        return terminal;
+      }, error => {
+        if (error instanceof AcpResponseError) {
+          this.nativePending = false;
+          if (ordinary) this.settledHumanTurn = true;
+        }
+        throw error;
+      });
+      const terminal = await Promise.race([native, new Promise<never>((_, reject) => { this.rejectCancel = reject; })]);
+      if (this.ordinaryMain) {
+        const result = this.monitor.endForeground();
+        if (!result || !this.reusable || this.ordinaryCalls.size
+          || this.turnRejections.some(rejection => this.dispatches.some(update => agyDispatchConflicts(rejection, update)))) this.restrictAutomation(foregroundFailure);
+        if (this.blocked) throw new Error(this.blocked);
+        if (terminal.stopReason === 'cancelled' || this.cancelled) {
+          this.restrictAutomation('AGY foreground was cancelled.');
+          return { success: false, output: 'AGY foreground cancelled; completed side effects remain.', stopReason: 'cancelled' };
+        }
+        const failure = this.nativeErrorStop || undefined;
+        return { success: !failure && terminal.stopReason === 'end_turn' && result?.success !== false,
+          output: result?.output ?? '', stopReason: terminal.stopReason, ...(failure ? { nativeFailureError: failure } : {}) };
+      }
       if (terminal.stopReason === 'cancelled' || this.cancelled) {
         if (this.requiredTerminal) this.fence(this.requiredTerminal);
         // Cancellation is not success and cannot discharge earlier hook faults.
@@ -392,27 +455,16 @@ export class AgyChatHost {
       const result = this.monitor.endForeground();
       // The ACP prompt response follows every update of its turn.
       if (this.turnRejections.some(rejection => this.dispatches.some(update => agyDispatchConflicts(rejection, update)))) {
-        this.fence(foregroundFailure);
+        this.restrictReuse(foregroundFailure);
       }
       const completed = terminal.stopReason === 'end_turn' && result?.success === true;
-      const settled = this.ordinaryMain && this.idleStop && completed;
-      const ordinaryTerminal = settled && this.requiredTerminal === foregroundFailure;
-      if (this.requiredTerminal && (!completed || !this.reusable && !ordinaryTerminal || this.ordinaryCalls.size)) {
-        this.fence(this.requiredTerminal);
-      }
+      if (this.requiredTerminal && (!completed || !this.reusable || this.ordinaryCalls.size)) this.restrictReuse(this.requiredTerminal);
       if (!result || this.blocked) throw new Error(this.blocked ?? 'AGY foreground hook terminal is missing.');
-      if (!this.reusable && !settled && this.policyFailure) throw new Error(this.policyFailure);
-      const confirmedFailure = this.nativeErrorStop && terminal.stopReason === 'end_turn' && this.reusable;
-      if (this.ordinaryMain && !completed && !confirmedFailure) {
-        this.fence('AGY native foreground did not complete successfully.');
-        return { ...result, success: false, stopReason: terminal.stopReason };
-      }
-      if (settled && !this.reusable) this.policyFailure ??= foregroundFailure;
-      this.settledHumanTurn = settled;
+      if (!this.reusable && this.policyFailure) throw new Error(this.policyFailure);
       return { ...result, stopReason: terminal.stopReason,
         ...(!result.success && this.nativeErrorStop && terminal.stopReason === 'end_turn' ? { nativeFailureError: this.nativeErrorStop } : {}) };
     } catch (error) {
-      this.fence('AGY chat outcome is unconfirmed; retained history cannot be resumed automatically.'); throw error;
+      this.restrictReuse('AGY chat outcome is unconfirmed; retained history cannot be resumed automatically.'); throw error;
     } finally {
       this.monitor.endForeground(); this.active = false; this.rejectCancel = undefined; this.ordinaryCalls.clear();
       if (this.timer) clearTimeout(this.timer); this.timer = undefined;

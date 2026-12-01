@@ -12,7 +12,7 @@ import type { ApprovalAction } from '../../types';
 import { ActivityTracker } from '../Activity';
 import type { AcpContentBlock, AcpSessionResult } from '../acp/AcpTypes';
 import { randomUUID } from 'crypto';
-import { AcpClient, type AcpTransport, type AcpEventCallbacks, type AcpSessionSetup, type AcpToolCallUpdate } from '../acp/AcpClient';
+import { AcpClient, AcpResponseError, type AcpTransport, type AcpEventCallbacks, type AcpSessionSetup, type AcpToolCallUpdate } from '../acp/AcpClient';
 import { applyAgySessionSettings } from './AgySessionSettings';
 import { AgyAcpStartupError, type AgyAcpStartupStage } from './AgyAcpDiagnostics';
 import type { AcpMcpServer } from '../acp/AcpTypes';
@@ -104,9 +104,9 @@ export class AgyAcpRuntime {
   private humanQueryAdmission?: { open?: () => void };
   private ordinaryMain = false;
   private workerInFlight = false;
-  // Scoped to the last native main prompt on this client. Local cancellation alone
-  // does not establish that ACP has finished processing the original request.
-  private mainPrompt?: { sessionId: string; explicitAbort: boolean; settled: boolean };
+  // Local deadlines do not establish that native has processed the request.
+  private readonly nativeRequests = new Set<number>();
+  private controlUnsettled = false;
   /** Historical worker prefix excluded from live controls (verified abort or recovered assignment). */
   private workerHistory?: AgyVerifiedHistory;
   private workerAbort?: { prefix: AgyVerifiedHistory; confirmed: boolean };
@@ -141,6 +141,13 @@ export class AgyAcpRuntime {
   constructor(private readonly options: AgyAcpRuntimeOptions) {
     this.manualTurnPending = !!options.beforeManualLoad;
     this.callbacks = {
+      onRequestDisposition: (id, method, disposition) => {
+        if (!['session/prompt', 'session/set_config_option'].includes(method)) return;
+        if (disposition === 'sent') this.nativeRequests.add(id);
+        else {
+          if (this.nativeRequests.delete(id) && method === 'session/set_config_option') this.controlUnsettled = false;
+        }
+      },
       // ACP may flush old autonomous chunks into the next prompt. Only use it
       // before any managed timer exists; afterwards use current native records.
       onTextChunk: block => {
@@ -166,6 +173,10 @@ export class AgyAcpRuntime {
         const index = await this.permissions.request(title, choices, turn, this.options.autoApprove, this.unattendedInput);
         if (turn && this.active === turn && !choices[index]?.kind.startsWith('allow')) {
           this.permissionDeclined = true;
+          if (!this.options.worker) {
+            this.hostScheduleUnsafe = true;
+            this.chat?.restrictAutomation('AGY foreground permission was declined.');
+          }
           if (this.options.worker) this.workerFault = true;
         }
         return index;
@@ -174,7 +185,12 @@ export class AgyAcpRuntime {
   }
   get sessionId(): string | undefined { return this.host?.sessionId ?? this.chat?.sessionId; }
   get hasJobs(): boolean { return this.retained; }
-  get busy(): boolean { return this.settingsBusy || this.scheduleOperations > 0 || !this.closed && (!!this.active || !!this.starting || !this.blocked && !!this.host?.schedules.busy); }
+  get busy(): boolean {
+    const outstanding = !this.mainProcessExited
+      && (this.nativeRequests.size > 0 || this.controlUnsettled || !!this.chat?.requestPending);
+    return this.settingsBusy || this.scheduleOperations > 0 || !this.closed
+      && (outstanding || !!this.active || !!this.starting || !this.blocked && !!this.host?.schedules.busy);
+  }
   get blocked(): string | undefined { return this.chat?.blocked ?? this.host?.schedules.status.blocked; }
   private permissionDeclined = false;
   private get foregroundReusable(): boolean {
@@ -195,14 +211,17 @@ export class AgyAcpRuntime {
     return !this.options.worker && !this.busy && this.hostScheduleAvailable
       && !this.commands?.liveDenial && !this.permissionDeclined && !!this.chat?.hasForegroundToolErrors;
   }
-  get canDeferForegroundTools(): boolean {
-    return !this.options.worker && !this.busy && this.running && !this.closing && !this.relayFault
-      && !this.permissionDeclined && !this.retained && !this.pendingMutation && !this.blocked && !this.commands?.pending
-      && (!!this.chat?.humanContinuation || this.foregroundReusable);
+  /** Native idle is a foreground-only property. Never use it for checkpoints,
+   * timers, worker reuse, or retiring an unconfirmed process group. */
+  private get ordinaryIdle(): boolean {
+    return !this.options.worker && this.running && !this.busy && !this.closing && !this.mainProcessExited
+      && !this.relayFault && !this.retained && !this.pendingMutation && !this.blocked
+      && !this.permissions.waiting && !this.answerQuestion;
   }
+  get canDeferForegroundTools(): boolean { return this.ordinaryIdle; }
   get needsHumanContinuation(): boolean {
-    return !!this.chat?.humanContinuation && !this.chat.reusable && !this.commands?.pending && !this.blocked
-      && !this.retained && !this.closing && !this.closed && !this.relayFault && !this.permissionDeclined;
+    return this.ordinaryIdle && !!this.chat?.humanContinuation
+      && (!this.reusable || this.permissionDeclined || this.hostScheduleUnsafe);
   }
 
   get pendingMutation(): boolean { return !!this.host?.schedules.pendingMutation; }
@@ -263,6 +282,9 @@ export class AgyAcpRuntime {
     this.relay = new AgyHookRelay(this.options.home, (event, payload, rows) => {
       if (!this.host && !this.chat) throw new Error('AGY hook arrived before session admission.');
       this.activity?.(); this.latestRecords = rows;
+      // After a local cancellation deadline, late receipts still belong to the
+      // original native request. They are not autonomous notification turns.
+      const foregroundEvidence = !!this.active || !!this.chat?.ordinaryRequestPending;
       if (this.manualTurnPending) this.idleStop = event === 'Stop' && payload.fullyIdle === true && payload.continuationActive === false;
       let controls = rows;
       const aborted = this.workerAbort;
@@ -282,7 +304,7 @@ export class AgyAcpRuntime {
         this.chat?.fence('AGY worker started native work outside its assigned objective.');
         return event === 'PreToolUse' ? { decision: 'deny', reason: 'AGY worker has no active assignment.' } : { terminationBehavior: 'terminate' };
       }
-      if (this.options.recoverPinnedContext && !this.active && (event === 'PreInvocation' || event === 'PreToolUse')) {
+      if (this.options.recoverPinnedContext && !foregroundEvidence && (event === 'PreInvocation' || event === 'PreToolUse')) {
         this.chat?.fence('AGY received autonomous work before a pinned prompt.');
         return event === 'PreToolUse' ? { decision: 'deny', reason: 'No active AGY prompt.' } : { terminationBehavior: 'terminate' };
       }
@@ -348,12 +370,13 @@ export class AgyAcpRuntime {
       if (this.commands && observeChat && (!this.options.worker || this.active)) {
         try {
           if (payload.cwd !== this.options.cwd) throw new Error('AGY command working directory changed.');
-          controls = this.commands.observe(event, payload, controls, !!this.active, ordinaryHost || this.hostScheduleSafe && this.hostScheduleSettled, this.ordinaryMain);
+          controls = this.commands.observe(event, payload, controls, foregroundEvidence, ordinaryHost || this.hostScheduleSafe && this.hostScheduleSettled,
+            this.ordinaryMain || !!this.chat?.ordinaryRequestPending);
           if (this.options.worker && this.commands.observedBackgroundCommand && event === 'Stop' && payload.terminationReason === 'NO_TOOL_CALL'
             && (this.commands.pending || payload.fullyIdle !== true || payload.continuationActive !== false)) {
             throw new Error('AGY worker stopped before its background command settled.');
           }
-          if (!this.active && event === 'Stop' && !this.commands.idleDecision && (payload.terminationReason !== 'NO_TOOL_CALL' || payload.error !== ''
+          if (!foregroundEvidence && event === 'Stop' && !this.commands.idleDecision && (payload.terminationReason !== 'NO_TOOL_CALL' || payload.error !== ''
             || payload.continuationActive !== false || !(payload.fullyIdle === true || payload.fullyIdle === false && this.commands.outstandingCount > 0))) {
             throw new Error('AGY command notification Stop is unconfirmed.');
           }
@@ -388,7 +411,7 @@ export class AgyAcpRuntime {
         : this.chat ? this.chat.accept(event, payload, controls, !!this.active && !!ordinaryCommands
           && !!this.options.hostScheduleChat && observeChat && !this.blocked
           && !this.settingsBusy && !this.scheduleOperations && !this.permissionDeclined, this.commands, rows,
-          (ordinaryHost || scheduledHost || recoveredForeground) && observeChat && !this.permissionDeclined)
+          (ordinaryHost || scheduledHost || recoveredForeground) && observeChat && (this.ordinaryMain || !this.permissionDeclined))
           : this.host!.schedules.accept(event, payload, controls);
       if (this.unattendedInput && event === 'PreToolUse' && decision.decision === 'allow'
         && (payload.toolCall as { name?: string } | undefined)?.name === 'ask_question') {
@@ -592,11 +615,10 @@ export class AgyAcpRuntime {
     this.host.bind(this.relay);
     }
     void this.client.waitForExit!().then(() => {
-      this.mainPrompt = undefined;
       this.answerQuestion?.(undefined);
       if (!this.closing) {
         this.mainProcessExited = !!this.chat && !!this.options.hostScheduleChat && !this.options.worker
-          && !this.relayFault && !this.retained && !this.settingsBusy && !this.pendingMutation;
+          && !this.relayFault && !this.retained && !this.pendingMutation;
         this.host?.schedules.processClosed(false);
         this.chat?.fence('AGY process closed unexpectedly.');
       }
@@ -607,15 +629,23 @@ export class AgyAcpRuntime {
     questionAuth?: RecoveryQuestionAuthority): Promise<ExecuteResult> {
     await this.start();
     if (this.workerAbort) throw new Error('The aborted AGY worker requires confirmed retirement.');
-    if (this.active || this.settingsBusy) throw new Error('AGY foreground turn is already active.');
+    if (this.busy) throw new Error('AGY foreground turn or native request is already active.');
     if (confirmHuman && (options.hostScheduleSessionId !== undefined || !this.needsHumanContinuation)) {
       throw new Error('The AGY foreground is no longer eligible for human continuation.');
     }
-    if (this.commands?.pending) {
+    const ordinaryMain = !this.options.worker && options.hostScheduleSessionId === undefined
+      && (!this.options.managedCoordinator || options.agyHumanMessage || this.manualTurnPending || !!confirmHuman);
+    if (this.blocked) throw new Error(this.blocked);
+    const explicitHuman = !!options.agyHumanMessage || !!confirmHuman || this.manualTurnPending;
+    if (ordinaryMain && this.prompted && !explicitHuman
+      && (this.chat && !this.chat.reusable || this.commands?.pending || this.permissionDeclined)) {
+      throw new Error('AGY pending history requires a fresh authenticated human message.');
+    }
+    if (this.commands?.pending && !ordinaryMain) {
       if (this.blocked) throw new Error(this.blocked);
       throw new Error(this.commands.outstandingCount ? 'AGY command completion is pending.' : 'AGY command completion is pending. Waiting for the notification Stop.');
     }
-    if (this.chat && !this.chat.reusable && this.permissionDeclined) throw new Error('AGY permission outcome prevents continuation.');
+    if (!ordinaryMain && this.chat && !this.chat.reusable && this.permissionDeclined) throw new Error('AGY permission outcome prevents continuation.');
     this.active = options; this.permissionDeclined = false; this.streamed = ''; this.tools.clear(); this.tracker.setCallback(options.onActivity); this.tracker.reset();
     this.hostScheduleSettled = false;
     this.questionAuth = questionAuth;
@@ -656,8 +686,7 @@ export class AgyAcpRuntime {
         }
         return this.promptWithQuestions(input);
       };
-      this.ordinaryMain = !this.options.worker && options.hostScheduleSessionId === undefined
-        && (!this.options.managedCoordinator || options.agyHumanMessage || this.manualTurnPending || !!confirmHuman);
+      this.ordinaryMain = ordinaryMain;
       const admission = confirmHuman ? 'confirmed-human' : this.ordinaryMain ? 'main' : 'strict';
       const work = this.chat ? this.chat.prompt(blocks, dispatch, admission) : this.host!.prompt(blocks, dispatch);
       const result = await work;
@@ -674,12 +703,13 @@ export class AgyAcpRuntime {
       }
       this.options.settledPrompt?.(this.reusable && result.stopReason !== 'cancelled'
         && (!this.options.worker || result.success && result.stopReason === 'end_turn'));
+      const nativeError = !this.options.worker && 'nativeFailureError' in result && typeof result.nativeFailureError === 'string' ? result.nativeFailureError : undefined;
       const nativeFailureError = options.hostScheduleSessionId !== undefined && options.hostScheduleSessionId === this.sessionId
         && !this.options.worker && this.hostScheduleSafe && !this.permissionDeclined && !this.commands?.pending
         && 'nativeFailureError' in result && typeof result.nativeFailureError === 'string' ? result.nativeFailureError : undefined;
       const completed = result.success && result.stopReason === 'end_turn';
       if (this.manualTurnPending) {
-        if (!completed) return { success: false, error: result.output || 'AGY recovery turn did not complete.', output: result.output };
+        if (!completed && !this.chat?.humanContinuation) return { success: false, error: nativeError || result.output || 'AGY recovery turn did not complete.', output: result.output };
         this.manualTurnPending = false;
         // An already delivered foreign message belongs to the confirmed turn. Keep
         // timers fenced and distinguish that exact history from a new arrival.
@@ -702,9 +732,9 @@ export class AgyAcpRuntime {
       if (result.output && (this.retained || !this.streamed)) {
         options.onStream?.(result.output); options.onDisplayText?.(result.output);
       }
-      return { success: result.success, output: result.output, sessionAbbr: this.sessionId?.slice(0, 8),
+      return { success: result.success, output: result.output || (ordinaryMain ? this.streamed : undefined), sessionAbbr: this.sessionId?.slice(0, 8),
         ...(nativeFailureError && { confirmedHostScheduleFailure: true as const }),
-        ...(!result.success && { error: nativeFailureError || result.output || 'AGY native turn failed.' }) };
+        ...(!result.success && { error: nativeError || result.output || 'AGY native turn failed.' }) };
     } catch (error) {
       this.hostScheduleUnsafe = true;
       throw error;
@@ -738,12 +768,8 @@ export class AgyAcpRuntime {
       let terminal;
       try {
         const sessionId = this.sessionId!;
-        const mainPrompt = !this.options.worker && this.chat && this.active?.hostScheduleSessionId === undefined
-          ? { sessionId, explicitAbort: false, settled: false } : undefined;
-        this.mainPrompt = mainPrompt;
         if (this.active?.hostScheduleSessionId !== undefined) this.active.beforeHostScheduleDispatch?.();
         terminal = await this.client!.prompt(sessionId, blocks);
-        if (mainPrompt) mainPrompt.settled = terminal.stopReason === 'cancelled' || terminal.stopReason === 'end_turn';
         if (this.workerAbort) this.workerAbort.confirmed = terminal.stopReason === 'cancelled';
       } finally { this.workerInFlight = false; }
       if (terminal.stopReason !== 'end_turn' || !question.pendingCall || !question.args || this.blocked || this.closing
@@ -771,6 +797,11 @@ export class AgyAcpRuntime {
         this.active?.onStream?.(message);
         if (text) this.active?.onDisplayText?.(text);
       });
+      if (this.questionAuth && !this.questionAuth.routeCurrent()) {
+        this.continuityUnsafe = true;
+        this.chat?.fence('AGY recovery question route changed while waiting for input.');
+        return { stopReason: 'cancelled' };
+      }
       if (answer === undefined || this.closing || this.blocked) return { stopReason: 'cancelled' };
       if (this.questionAuth) {
         const auth = this.questionAuth;
@@ -793,7 +824,6 @@ export class AgyAcpRuntime {
     this.permissions.cancel();
     try {
       const sent = this.cancelForeground();
-      if (sent && reason === 'cancelled' && this.mainPrompt && !this.mainPrompt.settled) this.mainPrompt.explicitAbort = true;
       if (!sent && prefix) this.workerAbort = undefined;
       return sent;
     } catch (error) {
@@ -805,7 +835,8 @@ export class AgyAcpRuntime {
     this.humanQueryAdmission = undefined;
     if (this.answerQuestion) {
       this.continuityUnsafe = true;
-      this.chat?.fence('AGY question cancellation could not be confirmed.');
+      if (this.ordinaryMain) this.chat?.restrictAutomation('AGY question was cancelled.');
+      else this.chat?.fence('AGY question cancellation could not be confirmed.');
       this.answerQuestion(undefined);
     }
     return (this.chat ?? this.host)?.cancelForeground() ?? false;
@@ -850,37 +881,32 @@ export class AgyAcpRuntime {
     await this.client?.waitForManagedProcessGroupExit?.();
   }
   async changeSettings(requested: { model?: string; effort?: string; mode?: string; resetModel?: boolean; resetEffort?: boolean }): Promise<void> {
-    const settledModelChange = (requested.model !== undefined || requested.resetModel === true)
-      && !this.options.worker && this.running && this.hostScheduleSettled
-      && this.checkpointEligible && this.chat?.hasForegroundToolErrors && !this.pendingMutation
-      && !this.permissionDeclined && !this.commands?.liveDenial && !this.options.commandCheckpoint?.idleDenialHistory
-      && !this.closing && !this.relayFault;
-    const aborted = this.mainPrompt;
-    const abortedModelChange = (requested.model !== undefined || requested.resetModel === true)
-      && requested.mode === undefined && requested.effort === undefined && !requested.resetEffort
-      && aborted?.explicitAbort && aborted.settled && aborted.sessionId === this.sessionId
-      && this.chat && !this.host && this.running && !this.closing && !this.retained && !this.pendingMutation
-      && !this.permissions.waiting && !this.answerQuestion && !this.relayFault;
-    if (this.busy || !(this.reusable || settledModelChange || abortedModelChange)) throw new Error('AGY settings require idle chat without retained native schedules or uncertain work.');
+    if (this.busy || !(this.ordinaryIdle || this.reusable)) throw new Error('AGY settings require idle chat without retained native schedules or uncertain work.');
     this.settingsBusy = true;
     try {
-      // An acknowledged explicit abort permits only an isolated control RPC on
-      // the existing chat. Keep its monitor, tool history and prompt fences intact.
-      if (!abortedModelChange) await this.start();
+      await this.start();
       const selection = { mode: requested.mode, model: requested.resetModel ? this.defaults?.model : requested.model,
         effort: requested.resetEffort ? this.defaults?.effort : requested.effort };
       if (requested.resetModel && !selection.model || requested.resetEffort && !selection.effort) throw new Error('AGY native setting default is unavailable.');
-      if (abortedModelChange) this.hostScheduleUnsafe = true;
+      if (this.prompted) this.hostScheduleUnsafe = true;
       // Controls revoke the original scheduling token. No later setting recreates it.
       if (!this.chat) this.chat = new AgyChatHost(this.client!, this.sessionId!, this.options.cwd, this.options.threadId, this.latestRecords, [], this.nativeVersion, !this.options.worker);
       this.host = undefined;
       this.confirmedModel = await applyAgySessionSettings(this.settings!, async (id, value) => {
-        const result = await this.client!.setConfigOption(this.sessionId!, id, value);
-        this.settings = result; return result;
+        this.controlUnsettled = true;
+        try {
+          const result = await this.client!.setConfigOption(this.sessionId!, id, value);
+          this.controlUnsettled = false;
+          this.settings = result; return result;
+        } catch (error) {
+          if (error instanceof AcpResponseError) this.controlUnsettled = false;
+          throw error;
+        }
       }, selection);
     } catch (error) {
       this.confirmedModel = undefined;
-      this.chat?.fence('AGY setting outcome is unconfirmed; no further prompt was sent.');
+      if (this.options.worker) this.chat?.fence('AGY setting outcome is unconfirmed; no further prompt was sent.');
+      else this.chat?.restrictAutomation('AGY setting outcome is unconfirmed.');
       throw error;
     }
     finally { this.settingsBusy = false; }

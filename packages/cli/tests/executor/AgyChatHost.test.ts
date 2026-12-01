@@ -20,6 +20,48 @@ function fixture() {
 }
 afterEach(() => vi.useRealTimers());
 describe('AGY ordinary ACP terminal and reuse policy', () => {
+  it('uses a native reply for human settlement while retaining strict proof failure', async () => {
+    const f = fixture();
+    const first = f.host.prompt([], undefined, 'main');
+    f.finish('end_turn');
+    await expect(first).resolves.toMatchObject({ success: true });
+    expect(f.host.humanContinuation).toBe(true);
+    expect(f.host.reusable).toBe(false);
+    await expect(f.host.prompt([])).rejects.toThrow();
+    const next = f.host.prompt([], undefined, 'confirmed-human');
+    // Missing invocation observations cannot deny ordinary native tools.
+    expect(f.hook('PreToolUse', { stepIdx: 3, toolCall: { id: 'synthetic-call', name: 'read_file', args: {} } }, true))
+      .toEqual({ decision: 'allow' });
+    f.finish('end_turn');
+    await expect(next).resolves.toMatchObject({ success: true });
+    expect(f.host.reusable).toBe(false);
+    expect(f.client.prompt).toHaveBeenCalledTimes(2);
+  });
+
+  it('preserves an actual native error across later observational callbacks', async () => {
+    const f = fixture();
+    const pending = f.host.prompt([], undefined, 'main');
+    f.hook('PreInvocation');
+    f.hook('Stop', { terminationReason: 'ERROR', error: 'Synthetic native failure', fullyIdle: false });
+    f.hook('PostInvocation');
+    f.finish('end_turn');
+    await expect(pending).resolves.toMatchObject({ success: false, nativeFailureError: 'Synthetic native failure' });
+    expect(f.host.humanContinuation).toBe(true);
+    expect(f.host.reusable).toBe(false);
+  });
+  it.each([
+    { terminationReason: 'ERROR', error: '', expected: 'AGY native turn failed without an error description.' },
+    { terminationReason: 'NO_TOOL_CALL', error: 'Synthetic native failure', expected: 'Synthetic native failure' },
+  ])('preserves native failure without invocation observations: $terminationReason', async failure => {
+    const f = fixture();
+    const pending = f.host.prompt([], undefined, 'main');
+    f.hook('Stop', { terminationReason: failure.terminationReason, error: failure.error, fullyIdle: true });
+    f.finish('end_turn');
+    await expect(pending).resolves.toMatchObject({ success: false, nativeFailureError: failure.expected });
+    expect(f.host.humanContinuation).toBe(true);
+    expect(f.host.reusable).toBe(false);
+  });
+
   it('allows a native list in a parallel ordinary foreground planner without granting management ownership', async () => {
     const f = fixture();
     const pending = f.host.prompt([], undefined, 'main');

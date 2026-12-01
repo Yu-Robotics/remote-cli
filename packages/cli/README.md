@@ -630,10 +630,10 @@ From CLI 1.6.136, a code-enforced final check reads validated durable artifacts
 for current Git workers and durable unresolved artifacts from the matching thread
 and workspace generation. No-change, applied, and explicitly
 retained outcomes pass; unread results and unresolved artifacts are separate checks.
-Pending, missing, invalid, or unretained recovery state gets at most two extra
-coordinator closeout rounds without replaying the request or attachments. New
-workers do not reset that budget. Remaining issues fail the final response with
-task IDs and available output commits, pause queued execution, and preserve artifacts.
+Actionable pending, missing, invalid, or unretained recovery state continues in
+coordinator closeout rounds with capped backoff, without replaying the request or
+attachments. Preserved non-retryable recovery holds end the request with a failure.
+From CLI 1.6.305, unconfirmed worker cleanup that quarantines the delivery workspace ends automatic closeout immediately with a failure and the affected task IDs. No further model rounds or artifact actions are attempted in that request. Files, pending artifacts, recovery evidence, and workspace guards remain intact. Confirm that the workers have stopped, restart the CLI, and inspect `remote-cli delegation storage scan` locally before resolving the remaining artifacts. A restart alone does not prove artifact delivery or authorize deletion.
 Coordinator errors, abort, and shutdown do not start more closeout rounds. This
 does not guarantee functional correctness or replay old tasks. Retained artifacts
 survive disposable checkout removal.

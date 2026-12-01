@@ -648,8 +648,19 @@ use existing approval cards or text replies.
 When AGY asks a native question in a foreground turn, reply in the same thread.
 The answer resumes the active conversation, and the original turn completes
 when AGY confirms its result. Use `/abort` to stop waiting for a reply.
-Cancellation uses ACP cancel. Completed tool effects remain, and an unconfirmed
-terminal blocks further prompts on that live host. Native Stop errors take precedence over ACP end_turn.
+Cancellation uses ACP cancel. Completed tool effects remain. From CLI 1.6.304,
+ordinary main conversations use native request completion rather than reconstructed
+tool-success receipts to admit the next human message or idle model control.
+A returned native error, missing observational hooks, or incomplete tool history
+does not permanently block the conversation. Native failures still report failure.
+Failed AGY worker startup retains its runtime until exact process-group exit can
+be checked. Missing allocation or native-history receipts keep their recovery and
+deletion restrictions, but do not independently block ordinary workspace execution
+after the original worker group is confirmed stopped.
+An outstanding native request, including one whose local cancellation wait timed
+out, must settle or undergo confirmed process retirement before another request.
+Automation, worker reuse, task mutation and durable checkpoints keep their separate
+ownership and history checks; ordinary continuation does not grant those rights.
 Explicit compaction remains summarize-then-reset, not native session compaction.
 Informational commands remain bounded native CLI helpers, never slash text sent to
 inference. Images are forwarded as ACP content; model support remains native-dependent.
@@ -1547,6 +1558,7 @@ resets that delay; adding workers does not. From CLI 1.6.298, when the only rema
 obligations are missing artifacts whose checkouts are explicitly preserved for manual
 recovery, the request ends with an error identifying those tasks. Review them locally
 with `remote-cli delegation storage scan`. Other actionable artifacts are handled first.
+From CLI 1.6.305, unconfirmed worker cleanup that quarantines the delivery workspace ends automatic closeout immediately with a failure and the affected task IDs. No further model rounds or artifact actions are attempted in that request. Files, pending artifacts, recovery evidence, and workspace guards remain intact. Confirm that the workers have stopped, restart the CLI, and inspect `remote-cli delegation storage scan` locally before resolving the remaining artifacts. A restart alone does not prove artifact delivery or authorize deletion.
 During automatic retries the request stays busy and queued work
 waits. Use `/abort` to stop, or `/clear` to retire the conversation; shutdown also
 cancels a pending wait without another model turn. Unrelated backend failures keep
@@ -2094,9 +2106,11 @@ The model card uses compact buttons when they allow the complete catalog to fit 
 
 From CLI 1.6.301, after a client restart, a saved AGY main conversation accepts a catalog-validated model preference before the next conversation turn. The next admitted prompt resumes the original session and confirms the selected model before sending input. Existing schedule eligibility is preserved. Fully verified legacy recovery checkpoints migrate to the model-independent v2 format before the preference is saved.
 
-Cold model reset confirms the original native default recorded when the client created the session. Older sessions without that record require an explicit model choice. If native model confirmation fails, select a corrective model and send a fresh authenticated message to recover the original conversation. Recovery consumes the checkpoint before model confirmation, so bound timers may require foreground recovery after a failure. If the conversation changes during preference persistence, reopen settings to inspect the saved selection.
+Cold model reset confirms the original native default recorded when the client created the session. Older sessions without that record require an explicit model choice. If native model confirmation fails, select a corrective model and send a fresh authenticated message to recover the original conversation. From CLI 1.6.304, this also works on the same client after an authenticated recovery attempt fails during startup settings, once the failed process has been confirmed stopped. Saving the replacement model does not load or clear the conversation, replay the failed message, or grant timer admission. Recovery consumes the checkpoint before model confirmation, so bound timers may require foreground recovery after a failure. If the conversation changes during preference persistence, reopen settings to inspect the saved selection.
 
-An idle live AGY chat can switch models after a verified, completed tool failure. After an explicit /abort, the same live AGY main chat can also switch models once the native prompt returns. The model change preserves the cancellation and interrupted history. A failed settings action refreshes or retires the invalidated card.
+From CLI 1.6.304, AGY settings errors distinguish native rejection, missing controls, unconfirmed replies, authentication failures and timeouts, and retain recognized native RPC error codes. A model is reported unavailable only when the native error explicitly says so; a failed confirmation alone does not prove the model was removed. Unrecognized native details remain undisclosed rather than being replaced with a guessed cause. Settings failures provide setting-specific guidance instead of a blanket instruction to upgrade AGY or its helper.
+
+From CLI 1.6.304, a live AGY main chat can retry model controls after a completed native rejection or an unconfirmed selection reply. An earlier tool failure or missing observational receipt does not require clearing the conversation. After /abort, wait for the native prompt to return before changing settings. Actual pending native requests and retained native scheduling mutations remain serialized. A failed settings action refreshes or retires the invalidated card, and the effective model remains unconfirmed until AGY confirms it.
 
 On devices where AGY should use an existing file-backed login, set `remote-cli config set executor.agy.forceFileTokenStorage true`. The CLI passes AGY's native `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=true` setting to model discovery and ACP conversations, including workers. The default preserves AGY's normal credential selection. The available models depend on the selected login.
 

@@ -393,8 +393,19 @@ Live `/model` and `/effort` changes use confirmed native controls on the same AC
 session. They require idle chat without retained schedules. Settings and managed-tool
 reconnection permanently disable scheduling on that host; loading never creates fresh
 schedule admission. Manual permissions use existing approval cards or text replies.
-Cancellation uses ACP cancel. Completed tool effects remain, and an unconfirmed
-terminal blocks further prompts on that live host. Native Stop errors take precedence over ACP end_turn.
+Cancellation uses ACP cancel. Completed tool effects remain. From CLI 1.6.304,
+ordinary main conversations use native request completion rather than reconstructed
+tool-success receipts to admit the next human message or idle model control.
+A returned native error, missing observational hooks, or incomplete tool history
+does not permanently block the conversation. Native failures still report failure.
+Failed AGY worker startup retains its runtime until exact process-group exit can
+be checked. Missing allocation or native-history receipts keep their recovery and
+deletion restrictions, but do not independently block ordinary workspace execution
+after the original worker group is confirmed stopped.
+An outstanding native request, including one whose local cancellation wait timed
+out, must settle or undergo confirmed process retirement before another request.
+Automation, worker reuse, task mutation and durable checkpoints keep their separate
+ownership and history checks; ordinary continuation does not grant those rights.
 Explicit compaction remains summarize-then-reset, not native session compaction.
 Informational commands remain bounded native CLI helpers, never slash text sent to
 inference. Images are forwarded as ACP content; model support remains native-dependent.
@@ -815,6 +826,10 @@ session. Recheck unresolved artifacts with capped backoff. A missing receipt for
 a checkout explicitly held for non-retryable manual recovery stays unresolved.
 When only those holds remain, report their task IDs and end the request through
 the ordinary failure path. Preserve the checkout and its recovery evidence.
+A delivery workspace quarantined by unconfirmed worker cleanup is a terminal
+closeout blocker for the current request, including mixed pending artifacts.
+Report failure once without more model turns; retain workspace guards, files,
+and unresolved obligations for verified recovery after worker stop and restart.
 Coordinator failure/abort/shutdown never triggers more model turns. A
 failed or cancelled worker's edits still require disposition unless the whole
 request is cancelled. Explicit retention preserves artifacts, including recovery

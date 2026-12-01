@@ -148,7 +148,6 @@ export class AgyExecutor implements IExecutor {
   private pendingDelegationConnection?: { connection?: DelegationConnection };
   private nativeObserver?: (target: AgyDeletionTarget) => Promise<void>;
   private nativeCaptureFailure?: () => Promise<void>;
-  private nativeCaptureUnconfirmed = false;
   private workerProof?: { sessionId: string; policy: string; settled: boolean; closed: boolean; claim?: string; recoveredGeneration?: number;
     interrupted?: { binding: string; store: string; prefix: AgyVerifiedHistory } };
   private scheduleOwner?: { sessionId: string; hostId: string; retired: boolean };
@@ -718,7 +717,6 @@ export class AgyExecutor implements IExecutor {
             if (target.scope.dev !== scope.dev || target.scope.ino !== scope.ino) throw new Error('AGY creation root changed.');
             await this.nativeObserver(target);
           } catch {
-            this.nativeCaptureUnconfirmed = true;
             if (this.workerProof) { this.workerProof.settled = false; this.saveWorkerProof(); }
             await this.nativeCaptureFailure?.();
             throw new Error('AGY creation receipt could not be persisted. No prompt was sent.');
@@ -1022,9 +1020,12 @@ export class AgyExecutor implements IExecutor {
         completed = result.success;
         return result;
       } finally {
-        if (!completed) {
+        if (!completed && !runtime.needsHumanContinuation) {
           await this.stopForContextReset();
           this.acp = undefined;
+          // Confirmed retirement permits correcting a saved model without loading it.
+          // A fresh authenticated message still owns recovery of the original session.
+          this.awaitingManualRecovery = true;
         }
       }
     } finally { this.transitioning = false; }
@@ -1050,10 +1051,9 @@ export class AgyExecutor implements IExecutor {
       catch (error) {
         if (runtime.allocationUnconfirmed) {
           this.allocationUnconfirmed = true;
-          this.nativeCaptureUnconfirmed = true;
           await this.nativeCaptureFailure?.();
         }
-        if (!runtime.running) {
+        if (!runtime.running && !this.delegationWorker) {
           this.acp = undefined;
           if (this.conversationId && !this.delegationWorker && !this.allocationUnconfirmed) this.awaitingManualRecovery = true;
         }
@@ -1160,7 +1160,9 @@ export class AgyExecutor implements IExecutor {
   }
   async waitForExit(): Promise<void> { if (this.isDestroyed) await this.destroy(); }
   async waitForManagedProcessGroupExit(): Promise<void> {
-    if (!this.delegationWorker || this.nativeCaptureUnconfirmed) throw new Error('AGY worker creation or ownership remains unconfirmed.');
+    if (!this.delegationWorker) throw new Error('AGY process-group verification requires a managed worker.');
+    // Allocation and history ownership do not prove whether the process group is alive.
+    // Keep failed worker runtimes so this joins their exact group even after startup cleanup.
     await this.acp?.waitForManagedProcessGroupExit();
   }
   observeNativeSessionCreation(observer: (target: AgyDeletionTarget) => Promise<void>, onFailure?: () => Promise<void>): void {
@@ -1181,10 +1183,10 @@ export class AgyExecutor implements IExecutor {
     try { runtime = await this.runtime(); await runtime.changeSettings(change); }
     catch (error) {
       if (runtime?.allocationUnconfirmed) {
-        this.allocationUnconfirmed = true; this.nativeCaptureUnconfirmed = true;
+        this.allocationUnconfirmed = true;
         await this.nativeCaptureFailure?.();
       }
-      if (runtime && !runtime.running) this.acp = undefined;
+      if (runtime && !runtime.running && !this.delegationWorker) this.acp = undefined;
       throw error;
     }
     finally { this.transitioning = false; }

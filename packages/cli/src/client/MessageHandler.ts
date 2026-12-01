@@ -3352,6 +3352,13 @@ You can also use natural language commands to control Claude Code CLI.`,
         let unresolved = await delegationScope.checkArtifactCloseout();
         assertCoordinatorActive();
         if (!results.length && !unresolved.length) return complete(result.success, result.error);
+        const quarantined = unresolved.filter(issue => issue.status === 'workspace-quarantined');
+        if (quarantined.length) {
+          const ids = quarantined.map(issue => issue.taskId).join(', ');
+          return complete(false, `Worker cleanup could not be confirmed; artifact closeout is blocked for ${ids}. `
+            + 'Automatic closeout retries have stopped. Files and unresolved artifact obligations are preserved. '
+            + 'Confirm the workers have stopped, then restart the CLI and inspect remote-cli delegation storage scan locally.');
+        }
         const delayMs = closeoutContinuation.nextDelay(unresolved.filter(issue => issue.status !== 'manual-recovery'));
         if (delayMs) {
           showState('Waiting to recheck worker artifacts');

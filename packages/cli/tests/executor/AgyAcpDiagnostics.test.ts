@@ -1,3 +1,4 @@
+import { agyNativeSettingsError, AgySessionSettingsError } from '../../src/executor/agy/AgySessionSettings';
 import { AgyHookOwnershipError } from '../../src/scheduling/agy/AgyHookOwnership';
 import { describe, expect, it } from 'vitest';
 import { AgyAcpStartupError, describeAgyAcpFailure } from '../../src/executor/agy/AgyAcpDiagnostics';
@@ -32,7 +33,9 @@ describe('AGY ACP startup diagnostics', () => {
     const secret = 'synthetic-private-value';
     const error = Object.assign(new Error(`ACP error -32602: Unknown model ID: ${secret}; https://example.com/${secret}`), { code: secret });
     const wrapped = new AgyAcpStartupError('session-settings', error);
-    expect(wrapped.message).toBe('AGY ACP startup failed (stage=session-settings, reason=unsupported-setting, rpc=-32602). Verify AGY 1.5.10 or newer and the remote-cli native helper for your platform. No legacy transport fallback is available.');
+    expect(wrapped.message).toContain('stage=session-settings, reason=unknown');
+    expect(wrapped.message).toContain('reason=unknown');
+    expect(wrapped.message).not.toContain('Verify AGY');
     expect(wrapped.cause).toBeUndefined();
     expect(JSON.stringify(wrapped)).not.toContain(secret);
     expect(describeAgyAcpFailure(wrapped)).toBe(wrapped.message);
@@ -43,4 +46,38 @@ describe('AGY ACP startup diagnostics', () => {
     expect(cleanup.message).toContain('stage=cleanup');
     expect(cleanup.message).not.toContain(secret);
   });
+});
+
+
+it('retains safe structured settings evidence across nested startup wrapping and cleanup', () => {
+  const native = Object.assign(new Error('PRIVATE'), { code: -32602, rpcMessage: 'Unknown model ID: PRIVATE', data: 'PRIVATE' });
+  const failure = agyNativeSettingsError('model', native);
+  const wrapped = new AgyAcpStartupError('session-settings', failure);
+  expect(wrapped.message).toContain('model selection could not be confirmed');
+  expect(wrapped.message).toContain('reason=unknown-model, rpc=-32602');
+  expect(wrapped.message).toContain('stage=session-settings, reason=unknown-model');
+  expect(wrapped.message).toContain('/model');
+  expect(wrapped.message).not.toContain('Verify AGY');
+  const nested = new AgyAcpStartupError('startup', wrapped, new Error('ACP initial session setup timed out.'));
+  expect(nested.message).toContain(wrapped.message);
+  expect(nested.message).toContain('stage=cleanup, reason=timeout');
+  expect(nested.message).not.toContain('PRIVATE');
+  expect(nested.cause).toBeUndefined();
+  wrapped.message = 'PRIVATE';
+  expect(describeAgyAcpFailure(wrapped)).not.toContain('PRIVATE');
+});
+it.each(['model', 'thought_level', 'mode'] as const)('keeps the failed %s control in startup guidance', setting => {
+  const wrapped = new AgyAcpStartupError('session-settings', new AgySessionSettingsError(setting, 'missing-control'));
+  expect(wrapped.message).toContain(`${setting} selection`);
+  expect(wrapped.message).toContain('reason=missing-control');
+  expect(wrapped.message).not.toContain('Verify AGY');
+});
+it('sanitizes malformed diagnostic stages and native property getters', () => {
+  const error = Object.defineProperty({}, 'code', { get() { throw new Error('PRIVATE'); } });
+  expect(describeAgyAcpFailure(error, 'PRIVATE' as never)).toBe('AGY ACP startup failed (stage=startup, reason=initialization-failed).');
+  const forged = Object.create(AgyAcpStartupError.prototype);
+  forged.message = 'PRIVATE';
+  expect(describeAgyAcpFailure(forged)).not.toContain('PRIVATE');
+  const hook = new AgyHookOwnershipError('active'); hook.message = 'PRIVATE';
+  expect(new AgyAcpStartupError('hooks', hook).message).not.toContain('PRIVATE');
 });

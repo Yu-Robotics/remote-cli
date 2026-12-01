@@ -30,7 +30,17 @@ export interface AcpToolCallUpdate {
   rawOutput?: unknown;
 }
 
+/** A server RPC rejection is a reply, unlike a local timeout or lost transport. */
+export class AcpResponseError extends Error {
+  constructor(readonly code: number, readonly rpcMessage: string, readonly data?: unknown) {
+    super(`ACP error ${code}: ${rpcMessage}${data === undefined ? '' : ` (${JSON.stringify(data)})`}`);
+  }
+}
+
 export interface AcpEventCallbacks {
+  /** Optional request provenance for callers that must serialize after local deadlines.
+   * A timeout does not emit a response; a later native reply still does. */
+  onRequestDisposition?: (id: number, method: string, disposition: 'sent' | 'response') => void;
   onTextChunk?: (content: AcpContentBlock) => void;
   onThoughtChunk?: (content: AcpContentBlock) => void;
   onToolCall?: (toolCall: AcpToolCallUpdate) => void;
@@ -87,6 +97,7 @@ export class AcpClient implements AcpTransport {
   private readonly child: ChildProcess;
   private readonly callbacks: AcpEventCallbacks;
   private readonly pendingRequests = new Map<number, PendingRequest>();
+  private readonly observedRequests = new Map<number, string>();
   private readonly rl: readline.Interface;
   private nextId = 1;
   private readonly sessionAdmissions = new Map<string, object | undefined>();
@@ -288,7 +299,13 @@ export class AcpClient implements AcpTransport {
         reject(new Error(`ACP ${method} timed out after ${CONTROL_REQUEST_TIMEOUT_MS}ms`));
       }, CONTROL_REQUEST_TIMEOUT_MS);
       this.pendingRequests.set(id, { resolve, reject, timer });
-      try { this.writeLine({ jsonrpc: '2.0', id, method, params } satisfies AcpJsonRpcRequest); }
+      try {
+        if (this.callbacks.onRequestDisposition) {
+          this.observedRequests.set(id, method);
+          this.callbacks.onRequestDisposition(id, method, 'sent');
+        }
+        this.writeLine({ jsonrpc: '2.0', id, method, params } satisfies AcpJsonRpcRequest);
+      }
       catch (error) {
         if (timer) clearTimeout(timer);
         this.pendingRequests.delete(id);
@@ -337,15 +354,17 @@ export class AcpClient implements AcpTransport {
 
   private handleResponse(message: AcpJsonRpcResponse): void {
     if (this.destroyed) return;
+    const method = this.observedRequests.get(message.id);
+    if (method !== undefined) {
+      this.observedRequests.delete(message.id);
+      this.callbacks.onRequestDisposition?.(message.id, method, 'response');
+    }
     const pending = this.pendingRequests.get(message.id);
     if (!pending) return;
     this.pendingRequests.delete(message.id);
     if (pending.timer) clearTimeout(pending.timer);
     if ('error' in message) {
-      const data = message.error.data === undefined ? '' : ` (${JSON.stringify(message.error.data)})`;
-      pending.reject(Object.assign(new Error(`ACP error ${message.error.code}: ${message.error.message}${data}`), {
-        code: message.error.code, data: message.error.data, rpcMessage: message.error.message,
-      }));
+      pending.reject(new AcpResponseError(message.error.code, message.error.message, message.error.data));
     } else {
       pending.resolve(message.result);
     }

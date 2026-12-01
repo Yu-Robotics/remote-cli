@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { applyAgySessionSettings } from '../../src/executor/agy/AgySessionSettings';
+import { agyNativeSettingsError, agySettingsDiagnostic, AgySessionSettingsError, applyAgySessionSettings } from '../../src/executor/agy/AgySessionSettings';
 
 const state = (model = 'synthetic-model', thought = 'low') => ({ configOptions: [
   { id: 'model', category: 'model', type: 'select', currentValue: model },
@@ -66,4 +66,84 @@ describe('AGY initial session settings confirmation', () => {
     await expect(applyAgySessionSettings(state(), configure, { mode: 'plan' })).rejects.toThrow('mode selection');
   });
 
+});
+
+
+describe('structured AGY setting failures', () => {
+  const rpc = (rpcMessage: string, code = -32602) => Object.assign(new Error('PRIVATE raw text'), {
+    code, rpcMessage, data: { token: 'PRIVATE data' }, cause: new Error('PRIVATE cause'),
+  });
+  it.each([
+    ['Unknown model ID: PRIVATE', 'unknown-model'],
+    ['Model is unavailable: PRIVATE', 'unknown-model'],
+    ['Authentication required', 'authentication-required'],
+    ['Not logged in', 'authentication-required'],
+    ['Request timed out', 'timeout'],
+    ['Invalid params', 'native-rejection'],
+    ['Provider failure; Unknown model ID: PRIVATE', 'native-rejection'],
+  ])('preserves only the explicit native reason: %s', async (message, reason) => {
+    const configure = vi.fn().mockRejectedValue(rpc(message));
+    const error = await applyAgySessionSettings(state(), configure, { model: 'synthetic-model' }).catch(e => e);
+    expect(error).toMatchObject({ stage: 'model', reason, rpcCode: -32602 });
+    expect(error.message).toContain('rpc=-32602');
+    expect(error.message).not.toContain('PRIVATE');
+    expect(JSON.stringify(error)).not.toContain('PRIVATE');
+    expect(error.cause).toBeUndefined(); expect(error.data).toBeUndefined();
+    expect(configure).toHaveBeenCalledOnce();
+  });
+  it('separates local control validation from reply mismatch without claiming model removal', async () => {
+    const configure = vi.fn().mockResolvedValue(state('different'));
+    for (const session of [{}, { configOptions: [{ id: 'model', type: 'select' }] },
+      { configOptions: [state().configOptions[0], state().configOptions[0]] }]) {
+      const error = await applyAgySessionSettings(session, configure, { model: 'synthetic-model' }).catch(e => e);
+      expect(error.reason).toBe('missing-control');
+      expect(error.message).not.toContain('explicitly reported');
+    }
+    expect(configure).not.toHaveBeenCalled();
+    const mismatch = await applyAgySessionSettings(state(), configure, { model: 'synthetic-model' }).catch(e => e);
+    expect(mismatch.reason).toBe('confirmation-mismatch');
+    expect(mismatch.rpcCode).toBeUndefined();
+  });
+  it.each(['missing-control', 'timeout', 'confirmation-mismatch', 'native-rejection', 'unknown'] as const)(
+    'does not instruct users to replace their model for %s alone', reason => {
+      const error = new AgySessionSettingsError('model', reason);
+      expect(error.message).not.toContain('choose an available model');
+      expect(agySettingsDiagnostic(error, true)).toContain(`stage=session-settings, reason=${reason}`);
+    });
+  it('distinguishes invalid local effort and mode rejection', async () => {
+    const configure = vi.fn();
+    const effort = await applyAgySessionSettings(state(), configure, { effort: 'invalid' }).catch(e => e);
+    expect(effort).toMatchObject({ stage: 'thought_level', reason: 'invalid-effort' });
+    expect(configure).not.toHaveBeenCalled();
+    const modeState = { configOptions: [{ id: 'mode', type: 'select', currentValue: 'default' }] };
+    configure.mockRejectedValue(rpc('Unknown config option: PRIVATE'));
+    const mode = await applyAgySessionSettings(modeState, configure, { mode: 'plan' }).catch(e => e);
+    expect(mode).toMatchObject({ stage: 'mode', reason: 'native-rejection', rpcCode: -32602 });
+    configure.mockResolvedValue(modeState);
+    expect(await applyAgySessionSettings(modeState, configure, { mode: 'plan' }).catch(e => e))
+      .toMatchObject({ stage: 'mode', reason: 'confirmation-mismatch' });
+  });
+  it('uses transport timeout identity but never arbitrary raw error or data for model claims', () => {
+    expect(agyNativeSettingsError('model', new Error('ACP session/set_config_option timed out after 30000ms')).reason).toBe('timeout');
+    for (const error of [new Error('Unknown model ID: PRIVATE'), { code: -32602, data: 'Unknown model ID: PRIVATE' },
+      { code: '-32602', rpcMessage: 'Unknown model ID: PRIVATE' }, rpc('Invalid params'), null]) {
+      expect(agyNativeSettingsError('model', error).reason).not.toBe('unknown-model');
+    }
+    expect(agyNativeSettingsError('model', rpc('Invalid params', -99999)).rpcCode).toBeUndefined();
+    expect(agyNativeSettingsError('model', { code: -32602, data: 'Unknown model ID: PRIVATE' }))
+      .toMatchObject({ reason: 'unknown', rpcCode: -32602 });
+  });
+  it('handles malformed inputs and mutable errors without invoking getters or exporting text', () => {
+    const getter = vi.fn(() => { throw new Error('PRIVATE'); });
+    const hostile = Object.defineProperties({}, { code: { get: getter }, rpcMessage: { get: getter }, message: { get: getter } });
+    const proxy = new Proxy({}, { getOwnPropertyDescriptor: getter, getPrototypeOf: getter });
+    for (const value of [hostile, proxy, Symbol('PRIVATE'), { code: { toString: getter } }]) {
+      expect(agyNativeSettingsError('model', value).reason).toBe('unknown');
+    }
+    expect(getter).toHaveBeenCalledTimes(3); // Only proxy descriptor traps, caught internally.
+    const error = new AgySessionSettingsError('PRIVATE' as never, 'PRIVATE' as never, 'PRIVATE' as never);
+    error.message = 'PRIVATE';
+    expect(agySettingsDiagnostic(error)).not.toContain('PRIVATE');
+    expect(agySettingsDiagnostic({ stage: 'model', reason: 'unknown-model', message: 'PRIVATE' })).toBeUndefined();
+  });
 });

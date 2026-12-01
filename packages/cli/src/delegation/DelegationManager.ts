@@ -175,7 +175,7 @@ export interface DelegatedTaskResult {
 export interface DelegationCloseoutIssue {
   taskId: string;
   backend: string;
-  status: 'pending' | 'recovery' | 'unavailable' | 'manual-recovery';
+  status: 'pending' | 'recovery' | 'unavailable' | 'manual-recovery' | 'workspace-quarantined';
   outputCommit?: string;
 }
 
@@ -1377,7 +1377,13 @@ ${prompt}`));
           ...task, status: 'unavailable',
         }));
         if (!candidates.size) return [];
-        if (integrating || admissions || activeTasks.size || workspaceOwner.quarantined) return unavailable();
+        // No artifact action can pass the source lease gate in this scope after
+        // unconfirmed native cleanup. Preserve obligations without asking the
+        // coordinator to repeat an inspect that is guaranteed to be refused.
+        if (workspaceOwner.quarantined) return [...candidates.values()].map(task => ({
+          ...task, status: 'workspace-quarantined' as const,
+        }));
+        if (integrating || admissions || activeTasks.size) return unavailable();
         integrating = true;
         const checkIdentity = () => {
           if (closed) throw new Error('Delegation was cancelled');

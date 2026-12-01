@@ -34,6 +34,7 @@ describe('code-enforced delegated artifact closeout', { timeout: 30_000 }, () =>
   let workerExecutions: number;
   let callCounter: number;
   let taskId: string;
+  let failWorkerExit: boolean;
 
   const message = (id: string, content: string) => ({ type: 'command' as const, messageId: id, content, openId: 'fixture-owner', timestamp: Date.now() });
   const frames = (id: string) => socket.send.mock.calls.map(([value]: any[]) => value)
@@ -84,7 +85,7 @@ describe('code-enforced delegated artifact closeout', { timeout: 30_000 }, () =>
     vi.spyOn(console, 'warn').mockImplementation(() => undefined);
     threads = await ThreadManager.initialize(fixture.directory);
     await threads.updateThread(threads.getDefaultThread().id, { workingDirectory: fixture.root });
-    connection = undefined; callCounter = 0; workerExecutions = 0; taskId = '';
+    connection = undefined; callCounter = 0; workerExecutions = 0; taskId = ''; failWorkerExit = false;
     workerWork = async cwd => {
       await fs.writeFile(path.join(cwd, 'source.txt'), 'worker change\n');
       return { success: true, output: 'Fixture worker result' };
@@ -101,15 +102,48 @@ describe('code-enforced delegated artifact closeout', { timeout: 30_000 }, () =>
     handler = new MessageHandler(socket, pool, threads, guard, config);
     (handler as any).delegation = new DelegationManager(guard, (_guard, _config, cwd) => ({
       execute: vi.fn(async () => { workerExecutions++; return workerWork(cwd); }),
-      abort: vi.fn(async () => true), destroy: vi.fn(async () => undefined), waitForExit: vi.fn(async () => undefined), waitForManagedProcessGroupExit: vi.fn(async () => undefined),
+      abort: vi.fn(async () => true), destroy: vi.fn(async () => undefined), waitForExit: vi.fn(async () => {
+        if (failWorkerExit) throw new Error('Synthetic unconfirmed worker exit');
+      }), waitForManagedProcessGroupExit: vi.fn(async () => undefined),
       resetContext: vi.fn(), setWorkingDirectory: vi.fn(), getCurrentWorkingDirectory: () => cwd,
     }), new BackendRegistry(async () => 'fixture 1.0'), undefined, undefined, undefined, undefined,
       new DelegatedWorkspaceManager(undefined, true));
     main.execute.mockImplementationOnce(async () => { await delegate(); return { success: true }; });
   });
   afterEach(async () => {
-    await handler?.destroy(); vi.restoreAllMocks(); vi.unstubAllEnvs();
+    if (failWorkerExit) await expect(handler.destroy()).rejects.toThrow('storage ownership was retained');
+    else await handler?.destroy();
+    vi.restoreAllMocks(); vi.unstubAllEnvs();
     await fs.rm(fixture.directory, { recursive: true, force: true });
+  });
+
+  it.each([false, true])('stops closeout after unconfirmed worker exit without losing artifacts (mixed=%s)', async mixed => {
+    const wait = vi.spyOn(closeout, 'waitForArtifactCloseout').mockRejectedValue(new Error('Unexpected closeout retry'));
+    let pendingId = '';
+    let heldId = '';
+    let workerRoot = '';
+    const work = workerWork;
+    workerWork = async cwd => { workerRoot = cwd; return work(cwd); };
+    main.execute.mockReset().mockImplementationOnce(async () => {
+      if (mixed) pendingId = await delegate();
+      failWorkerExit = true;
+      heldId = await delegate();
+      await expect(call('remote_cli_integrate', { taskId: heldId, action: 'inspect' })).rejects.toThrow('Delivery workspace is busy');
+      return { success: true, output: 'The worker could not be cleaned up.' };
+    });
+    await run();
+    expect(main.execute).toHaveBeenCalledOnce();
+    expect(wait).not.toHaveBeenCalled();
+    expect(response()).toMatchObject({ success: false, error: expect.stringContaining('Automatic closeout retries have stopped') });
+    expect(response().error).toContain(heldId);
+    expect(response().error).toContain('restart the CLI');
+    expect(await fs.readFile(path.join(workerRoot, 'source.txt'), 'utf8')).toBe('worker change\n');
+    expect(await fs.readFile(path.join(fixture.root, 'source.txt'), 'utf8')).toBe('first\nsecond\nthird\n');
+    expect((handler as any).delegation.blocksWorkspace(fixture.root, threads.getDefaultThread().id)).toBe(true);
+    if (mixed) {
+      expect(response().error).toContain(pendingId);
+      expect(await artifact(pendingId)).toMatchObject({ disposition: 'pending' });
+    }
   });
 
   it('continues beyond two rounds and resolves without replaying completed work', async () => {

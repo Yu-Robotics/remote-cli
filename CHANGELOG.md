@@ -13,6 +13,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 - Corrected deployment, protocol, security, backend-switching, and release instructions; marked superseded plans and test reports as historical.
 
+## [1.6.305] - 2026-12-01
+
+### Fixed
+- Stop automatic artifact closeout when unconfirmed worker cleanup quarantines the delivery workspace. Report failure once with affected task IDs, including mixed pending artifacts, without weakening process-exit checks or resolving, deleting, or applying preserved artifacts.
+
+## [1.6.304] - 2026-12-01
+
+### Fixed
+- Keep failed AGY worker runtimes available for exact process-group exit verification. Separate missing allocation or native-history receipts from live-worker workspace exclusion, while preserving allocation recovery and native-history deletion restrictions.
+- Separate ordinary AGY main-chat continuation and model controls from automation history checks. Preserve native failures while allowing subsequent human requests after native completion, without replaying work or treating a local timeout as native completion.
+- Preserve specific AGY session-setting failure reasons and recognized native RPC codes through startup diagnostics and settings responses, without exposing raw native error payloads or inferring model removal from an unconfirmed reply.
+- Allow correcting a saved AGY model after authenticated recovery fails during startup settings and the failed process is confirmed stopped. Preserve the original conversation and require a fresh authenticated message to resume it.
+
 ## [1.6.303] - 2026-11-30
 
 ### Fixed

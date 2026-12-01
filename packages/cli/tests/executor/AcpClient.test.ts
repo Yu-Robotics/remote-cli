@@ -17,7 +17,7 @@ vi.mock('child_process', async (importOriginal) => {
 });
 
 import { spawn } from 'child_process';
-import { AcpClient, type AcpEventCallbacks } from '../../src/executor/acp/AcpClient';
+import { AcpResponseError, AcpClient, type AcpEventCallbacks } from '../../src/executor/acp/AcpClient';
 import { applyAgySessionSettings } from '../../src/executor/agy/AgySessionSettings';
 import { KimiDeletionClient } from '../../src/delegation/KimiSessionDeletion';
 
@@ -296,6 +296,26 @@ describe('AcpClient', () => {
     await expect(pending).resolves.toEqual({ stopReason: 'end_turn' });
   });
 
+  it('reports native request disposition independently of a local control timeout', async () => {
+    vi.useFakeTimers();
+    try {
+      const disposition = callbacks.onRequestDisposition = vi.fn();
+      const control = client.setConfigOption('ses-1', 'model', 'synthetic-model');
+      const sent = request(fake.lines, 'session/set_config_option');
+      const failed = expect(control).rejects.toThrow('timed out');
+      await vi.advanceTimersByTimeAsync(10_001);
+      await failed;
+      expect(disposition.mock.calls).toEqual([[sent.id, 'session/set_config_option', 'sent']]);
+      fake.process.push({ jsonrpc: '2.0', id: sent.id, error: { code: -32602, message: 'Unknown model' } });
+      expect(disposition.mock.calls).toEqual([
+        [sent.id, 'session/set_config_option', 'sent'], [sent.id, 'session/set_config_option', 'response'],
+      ]);
+      // Duplicate replies cannot settle another request.
+      fake.process.push({ jsonrpc: '2.0', id: sent.id, result: {} });
+      expect(disposition).toHaveBeenCalledTimes(2);
+    } finally { vi.useRealTimers(); }
+  });
+
   it('times out control requests, ignores late replies, and allows later requests', async () => {
     vi.useFakeTimers();
     try {
@@ -424,6 +444,7 @@ describe('AcpClient', () => {
     const pending = client.setConfigOption('ses-1', 'model', 'missing');
     const sent = request(fake.lines, 'session/set_config_option');
     fake.process.push({ jsonrpc: '2.0', id: sent.id, error: { code: -32602, message: 'invalid model' } });
-    await expect(pending).rejects.toThrow('ACP error -32602: invalid model');
+    await expect(pending).rejects.toBeInstanceOf(AcpResponseError);
+    await expect(pending).rejects.toMatchObject({ code: -32602, rpcMessage: 'invalid model', message: 'ACP error -32602: invalid model' });
   });
 });
