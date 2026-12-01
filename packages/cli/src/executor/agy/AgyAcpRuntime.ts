@@ -94,9 +94,12 @@ export class AgyAcpRuntime {
   private closePromise?: Promise<void>;
   private activity?: () => void;
   private closed = false;
+  private processExited = false;
   private mainProcessExited = false;
   /** Main transport exit observed. An interrupted turn must unwind before recovery. Group and lease still require close(). */
   get exitedBetweenTurns(): boolean { return this.mainProcessExited; }
+  private lastTurnSettled = false;
+  get lastTurnSettledNormally(): boolean { return this.lastTurnSettled; }
   private allocationStarted = false;
   get allocationUnconfirmed(): boolean { return this.allocationStarted && !this.allocatedSessionId; }
   private relayFault = false;
@@ -186,11 +189,20 @@ export class AgyAcpRuntime {
   }
   get sessionId(): string | undefined { return this.host?.sessionId ?? this.chat?.sessionId; }
   get hasJobs(): boolean { return this.retained; }
-  get busy(): boolean {
-    const outstanding = !this.mainProcessExited
+  private get hasOutstandingRequest(): boolean {
+    return !this.processExited && !this.mainProcessExited
       && (this.nativeRequests.size > 0 || this.controlUnsettled || !!this.chat?.requestPending);
+  }
+  get busy(): boolean {
     return this.settingsBusy || this.scheduleOperations > 0 || !this.closed
-      && (outstanding || !!this.active || !!this.starting || !this.blocked && !!this.host?.schedules.busy);
+      && (this.hasOutstandingRequest || !!this.active || !!this.starting || !this.blocked && !!this.host?.schedules.busy);
+  }
+  /** True only when a timed-out native request remains unsettled after foreground
+   * execution and settings waits have unwound, with no retained schedules. */
+  get canRetireUnsettledRequest(): boolean {
+    return !this.options.worker && !this.closed && !this.closing && !this.retained
+      && !this.active && !this.starting && !this.settingsBusy && this.scheduleOperations === 0
+      && !this.host?.schedules.busy && this.hasOutstandingRequest;
   }
   get blocked(): string | undefined { return this.chat?.blocked ?? this.host?.schedules.status.blocked; }
   private permissionDeclined = false;
@@ -541,8 +553,11 @@ export class AgyAcpRuntime {
     };
     let session: { sessionId?: string };
     // A lost/malformed allocation reply is not proof that no ACP session exists.
-    if (!this.options.sessionId) this.options.beforeAllocation?.();
-    this.allocationStarted = true;
+    // Only session/new allocates a fresh identity; session/load must never set allocationStarted.
+    if (!this.options.sessionId) {
+      this.options.beforeAllocation?.();
+      this.allocationStarted = true;
+    }
     setStage(this.options.sessionId ? 'session-load' : 'session-create');
     if (this.options.sessionId) {
       if (!this.client.loadSessionWithSetup) throw new Error('AGY ACP session load setup is unavailable.');
@@ -617,6 +632,10 @@ export class AgyAcpRuntime {
     this.host.bind(this.relay);
     }
     void this.client.waitForExit!().then(() => {
+      this.processExited = true;
+      this.nativeRequests.clear();
+      this.controlUnsettled = false;
+      this.chat?.onProcessExit();
       this.answerQuestion?.(undefined);
       if (!this.closing) {
         this.mainProcessExited = !!this.chat && !!this.options.hostScheduleChat && !this.options.worker
@@ -640,6 +659,7 @@ export class AgyAcpRuntime {
     if (this.blocked) throw new Error(this.blocked);
     this.active = options; this.permissionDeclined = false; this.streamed = ''; this.tools.clear(); this.tracker.setCallback(options.onActivity); this.tracker.reset();
     this.hostScheduleSettled = false;
+    this.lastTurnSettled = false;
     this.questionAuth = questionAuth;
     if (options.hostScheduleSessionId !== undefined && options.onUnattendedInputRequired) {
       let reported = false;
@@ -692,13 +712,15 @@ export class AgyAcpRuntime {
         this.chat = new AgyChatHost(this.client!, this.sessionId!, this.options.cwd, this.options.threadId, this.latestRecords, [], this.nativeVersion, !this.options.worker);
         this.host = undefined;
       }
+      const settled = ('settled' in result && typeof result.settled === 'boolean' ? result.settled : result.success) && result.stopReason === 'end_turn';
+      this.lastTurnSettled = settled;
       this.options.settledPrompt?.(this.reusable && result.stopReason !== 'cancelled'
-        && (!this.options.worker || result.success && result.stopReason === 'end_turn'));
+        && (!this.options.worker || settled));
       const nativeError = !this.options.worker && 'nativeFailureError' in result && typeof result.nativeFailureError === 'string' ? result.nativeFailureError : undefined;
       const nativeFailureError = result.stopReason === 'end_turn' && options.hostScheduleSessionId !== undefined && options.hostScheduleSessionId === this.sessionId
         && !this.options.worker && this.hostScheduleSafe && !this.permissionDeclined && !this.commands?.pending
         && 'nativeFailureError' in result && typeof result.nativeFailureError === 'string' ? result.nativeFailureError : undefined;
-      const completed = result.success && result.stopReason === 'end_turn';
+      const completed = settled;
       if (this.manualTurnPending) {
         if (!completed && !this.chat?.humanContinuation) return { success: false, error: nativeError || result.output || 'AGY recovery turn did not complete.', output: result.output };
         this.manualTurnPending = false;
@@ -723,7 +745,8 @@ export class AgyAcpRuntime {
       if (result.output && (this.retained || !this.streamed)) {
         options.onStream?.(result.output); options.onDisplayText?.(result.output);
       }
-      return { success: result.success, output: result.output || (ordinaryMain ? this.streamed : undefined), sessionAbbr: this.sessionId?.slice(0, 8),
+      const fallbackOutput = this.retained ? undefined : this.streamed || undefined;
+      return { success: result.success, output: result.output || fallbackOutput, sessionAbbr: this.sessionId?.slice(0, 8),
         ...(nativeFailureError && { confirmedHostScheduleFailure: true as const }),
         ...(!result.success && { error: nativeError || result.output || 'AGY native turn failed.' }) };
     } catch (error) {

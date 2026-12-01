@@ -605,7 +605,7 @@ describe('MessageHandler schedule management and delivery', () => {
       expect.objectContaining({ agyHumanMessage: true })));
   });
 
-  it('rejects queued recovery after the authenticated registration changes', async () => {
+  it('replies explicitly when queued cold recovery fails after the authenticated registration changes', async () => {
     await f.bind();
     f.setBackend('agy');
     const resume = vi.fn(async () => ({ success: true }));
@@ -621,12 +621,42 @@ describe('MessageHandler schedule management and delivery', () => {
       registrationId: 'replacement-registration', scheduleBinding: binding,
       capabilities: { scheduleResultsV1: true, hostSchedulesV1: true } } } as any);
     const original = f.responses().at(-1)!.messageId;
-    const before = f.responses().filter(response => response.messageId === original).length;
     await f.send('/queue confirm ' + confirmation!.id);
     await vi.waitFor(() => expect(f.handler['threadQueues'].get('thread-a')).toBeUndefined());
-    expect(f.responses().filter(response => response.messageId === original)).toHaveLength(before);
+    const replies = f.responses().filter(response => response.messageId === original);
+    expect(replies.at(-1)).toMatchObject({ success: false, error: expect.stringContaining('could not be delivered after reconnect') });
     expect(resume).not.toHaveBeenCalled();
     expect(f.executor.execute).not.toHaveBeenCalled();
+  });
+
+  it('delivers ordinary queued AGY messages even after reconnect and >5 minutes while keeping agyHumanMessage', async () => {
+    await f.bind();
+    f.setBackend('agy');
+    Object.assign(f.executor, { needsAgyHumanRecovery: () => false });
+    f.setExecutorBusy(true);
+    const startNow = Date.now();
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(startNow);
+    try {
+      await f.send('Follow-up after long turn and reconnect', 'thread-a', { isSlashCommand: false, humanSource: source() });
+      const confirmation = f.responses().at(-1)?.queueConfirmation;
+      expect(confirmation).toBeDefined();
+      await f.send('/queue confirm ' + confirmation!.id);
+      // Advance clock >5 minutes while the previous turn runs and reconnect with a new registration.
+      clock.mockReturnValue(startNow + 10 * 60 * 1000);
+      f.disconnect();
+      await f.reconnect();
+      await f.handler.handleMessage({ type: 'binding_confirm', data: { success: true,
+        registrationId: 'replacement-registration', scheduleBinding: binding,
+        capabilities: { scheduleResultsV1: true, hostSchedulesV1: true } } } as any);
+      f.setExecutorBusy(false);
+      await (f.handler as any).startNextQueuedCommand('thread-a');
+      await vi.waitFor(() => expect(f.executor.execute).toHaveBeenCalledWith(
+        expect.stringContaining('Follow-up after long turn and reconnect'),
+        expect.objectContaining({ agyHumanMessage: true }),
+      ));
+    } finally {
+      clock.mockRestore();
+    }
   });
 
   it('executes sourced ordinary text normally on other backends', async () => {

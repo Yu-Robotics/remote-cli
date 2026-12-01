@@ -288,24 +288,38 @@ describe('ThreadManager', () => {
       expect(await fs.readdir(archive)).toHaveLength(2);
     });
 
-    it('limits the live-owner exception to the current ACP pointer', async () => {
-      const { thread, pointer, archive } = await detachedFixture();
+    it('retains AGY files logically on unconfirmed markers while still blocking unretired native-schedules', async () => {
+      const { thread, pointer, home } = await detachedFixture();
       await fs.writeFile(pointer, JSON.stringify({ id: 'active', transport: 'acp' }));
-      const preflight = () => manager.assertThreadDeletionAllowed(thread.id, { allowCurrentAgySession: true });
-      await preflight();
-      await expect(manager.deleteThread(thread.id)).rejects.toThrow('retirement is unconfirmed');
-      for (const suffix of ['.allocation-unconfirmed', '.checkpoint.lock', '.native-schedules', '.checkpoint', '.worker-policy']) {
-        await fs.writeFile(pointer + suffix, '{}');
-        await expect(preflight()).rejects.toThrow();
-        await fs.unlink(pointer + suffix);
+      // Unretired native-schedules still blocks deletion.
+      await fs.writeFile(pointer + '.native-schedules', JSON.stringify({ sessionId: 'active', hostId: 'host', retired: false }));
+      await expect(manager.assertThreadDeletionAllowed(thread.id, { allowCurrentAgySession: true })).rejects.toThrow('retirement is unconfirmed');
+      await fs.unlink(pointer + '.native-schedules');
+      // Recovery markers allow logical deletion without erasing native files or recording an auto-erase proof.
+      for (const suffix of ['.allocation-unconfirmed', '.checkpoint.lock', '.recovery-records']) {
+        const t = await manager.createThread('retain-' + suffix.slice(1).replace(/\./g, '-'), tmpDir, 'agy');
+        const p = path.join(tmpDir, '.remote-cli', 'agy-sessions', `${t.id}.json`);
+        const h = path.join(tmpDir, '.remote-cli', 'agy-homes', t.id);
+        await fs.mkdir(h, { recursive: true });
+        await fs.writeFile(path.join(h, 'history'), 'native-bytes');
+        await fs.writeFile(p, JSON.stringify({ id: 'saved', transport: 'acp' }));
+        if (suffix === '.recovery-records') {
+          await fs.mkdir(path.join(p + suffix, 'batch-1'), { recursive: true });
+          await fs.writeFile(path.join(p + suffix, 'batch-1', 'marker'), 'evidence');
+        } else {
+          await fs.writeFile(p + suffix, 'evidence');
+        }
+        await manager.deleteThread(t.id);
+        expect(manager.getThread(t.id)).toBeUndefined();
+        expect(await fs.readFile(path.join(h, 'history'), 'utf8')).toBe('native-bytes');
+        expect(await fs.readFile(p, 'utf8')).toBe(JSON.stringify({ id: 'saved', transport: 'acp' }));
+        const catalog = JSON.parse(await fs.readFile(path.join(tmpDir, '.remote-cli', 'threads.json'), 'utf8'));
+        expect(catalog.deferredAgyDeletions[t.id]).toEqual({ version: 1, threadId: t.id });
       }
-      await fs.writeFile(pointer, JSON.stringify({ id: 'legacy' }));
-      await expect(preflight()).rejects.toThrow();
-      await fs.unlink(pointer);
-      const names = await fs.readdir(archive);
-      await fs.writeFile(path.join(archive, names[0]), JSON.stringify({ retirement: 'unconfirmed', session: { id: 'wrong', transport: 'acp' } }));
-      await expect(preflight()).rejects.toThrow();
-      expect(manager.getThread(thread.id)).toBeDefined();
+      // Existing thread with saved ACP pointer deletes logically without erasing home.
+      await manager.deleteThread(thread.id);
+      expect(manager.getThread(thread.id)).toBeUndefined();
+      expect(await fs.stat(home)).toBeDefined();
     });
 
     it('preserves both catalog views on atomic replacement failure and supports retry', async () => {
@@ -389,22 +403,49 @@ describe('ThreadManager', () => {
       expect(() => exclusiveLinuxMount('incomplete', root)).toThrow();
     });
 
-    it.each([true, false])('archives inactive ACP selection on explicit clear and releases the thread (retired=%s)', async retired => {
+    it.each([true, false])('allows post-restart logical deletion without /clear while keeping native files byte-identical (retired=%s)', async retired => {
       const thread = await manager.createThread('inactive-agy', tmpDir, 'claude');
       const directory = path.join(tmpDir, '.remote-cli', 'agy-sessions'); await fs.mkdir(directory, { recursive: true });
       const pointer = path.join(directory, `${thread.id}.json`), session = { id: 'synthetic-session', transport: 'acp', retired };
-      await fs.writeFile(pointer, JSON.stringify(session));
+      const rawPointer = JSON.stringify(session);
+      await fs.writeFile(pointer, rawPointer);
       const history = path.join(tmpDir, '.remote-cli', 'agy-homes', thread.id, 'history');
       await fs.mkdir(path.dirname(history), { recursive: true }); await fs.writeFile(history, 'native history');
-      await expect(manager.deleteThread(thread.id)).rejects.toThrow(/retirement is unconfirmed.*\/clear in the target thread.*retry \/thread delete/);
-      await manager.clearBackendSessionPointers(thread.id);
-      await expect(fs.stat(pointer)).rejects.toMatchObject({ code: 'ENOENT' });
-      const archive = pointer + '.detached-acp';
-      const [name] = await fs.readdir(archive); expect(JSON.parse(await fs.readFile(path.join(archive, name), 'utf8')).session).toEqual(session);
-      manager = await ThreadManager.initialize(tmpDir);
       await manager.deleteThread(thread.id);
-      expect(await fs.readFile(history, 'utf8')).toBe('native history');
       expect(manager.getThread(thread.id)).toBeUndefined();
+      expect(await fs.readFile(pointer, 'utf8')).toBe(rawPointer);
+      expect(await fs.readFile(history, 'utf8')).toBe('native history');
+      const catalog = JSON.parse(await fs.readFile(path.join(tmpDir, '.remote-cli', 'threads.json'), 'utf8'));
+      expect(catalog.deferredAgyDeletions[thread.id]).toEqual({ version: 1, threadId: thread.id });
+
+      // Explicit /clear still archives inactive ACP selections into .detached-acp.
+      const cleared = await manager.createThread('cleared-agy', tmpDir, 'claude');
+      const clearedPointer = path.join(directory, `${cleared.id}.json`);
+      await fs.writeFile(clearedPointer, rawPointer);
+      await manager.clearBackendSessionPointers(cleared.id);
+      await expect(fs.stat(clearedPointer)).rejects.toMatchObject({ code: 'ENOENT' });
+      const archive = clearedPointer + '.detached-acp';
+      const [name] = await fs.readdir(archive);
+      expect(JSON.parse(await fs.readFile(path.join(archive, name), 'utf8')).session).toEqual(session);
+    });
+
+    it('quarantines corrupt AGY pointers during logical deletion while keeping native history untouched', async () => {
+      const thread = await manager.createThread('corrupt-agy', tmpDir, 'agy');
+      const directory = path.join(tmpDir, '.remote-cli', 'agy-sessions');
+      await fs.mkdir(directory, { recursive: true });
+      const pointer = path.join(directory, `${thread.id}.json`);
+      await fs.writeFile(pointer, '{truncated');
+      const history = path.join(tmpDir, '.remote-cli', 'agy-homes', thread.id, 'history');
+      await fs.mkdir(path.dirname(history), { recursive: true });
+      await fs.writeFile(history, 'native history');
+      // Run both preflight and deleteThread to prove the quarantined .corrupt-* sidecar still triggers retain-only.
+      await manager.assertThreadDeletionAllowed(thread.id);
+      await manager.deleteThread(thread.id);
+      expect(manager.getThread(thread.id)).toBeUndefined();
+      expect(await fs.readFile(history, 'utf8')).toBe('native history');
+      const corrupt = (await fs.readdir(directory)).find(name => name.startsWith(`${thread.id}.json.corrupt-`));
+      expect(corrupt).toBeDefined();
+      expect(await fs.readFile(path.join(directory, corrupt!), 'utf8')).toBe('{truncated');
     });
 
     it('does not discard inactive schedule ownership during pointer reset', async () => {
@@ -412,9 +453,6 @@ describe('ThreadManager', () => {
       const directory = path.join(tmpDir, '.remote-cli', 'agy-sessions'); await fs.mkdir(directory, { recursive: true });
       const pointer = path.join(directory, `${thread.id}.json`);
       await fs.writeFile(pointer, JSON.stringify({ id: 'synthetic-session', transport: 'acp' }));
-      await fs.writeFile(pointer + '.native-schedules', JSON.stringify({ sessionId: 'synthetic-session', hostId: 'synthetic-host', retired: true }));
-      await expect(manager.deleteThread(thread.id)).rejects.toThrow(/Schedule ownership was retained.*device operator/);
-      expect(manager.getThread(thread.id)).toBeDefined();
       await fs.writeFile(pointer + '.native-schedules', 'synthetic invalid JSON');
       await expect(manager.deleteThread(thread.id)).rejects.toThrow(/ownership is ambiguous.*device operator/);
       expect(await fs.readFile(pointer + '.native-schedules', 'utf8')).toBe('synthetic invalid JSON');
@@ -423,6 +461,10 @@ describe('ThreadManager', () => {
       const [batch] = await fs.readdir(pointer + '.recovery-records');
       expect(await fs.readFile(path.join(pointer + '.recovery-records', batch, path.basename(pointer + '.native-schedules')), 'utf8')).toBe('synthetic invalid JSON');
       await expect(fs.stat(pointer)).rejects.toMatchObject({ code: 'ENOENT' });
+      // Once archived into .recovery-records, logical delete succeeds while preserving the evidence.
+      await manager.deleteThread(thread.id);
+      expect(manager.getThread(thread.id)).toBeUndefined();
+      expect(await fs.readFile(path.join(pointer + '.recovery-records', batch, path.basename(pointer + '.native-schedules')), 'utf8')).toBe('synthetic invalid JSON');
     });
 
     it('retains inactive AGY data until exact host retirement, then permits explicit deletion', async () => {
@@ -438,10 +480,6 @@ describe('ThreadManager', () => {
       expect(manager.getThread(thread.id)).toBeDefined(); expect(await fs.stat(pointer)).toBeDefined();
       await fs.writeFile(journal, JSON.stringify({ ...owner, retired: true }));
       await fs.writeFile(pointer + '.checkpoint', 'synthetic-checkpoint');
-      await fs.mkdir(pointer + '.checkpoint.lock');
-      await expect(manager.deleteThread(thread.id)).rejects.toThrow('checkpoint transition');
-      // Fixture-owned stale lock removal simulates an explicitly resolved transition.
-      await fs.rmdir(pointer + '.checkpoint.lock');
       await manager.deleteThread(thread.id);
       await expect(fs.stat(pointer + '.checkpoint')).rejects.toMatchObject({ code: 'ENOENT' });
       await expect(fs.stat(journal)).rejects.toMatchObject({ code: 'ENOENT' });

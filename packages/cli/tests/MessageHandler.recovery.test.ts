@@ -98,13 +98,13 @@ describe('managed conversation recovery', () => {
     const archive = pointer + '.detached-acp';
     const [entry] = await fs.readdir(archive);
     const evidence = await fs.readFile(path.join(archive, entry));
-    const blocker = pointer + '.allocation-unconfirmed';
-    await fs.writeFile(blocker, '{}');
+    const blocker = pointer + '.native-schedules';
+    await fs.writeFile(blocker, JSON.stringify({ sessionId: 'previous-main', hostId: 'host', retired: false }));
     for (let i = 2; i < MAX_THREADS; i++) await manager.createThread('sibling-' + i, home);
 
     for (const id of ['delete', 'retry-delete']) {
       await command('/thread delete retained', id, target.id);
-      expect(response(id)).toMatchObject({ success: false, threadId: target.id, error: expect.stringContaining('allocation ownership') });
+      expect(response(id)).toMatchObject({ success: false, threadId: target.id, error: expect.stringContaining('retirement is unconfirmed') });
     }
     await expectChat(target.id, 'blocked-delete');
     await command('/thread new overflow', 'create', target.id);
@@ -112,7 +112,7 @@ describe('managed conversation recovery', () => {
     await expectChat(target.id, 'quota-rejection');
     expect(manager.getThreadByName('retained')?.id).toBe(target.id);
     expect(manager.getThreadByName('overflow')).toBeUndefined();
-    expect(await fs.readFile(blocker, 'utf8')).toBe('{}');
+    expect(await fs.readFile(blocker, 'utf8')).toContain('previous-main');
     expect(await fs.readFile(path.join(archive, entry))).toEqual(evidence);
   });
 
@@ -277,11 +277,11 @@ describe('managed conversation recovery', () => {
     expect(retained[0]).toMatchObject({ id: lane.id, contextRetired: true, nativeDeletion: { state: 'held' } });
   });
 
-  it.each(['active task', 'workspace lease', 'closing scope', 'unretired lane', 'pending cleanup', 'AGY lane', 'native identity'])(
+  it.each(['active task', 'workspace lease', 'closing scope', 'unretired lane', 'pending cleanup', 'native identity'])(
     'blocks deletion of a thread with %s', async blocker => {
       const target = await manager.createThread('worker-blocked', home, 'codex');
       const lane = (await delegation.laneStore.acquire({ threadId: target.id, workingDirectory: home,
-        backend: blocker === 'AGY lane' ? 'agy' : 'codex', workspaceGeneration: 0 })).lane;
+        backend: 'codex', workspaceGeneration: 0 })).lane;
       await delegation.laneStore.markRunning(lane.id);
       if (blocker === 'native identity') await delegation.laneStore.markPromptInitialized(lane.id, 'synthetic-session', 'git');
       if (blocker !== 'unretired lane') {
@@ -302,6 +302,21 @@ describe('managed conversation recovery', () => {
         if (blocker === 'closing scope') (delegation as any).detachedThreads.delete(scope);
       }
     });
+
+  it('allows parent logical deletion with retained AGY worker native-deletion lane while preserving lane record', async () => {
+    const target = await manager.createThread('agy-retained-worker', home, 'agy');
+    const lane = (await delegation.laneStore.acquire({ threadId: target.id, workingDirectory: home,
+      backend: 'agy', workspaceGeneration: 0 })).lane;
+    await delegation.laneStore.markRunning(lane.id);
+    await delegation.laneStore.requestNativeDeletion(target.id, 0);
+    await delegation.laneStore.recordNativeDeletion(lane.id, 0, { state: 'waiting-exit', reason: 'unconfirmed' });
+    await command('/thread delete agy-retained-worker', 'delete-agy-retained');
+    expect(response('delete-agy-retained')).toMatchObject({ success: true });
+    expect(manager.getThread(target.id)).toBeUndefined();
+    const lanes = await delegation.laneStore.lanesForThread(target.id);
+    expect(lanes).toHaveLength(1);
+    expect(lanes[0].id).toBe(lane.id);
+  });
 
   it('excludes new work throughout self-deletion and rejects the old UUID after a same-name replacement', async () => {
     const target = await manager.createThread('retiring', home, 'agy');
@@ -360,7 +375,7 @@ describe('managed conversation recovery', () => {
     expect(shutdownPool).toHaveBeenCalledOnce();
   });
 
-  it.each(['executor', 'queue', 'schedule', 'pending delivery', 'storage', 'worker', 'worker archive', 'worker allocation'])(
+  it.each(['executor', 'queue', 'schedule', 'pending delivery', 'storage', 'worker'])(
     'rejects deletion at %s preflight before changing a worker, bridge or session', async blocker => {
       const target = await manager.createThread('guarded', home, 'agy');
       const preflight = stubDeletionPreflight();
@@ -379,21 +394,6 @@ describe('managed conversation recovery', () => {
       };
       if (blocker === 'storage') preflight.mockRejectedValue(new Error('Unconfirmed main ACP ownership'));
       if (blocker === 'worker') vi.spyOn(delegation, 'assertThreadDeletionAllowed').mockRejectedValue(new Error('Active worker'));
-      if (blocker.startsWith('worker ')) {
-        const lane = (await delegation.laneStore.acquire({ threadId: target.id, workingDirectory: home,
-          backend: 'agy', workspaceGeneration: 0 })).lane;
-        await delegation.laneStore.markReady(lane.id);
-        // Cleanup considers both home roots, even when they differ.
-        const other = path.join(home, 'other-home');
-        process.env.HOME = other;
-        const directory = path.join(other, '.remote-cli', 'agy-sessions');
-        await fs.mkdir(directory, { recursive: true });
-        const pointer = path.join(directory, lane.executorThreadId + '.json');
-        if (blocker === 'worker archive') {
-          await fs.writeFile(pointer, JSON.stringify({ id: 'prior-worker', transport: 'acp' }));
-          detachAgySelection(pointer);
-        } else await fs.writeFile(pointer + '.allocation-unconfirmed', '{}');
-      }
       await command('/thread delete guarded');
       expect(response('/thread delete guarded')).toMatchObject({ success: false });
       expect(cancel).not.toHaveBeenCalled();
@@ -402,6 +402,55 @@ describe('managed conversation recovery', () => {
       expect(remove).not.toHaveBeenCalled();
       expect(bridge.close).not.toHaveBeenCalled();
       expect(manager.getThread(target.id)).toBeDefined();
+    });
+
+  it.each(['worker archive', 'worker allocation', 'worker recovery-records', 'worker conflict'] as const)(
+    'allows parent logical deletion while retaining AGY worker native files byte-identically (%s)', async kind => {
+      const target = await manager.createThread('agy-parent', home, 'agy');
+      const lane = (await delegation.laneStore.acquire({ threadId: target.id, workingDirectory: home,
+        backend: 'agy', workspaceGeneration: 0 })).lane;
+      if (kind === 'worker conflict') {
+        await delegation.laneStore.markRunning(lane.id);
+        await delegation.laneStore.recordNativeCaptureFailure(lane.id, 0);
+        await delegation.laneStore.markShutdownConfirmed(lane.id, 0);
+        await delegation.laneStore.markDirty(lane.id, 'Capture failed after confirmed exit');
+      } else {
+        await delegation.laneStore.markReady(lane.id);
+      }
+      const other = path.join(home, 'other-home');
+      process.env.HOME = other;
+      const sessionsDir = path.join(other, '.remote-cli', 'agy-sessions');
+      const workerHome = path.join(other, '.remote-cli', 'agy-homes', lane.executorThreadId);
+      await fs.mkdir(sessionsDir, { recursive: true });
+      await fs.mkdir(workerHome, { recursive: true });
+      const nativeFile = path.join(workerHome, 'history.db');
+      await fs.writeFile(nativeFile, 'worker-native-bytes');
+      const pointer = path.join(sessionsDir, lane.executorThreadId + '.json');
+      if (kind === 'worker archive') {
+        await fs.writeFile(pointer, JSON.stringify({ id: 'prior-worker', transport: 'acp' }));
+        detachAgySelection(pointer);
+      } else if (kind === 'worker allocation') {
+        await fs.writeFile(pointer + '.allocation-unconfirmed', 'alloc-evidence');
+      } else if (kind === 'worker recovery-records') {
+        await fs.mkdir(path.join(pointer + '.recovery-records', 'batch-1'), { recursive: true });
+        await fs.writeFile(path.join(pointer + '.recovery-records', 'batch-1', 'marker'), 'rec-evidence');
+      } else {
+        await fs.writeFile(pointer, JSON.stringify({ id: 'conflict-worker', transport: 'acp' }));
+      }
+      await command('/thread delete agy-parent');
+      expect(response('/thread delete agy-parent')).toMatchObject({ success: true });
+      expect(manager.getThread(target.id)).toBeUndefined();
+      // Native worker files must remain byte-identical on disk.
+      expect(await fs.readFile(nativeFile, 'utf8')).toBe('worker-native-bytes');
+      if (kind === 'worker archive') {
+        expect((await fs.readdir(pointer + '.detached-acp')).length).toBeGreaterThan(0);
+      } else if (kind === 'worker allocation') {
+        expect(await fs.readFile(pointer + '.allocation-unconfirmed', 'utf8')).toBe('alloc-evidence');
+      } else if (kind === 'worker recovery-records') {
+        expect(await fs.readFile(path.join(pointer + '.recovery-records', 'batch-1', 'marker'), 'utf8')).toBe('rec-evidence');
+      } else {
+        expect(await fs.readFile(pointer, 'utf8')).toBe(JSON.stringify({ id: 'conflict-worker', transport: 'acp' }));
+      }
     });
 
   it.each(['/abort', '/clear', '/new'])('completes admission cancellation once during attachment initialization via %s', async recovery => {

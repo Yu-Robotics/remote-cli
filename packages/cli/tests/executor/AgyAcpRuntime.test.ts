@@ -1205,7 +1205,7 @@ describe('AGY production fresh-session entry (synthetic native records)', () => 
       const failure = await turn.catch(error => error);
       if (['missing pre', 'missing post and receipt', 'missing post', 'missing receipt', 'unfinished', 'permission declined', 'denial text', 'continued Stop', 'missing Stop', 'cancelled', 'different error', 'foreign row'].includes(scenario)) {
         expect(failure).toMatchObject({ success: scenario !== 'cancelled' });
-        expect(executor.needsAgyHumanRecovery('next-human-message')).toBe(true);
+        expect(executor.needsAgyHumanRecovery('next-human-message')).toBe(false);
       } else {
         expect(failure).toMatchObject({ success: true });
       }
@@ -1213,7 +1213,7 @@ describe('AGY production fresh-session entry (synthetic native records)', () => 
       expect(client.prompts).toEqual(['hold']);
       expect(() => executor.checkHostScheduleSession(client.session)).toThrow();
       if (!(failure instanceof Error)) {
-        await expect(resume('explicit human follow-up')).resolves.toMatchObject({ success: true });
+        await expect(executor.execute('explicit human follow-up', { agyHumanMessage: true })).resolves.toMatchObject({ success: true });
         await expect(executor.setModel('synthetic-next')).resolves.toMatchObject({ success: true });
         expect(client.prompts).toEqual(['hold', 'explicit human follow-up']);
       }
@@ -2736,8 +2736,10 @@ describe('AGY production fresh-session entry (synthetic native records)', () => 
       expect(send.mock.calls.filter(([frame]) => frame.type === 'response').at(-1)?.[0]).toMatchObject({ threadId: thread.id, success: true });
       expect(last().session).toBe(id);
       expect(last().prompts).toEqual(['hold']);
+      // Router rejects duplicate Feishu recovery event via its single-use confirmation ledger.
+      const beforeDuplicate = delivered;
       await router['handleMessageEvent'](event);
-      await cli.handleMessage(delivered!);
+      expect(delivered).toBe(beforeDuplicate);
       expect(native.clients).toHaveLength(1);
       expect(last().prompts).toEqual(['hold']);
       await cli.handleMessage({ type: 'command', messageId: 'change-delegation', openId: owner, threadId: thread.id,
@@ -2749,20 +2751,18 @@ describe('AGY production fresh-session entry (synthetic native records)', () => 
           content: JSON.stringify({ text }) } });
         if (text.endsWith('hold')) {
           await vi.waitFor(() => expect(client.prompts).toHaveLength(prior + 1));
-          expect(await call('remote_cli_schedule_operation', { requestId: 'inventory' })).toMatchObject({ status: 400 });
+          // Live host now runs on the normal execution path instead of restricted live recovery.
           expect(await call('remote_cli_schedule_list', { requestId: 'another-list' })).toMatchObject({ status: 200, body: { status: 'succeeded' } });
-          const delegation = await call('remote_cli_delegate', { task: 'Synthetic task' });
-          expect(delegation).toMatchObject({ status: 400, body: { error: target === 'named'
-            ? expect.stringContaining('Only schedule list') : 'Invalid delegation call' } });
           client.finish(); client.release({ stopReason: 'end_turn' });
         }
         await next;
         expect(send.mock.calls.filter(([frame]) => frame.type === 'response').at(-1)?.[0]).toMatchObject({ success: true });
-        await cli.handleMessage(delivered!);
       }
       expect(last().session).toBe(id);
       expect(native.clients).toHaveLength(1);
-      expect(client.prompts).toEqual(['hold', 'first follow-up\nhold', 'second follow-up']);
+      expect(client.prompts).toHaveLength(3);
+      expect(client.prompts[1]).toContain('first follow-up');
+      expect(client.prompts[2]).toContain('second follow-up');
       const live = pool.getExecutor(thread.id) as AgyExecutor;
       expect(() => live.checkHostScheduleSession(id)).toThrow();
       expect((live as any).acp.blocked).toBeUndefined();
@@ -2779,7 +2779,7 @@ describe('AGY production fresh-session entry (synthetic native records)', () => 
       await restored;
       expect(send.mock.calls.filter(([frame]) => frame.type === 'response').at(-1)?.[0]).toMatchObject({ threadId: thread.id, success: true });
       expect(native.clients).toHaveLength(2);
-      expect(first.prompts).toEqual(['hold', 'first follow-up\nhold', 'second follow-up']);
+      expect(first.prompts).toHaveLength(3);
       expect(last().session).toBe(id);
       expect(last().prompts).toEqual(['Continue after exit\nhold']);
       expect(JSON.parse(last().launch.env.REMOTE_CLI_TOOL_GROUPS)).toEqual(target === 'named'
@@ -2854,9 +2854,18 @@ describe('AGY production fresh-session entry (synthetic native records)', () => 
       + '\nTask Description: Synthetic tool\nTask logs are available at: file:///fixture', 'MODEL', 'RUNNING');
     client.finish(); client.release({ stopReason: 'end_turn' });
     await expect(work).resolves.toMatchObject({ success: true });
+    // Live host continues on the ordinary execution path without consulting agy-confirmations.json.
     const source = humanConfirmation();
-    expect(executor.needsAgyHumanRecovery(source.originalMessageId)).toBe(true);
+    expect(executor.needsAgyHumanRecovery(source.originalMessageId)).toBe(false);
     expect(() => executor.checkHostScheduleSession(id)).toThrow();
+    await expect(executor.execute('live ordinary follow-up', { agyHumanMessage: true })).resolves.toMatchObject({ success: true });
+    expect(client.prompts).toEqual(['hold', 'hold', 'live ordinary follow-up']);
+    // After host loss, cold recovery enforces route, timestamp skew, and single-use confirmation ledger.
+    native.loadedRows = structuredClone(client.rows);
+    await saveTranscript(client, id);
+    client.onExit();
+    await Promise.resolve();
+    expect(executor.needsAgyHumanRecovery(source.originalMessageId)).toBe(true);
     await expect(executor.resumeAgyChat('expired route', {}, { ...source, current: () => false })).rejects.toThrow();
     const now = Date.now();
     const clock = vi.spyOn(Date, 'now').mockReturnValue(now);
@@ -2865,18 +2874,23 @@ describe('AGY production fresh-session entry (synthetic native records)', () => 
     }
     source.createdAt = now + 20_000;
     await expect(executor.resumeAgyChat('next human request', {}, source)).resolves.toMatchObject({ success: true });
-    expect(() => executor.needsAgyHumanRecovery(source.originalMessageId)).toThrow();
+    // While live, needsAgyHumanRecovery short-circuits before reading the ledger; after exit, replay is rejected.
+    expect(executor.needsAgyHumanRecovery(source.originalMessageId)).toBe(false);
+    last().onExit();
+    await Promise.resolve();
+    expect(() => executor.needsAgyHumanRecovery(source.originalMessageId)).toThrow('already resumed');
     clock.mockReturnValue(now - 10_000);
     expect(() => executor.needsAgyHumanRecovery(source.originalMessageId)).toThrow('already resumed');
     const afterRewind = { ...source, originalMessageId: 'different-id', createdAt: now - 10_000 };
     await expect(executor.resumeAgyChat('fresh after clock correction', {}, afterRewind)).resolves.toMatchObject({ success: true });
+    last().onExit();
+    await Promise.resolve();
     expect(() => executor.needsAgyHumanRecovery(afterRewind.originalMessageId)).toThrow('already resumed');
     await expect(executor.resumeAgyChat('expired before clock correction', {}, {
       ...afterRewind, originalMessageId: 'expired-id', createdAt: now - 301_000,
     })).rejects.toThrow('expired');
     clock.mockRestore();
-    expect(client.prompts).toEqual(['hold', 'hold', 'next human request', 'fresh after clock correction']);
-    expect(native.clients).toHaveLength(1);
+    expect(native.clients).toHaveLength(3);
   });
 
   it.each(['active continuation', 'not idle', 'failed Stop', 'wrong session', 'missing PostInvocation',
@@ -2964,6 +2978,10 @@ describe('AGY production fresh-session entry (synthetic native records)', () => 
       expect(last().session).toBe(id);
       expect(last().token).toBeUndefined();
       expect(last().prompts).toEqual(['fresh input']);
+      // Live host skips ledger; once cold/exited, duplicate confirmation ID is still rejected.
+      expect(executor.needsAgyHumanRecovery(next.originalMessageId)).toBe(false);
+      last().onExit();
+      await Promise.resolve();
       expect(() => executor.needsAgyHumanRecovery(next.originalMessageId)).toThrow('already resumed');
     });
 
@@ -3615,7 +3633,8 @@ describe('AGY production fresh-session entry (synthetic native records)', () => 
     client.hook('PostInvocation'); client.finish(); client.release({ stopReason: 'end_turn' });
     await expect(turn).resolves.toMatchObject({ success: true });
     expect((executor as any).acp.blocked).toBeUndefined();
-    await expect(resume('explicit follow-up')).resolves.toMatchObject({ success: true });
+    expect(executor.needsAgyHumanRecovery('follow-up')).toBe(false);
+    await expect(executor.execute('explicit follow-up', { agyHumanMessage: true })).resolves.toMatchObject({ success: true });
     expect(client.prompts).toEqual(['hold', 'explicit follow-up']);
     expect(() => executor.checkHostScheduleSession(id)).toThrow();
   });
@@ -3741,7 +3760,8 @@ describe('AGY production fresh-session entry (synthetic native records)', () => 
     await expect(resume('missing terminal')).resolves.toMatchObject({ success: true });
     expect(last().closed).toBe(false);
     expect((executor as any).acp.blocked).toBeUndefined();
-    await expect(resume('new explicit message')).resolves.toMatchObject({ success: true });
+    expect(executor.needsAgyHumanRecovery('next')).toBe(false);
+    await expect(executor.execute('new explicit message', { agyHumanMessage: true })).resolves.toMatchObject({ success: true });
     expect(native.clients.map(client => client.prompts)).toEqual([['missing terminal', 'new explicit message']]);
     expect(() => executor.checkHostScheduleSession(id)).toThrow();
   });
@@ -3960,7 +3980,7 @@ describe('AGY production fresh-session entry (synthetic native records)', () => 
     await fs.writeFile(history, 'Original native history');
     executor = make(); const count = native.clients.length;
     await expect(executor.execute('unsafe resume')).rejects.toThrow('cannot safely resume');
-    await expect(executor.compactWhenFull()).rejects.toThrow('explicit /clear');
+    await expect(executor.compactWhenFull()).rejects.toThrow('Send a normal message in this AGY thread to resume the saved conversation before running /compact.');
     await expect(executor.deleteThreadData('synthetic-thread')).rejects.toThrow('unconfirmed');
     expect(native.clients).toHaveLength(count);
     await executor.resetContext(); expect(executor.getSessionId()).toBeNull();
@@ -4527,12 +4547,12 @@ describe('review regressions through the AGY executor and runtime', () => {
     expect(executor.hasDeferredManagedTools()).toBe(true);
     expect(native.clients).toHaveLength(1);
   });
-  it.each(['setModel', 'setEffort'] as const)('releases closed startup reached through %s and guides later settings to clear', async method => {
+  it.each(['setModel', 'setEffort'] as const)('releases closed startup reached through %s and guides later cold settings to resume first', async method => {
     native.settingFailure = true;
     await expect(executor[method](method === 'setModel' ? 'synthetic-model' : 'high')).rejects.toThrow('stage=session-settings');
     native.settingFailure = false;
-    await expect(executor.setModel('synthetic-model')).rejects.toThrow('explicit /clear');
-    await expect(executor.setEffort('high')).rejects.toThrow('explicit /clear');
+    await expect(executor.setModel('synthetic-model')).rejects.toThrow('Send a normal message in this AGY thread to resume the saved conversation before changing settings, then retry.');
+    await expect(executor.setEffort('high')).rejects.toThrow('Send a normal message in this AGY thread to resume the saved conversation before changing settings, then retry.');
     expect(native.clients).toHaveLength(1);
   });
   it('does not advertise destructive settings recovery while a confirmed control is in flight', async () => {

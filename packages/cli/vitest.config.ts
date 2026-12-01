@@ -18,6 +18,7 @@ export const realGitTestFiles = [
   'tests/delegation/DelegatedWorkspaceReclamation.test.ts',
   'tests/delegation/DelegatedWorkspaceHistoryDelivery.test.ts',
   'tests/delegation/DelegationGitLifecycle.test.ts',
+  'tests/delegation/DelegationR2Recovery.test.ts',
   'tests/delegation/DelegationWorktrees.test.ts',
   'tests/delegation/DelegationDisposableLifecycle.test.ts',
   'tests/delegation/DisposableWorkspace.test.ts',

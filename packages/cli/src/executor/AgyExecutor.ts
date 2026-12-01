@@ -1,6 +1,6 @@
 import { AgyHostScheduleUnavailable, AgyManualResumeScheduleSkip } from '../scheduling/types';
 import { AgyAcpRuntime } from './agy/AgyAcpRuntime';
-import { agyHostScheduleHistory, agyOwnershipReview, agySavedSelectionDeletion, archiveAgyRecoveryRecords, detachAgySelection } from './agy/AgySessionSelection';
+import { agyHostScheduleHistory, agyOwnershipReview, agySavedSelectionDeletion, archiveAgyRecoveryRecords, detachAgySelection, loadAgySessionPointer } from './agy/AgySessionSelection';
 import { createHash, randomUUID } from 'crypto';
 import { isDeepStrictEqual } from 'util';
 import type { AgyCommandCheckpoint } from './agy/AgyCommandTasks';
@@ -175,10 +175,13 @@ export class AgyExecutor implements IExecutor {
       this.agyHome = path.join(os.homedir(), '.remote-cli', 'agy-homes', this.threadId);
     } else this.sessionFilePath = path.join(this.currentWorkingDirectory, '.agy-session');
     this.allocationUnconfirmed = fs.existsSync(this.sessionFilePath + '.allocation-unconfirmed');
-    if (fs.existsSync(this.sessionFilePath)) {
-      const pointer = JSON.parse(fs.readFileSync(this.sessionFilePath, 'utf8'));
-      if (typeof pointer.id !== 'string' || !/^[a-zA-Z0-9_-]{1,128}$/.test(pointer.id)) throw new Error('Saved AGY identity is invalid; retained state was not changed.');
-      this.conversationId = pointer.id; this.legacy = pointer.transport !== 'acp'; this.acpLeaseUnconfirmed = !this.legacy;
+    const loadedPointer = loadAgySessionPointer(this.sessionFilePath);
+    if (loadedPointer.kind === 'valid') {
+      this.conversationId = loadedPointer.pointer.id;
+      this.legacy = loadedPointer.pointer.transport !== 'acp';
+      this.acpLeaseUnconfirmed = !this.legacy;
+    } else if (loadedPointer.kind === 'corrupt') {
+      console.warn(`[AgyExecutor] Quarantined corrupt AGY session pointer to ${path.basename(loadedPointer.quarantinedPath)}.`);
     }
     // Persisted recovery records describe old hosts; only this runtime can own live schedules.
     if (this.delegationWorker && fs.existsSync(this.sessionFilePath + '.worker-policy')) {
@@ -472,11 +475,10 @@ export class AgyExecutor implements IExecutor {
   }
 
   needsAgyHumanRecovery(originalMessageId: string): boolean {
+    if ((this.acp && !this.acp.exitedBetweenTurns) || this.resumeCurrent || !this.conversationId || this.legacy || this.delegationWorker) return false;
     const file = path.join(fs.realpathSync(os.homedir()), '.remote-cli', 'agy-confirmations.json');
     const key = createHash('sha256').update(originalMessageId).digest('hex');
     if (Object.hasOwn(this.readRecoveryReceipts(file, Date.now()).receipts, key)) throw new Error('This Feishu message already resumed AGY.');
-    if (this.acp?.needsHumanContinuation) return true;
-    if ((this.acp && !this.acp.exitedBetweenTurns) || this.resumeCurrent || !this.conversationId || this.legacy || this.delegationWorker) return false;
     const pointer = this.hostSelection(this.conversationId);
     return !Object.hasOwn(pointer, 'hostScheduleCheckpoint') || this.historyChangedOnBoundDatabase(this.conversationId, pointer);
   }
@@ -523,7 +525,7 @@ export class AgyExecutor implements IExecutor {
         throw new Error('AGY worker assignment no longer matches the selected session.');
       }
       const { verifyAgyDeletionTarget } = await import('../delegation/AgySessionDeletion');
-      await verifyAgyDeletionTarget(assignment.target, false, false);
+      await verifyAgyDeletionTarget(assignment.target, false, false, true);
     }
     // A later clean turn does not remove older unfinished rows from the native history.
     const recoverWorkerAssignment = !!target && this.workerProof?.closed === true
@@ -953,9 +955,18 @@ export class AgyExecutor implements IExecutor {
       throw new Error('AGY recovery requires one fresh human text message on the original idle chat.');
     }
     const id = this.conversationId;
+    if (this.acp && !this.acp.exitedBetweenTurns) {
+      throw new Error('The live AGY host does not require cold recovery.');
+    }
     this.assertHostScheduleOwner(id);
     const source = { ...confirmation };
-    this.checkConfirmation(source);
+    const now = Date.now();
+    this.checkConfirmation(source, now);
+    const receiptFile = path.join(fs.realpathSync(os.homedir()), '.remote-cli', 'agy-confirmations.json');
+    const { updatedAt, receipts } = this.readRecoveryReceipts(receiptFile, now);
+    if (source.createdAt <= updatedAt - FEISHU_MESSAGE_MAX_AGE_MS) throw new Error('The original Feishu message expired.');
+    const receiptKey = createHash('sha256').update(source.originalMessageId).digest('hex');
+    if (Object.hasOwn(receipts, receiptKey)) throw new Error('This Feishu message was already consumed for AGY recovery.');
     const currentRoute = source.current;
     const questionRouteCurrent = source.routeCurrent ?? currentRoute;
     const questionRouteKey = source.routeKey;
@@ -982,20 +993,6 @@ export class AgyExecutor implements IExecutor {
         this.consumeConfirmation(answer);
       },
     };
-    if (this.acp && !this.acp.exitedBetweenTurns) {
-      const runtime = this.acp;
-      questionRuntime = runtime;
-      if (!runtime.needsHumanContinuation || runtime.sessionId !== id) throw new Error('The AGY host has no settled human continuation.');
-      this.isProcessing = true;
-      try {
-        return await runtime.execute(message, turn, () => {
-          this.assertHostScheduleOwner(id);
-          if (runtime !== this.acp) throw new Error('The live AGY host changed before dispatch.');
-          this.verifyLiveMainSelection(id);
-          this.consumeConfirmation(source);
-        }, questionAuth);
-      } finally { this.isProcessing = false; }
-    }
     const selection = this.manualSelection(id);
     this.transitioning = true;
     try {
@@ -1017,7 +1014,7 @@ export class AgyExecutor implements IExecutor {
       let completed = false;
       try {
         const result = await runtime.execute(message, { ...turn, attachments: undefined }, undefined, questionAuth);
-        completed = result.success;
+        completed = result.success || runtime.lastTurnSettledNormally;
         return result;
       } finally {
         if (!completed && !runtime.needsHumanContinuation) {
@@ -1150,7 +1147,31 @@ export class AgyExecutor implements IExecutor {
     }
     this.shutdownUncertain = false;
   }
-  async abort(reason?: 'cancelled' | 'timed_out'): Promise<boolean> { return await this.acp?.abort(reason) ?? false; }
+  private async retireUnsettledRuntime(runtime: AgyAcpRuntime): Promise<void> {
+    if (this.acp !== runtime || this.delegationWorker || runtime.hasJobs) return;
+    this.shutdownUncertain = true;
+    try {
+      await runtime.close();
+    } catch {
+      // Keep this.acp attached and shutdownUncertain=true so retirement stays
+      // retryable without pretending the process exited or permitting overlap.
+      return;
+    }
+    this.shutdownUncertain = false;
+    if (this.acp === runtime) {
+      this.acp = undefined;
+      if (this.conversationId) this.awaitingManualRecovery = true;
+    }
+  }
+  async abort(reason?: 'cancelled' | 'timed_out'): Promise<boolean> {
+    if (this.acp && !this.delegationWorker && (this.shutdownUncertain || this.acp.canRetireUnsettledRequest)) {
+      if (reason === 'timed_out') return false;
+      if (this.isProcessing || this.transitioning) return false;
+      await this.retireUnsettledRuntime(this.acp);
+      return !this.shutdownUncertain;
+    }
+    return await this.acp?.abort(reason) ?? false;
+  }
   abortStatusMessage(): string {
     return this.acp?.hasJobs ? 'AGY foreground interrupted; native timers may still queue reminders and dispatch is blocked. Inspect /schedule list. No work is replayed.'
       : 'AGY foreground cancelled. Completed tool side effects remain; unconfirmed outcomes stay blocked.';
@@ -1173,10 +1194,12 @@ export class AgyExecutor implements IExecutor {
   private async settings(change: { model?: string; effort?: string; mode?: string; resetModel?: boolean; resetEffort?: boolean }): Promise<void> {
     this.assertNoRetainedSchedules();
     if (this.isBusy() || this.isDestroyed) throw new Error('AGY is busy or destroyed.');
-    if (!this.acp && this.conversationId && !this.delegationWorker && !this.legacy
-      && Object.hasOwn(this.hostSelection(this.conversationId), 'hostScheduleCheckpoint')) {
-      // Loading consumes the checkpoint before a native control can run.
-      this.cleanHostSelection(this.conversationId);
+    if (!this.acp && this.conversationId && !this.delegationWorker && !this.legacy && !this.resumeCurrent) {
+      const pointer = this.hostSelection(this.conversationId);
+      if (Object.hasOwn(pointer, 'hostScheduleCheckpoint')) {
+        // Loading consumes the checkpoint before a native control can run.
+        this.cleanHostSelection(this.conversationId);
+      }
       throw new Error('Send a normal message in this AGY thread to resume the saved conversation before changing settings, then retry.');
     }
     this.transitioning = true;
@@ -1187,7 +1210,9 @@ export class AgyExecutor implements IExecutor {
         this.allocationUnconfirmed = true;
         await this.nativeCaptureFailure?.();
       }
-      if (runtime && !runtime.running && !this.delegationWorker) this.acp = undefined;
+      if (runtime && !runtime.running && !this.delegationWorker) {
+        this.acp = undefined;
+      }
       throw error;
     }
     finally { this.transitioning = false; }
@@ -1311,24 +1336,49 @@ export class AgyExecutor implements IExecutor {
     });
   }
 
+  private redactCatalogDiagnostic(raw: unknown): string {
+    let text = stripAnsi(typeof raw === 'string' ? raw : raw instanceof Error ? raw.message : String(raw ?? ''))
+      .replace(/[\r\n\t]+/g, ' ');
+    for (const candidate of [this.agyHome, os.homedir()]) {
+      if (candidate && candidate.length > 1) text = text.split(candidate).join('[PATH]');
+    }
+    text = text
+      .replace(/(?:Bearer\s+\S+|token[=:\s]+\S+|ya29\.[A-Za-z0-9._-]+|sk-[A-Za-z0-9_-]+)/gi, '[REDACTED]')
+      .replace(/(?:\/(?:home|Users)\/[^\s'"]+|[A-Za-z]:\\Users\\[^\s'"]+)/g, '[PATH]')
+      .trim();
+    return text.length > 200 ? text.slice(0, 197) + '...' : text;
+  }
+
   async listModels(context?: { threadId: string }): Promise<ExecutorModelInfo[]> {
     // An existing thread may have its own provider settings. Before its first
     // launch (including metadata previews), query the shared account directly.
     if (context && !/^[a-zA-Z0-9_-]{1,128}$/.test(context.threadId)) throw new Error('Invalid AGY catalog thread ID.');
     const home = context ? path.join(os.homedir(), '.remote-cli', 'agy-homes', context.threadId) : this.agyHome;
     const env: NodeJS.ProcessEnv = { ...process.env, ...this.tokenStorageEnv };
-    if (home && fs.existsSync(path.join(home, '.gemini', 'antigravity-cli'))) {
-      this.linkFileToken(home);
-      env.HOME = home;
-      env.USERPROFILE = home;
+    try {
+      if (home && fs.existsSync(path.join(home, '.gemini', 'antigravity-cli'))) {
+        this.linkFileToken(home);
+        env.HOME = home;
+        env.USERPROFILE = home;
+      }
+    } catch (error) {
+      console.warn('[AgyExecutor] Model catalog setup failed:', this.redactCatalogDiagnostic(error));
+      throw error;
     }
     return new Promise((resolve, reject) => {
       execFile(
         this.agyCommand,
         ['models'],
         { cwd: this.currentWorkingDirectory, env, timeout: 10_000, maxBuffer: 1024 * 1024 },
-        (error, stdout) => {
+        (error, stdout, stderr) => {
           if (error) {
+            const err = error as NodeJS.ErrnoException & { killed?: boolean; signal?: NodeJS.Signals | null };
+            console.warn('[AgyExecutor] Model catalog query failed:', {
+              code: err.code ?? null,
+              signal: err.signal ?? null,
+              killed: err.killed === true,
+              detail: this.redactCatalogDiagnostic(stderr || error.message),
+            });
             reject(new Error(`Failed to list AGY models: ${error.message}`));
             return;
           }
@@ -1339,6 +1389,7 @@ export class AgyExecutor implements IExecutor {
             }
             resolve(models);
           } catch (parseError) {
+            console.warn('[AgyExecutor] Model catalog parse failed:', this.redactCatalogDiagnostic(parseError));
             reject(parseError);
           }
         }
@@ -1360,7 +1411,9 @@ export class AgyExecutor implements IExecutor {
 
   async compactWhenFull(onStream?: (chunk: string) => void): Promise<ExecuteResult> {
     this.assertNoRetainedSchedules();
-    if (this.acpLeaseUnconfirmed && !this.acp) throw new Error('Saved AGY ACP chat cannot safely resume or compact. Use explicit /clear to select a fresh conversation when no schedule owner remains; original history is retained.');
+    if (this.acpLeaseUnconfirmed && !this.acp) {
+      throw new Error('Send a normal message in this AGY thread to resume the saved conversation before running /compact.');
+    }
     if (!this.acp && !this.conversationId) {
       return { success: true, output: 'No active conversation to compact.' };
     }
@@ -1390,8 +1443,19 @@ export class AgyExecutor implements IExecutor {
 
   canRetireAgySelection(threadId: string): boolean {
     if (this.delegationWorker || threadId !== this.threadId) throw new Error('AGY deletion requires the original main thread.');
-    this.assertScheduleResettable(true);
     if (this.isBusy() || this.acp && !this.acp.canRetireForContextReset) throw new Error('AGY native work is still active.');
+    if (this.scheduleOwner && this.scheduleOwner.sessionId !== this.conversationId) {
+      throw new Error(`AGY schedule owner does not match the original conversation. ${agyOwnershipReview}`);
+    }
+    if (this.scheduleOwner && !this.scheduleOwner.retired && !this.acp?.canRetireForContextReset) {
+      throw new Error(`AGY native notifications have unresolved ownership. ${agyOwnershipReview}`);
+    }
+    if (fs.existsSync(this.sessionFilePath + '.recovery-records')
+      || this.allocationUnconfirmed || fs.existsSync(this.sessionFilePath + '.allocation-unconfirmed')
+      || fs.existsSync(this.sessionFilePath + '.checkpoint.lock')
+      || (!this.scheduleOwner && fs.existsSync(this.sessionFilePath + '.native-schedules'))) {
+      return false;
+    }
     if (!this.acp || !this.conversationId || this.legacy) return false;
     if (this.acp.sessionId !== this.conversationId) throw new Error('AGY session ownership changed before deletion.');
     const stat = fs.lstatSync(this.sessionFilePath, { bigint: true });
@@ -1410,8 +1474,8 @@ export class AgyExecutor implements IExecutor {
     const owned = this.canRetireAgySelection(threadId);
     this.retiringSelection = true;
     try { await this.destroy(); } finally { this.retiringSelection = false; }
-    this.assertScheduleResettable();
     if (owned) {
+      this.assertScheduleResettable();
       if (this.acpLeaseUnconfirmed || !this.canRetireAgySelection(threadId)) throw new Error('AGY session retirement is unconfirmed.');
       fs.unlinkSync(this.sessionFilePath);
       syncDirectory(path.dirname(this.sessionFilePath));

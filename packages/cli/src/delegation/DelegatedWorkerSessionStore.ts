@@ -189,6 +189,9 @@ export class DelegatedWorkerSessionStore {
   // Quarantine is sticky for this store lifetime; never reload over active lanes.
   private readonly quarantinedRecords = new Set<string>();
   private readonly allocatedLanes = new Set<string>();
+  // Populated strictly at startup load() for pre-restart dirty lanes with unset shutdown proof;
+  // never populated by in-process markDirty() calls.
+  private readonly startupDirtyLanes = new Set<string>();
   private writes: Promise<void> = Promise.resolve();
 
   constructor(private readonly directory = path.join(os.homedir(), '.remote-cli', 'delegation-workers'),
@@ -493,6 +496,18 @@ export class DelegatedWorkerSessionStore {
       .map(clone);
   }
 
+  async getLane(id: string): Promise<DelegatedWorkerLane | undefined> {
+    if (!UUID_RE.test(id)) return undefined;
+    await this.initialize();
+    if (this.quarantinedRecords.has(`${id}.json`)) return undefined;
+    const lane = this.lanes.get(id);
+    return lane ? clone(lane) : undefined;
+  }
+
+  isStartupDirtyEligible(id: string): boolean {
+    return this.startupDirtyLanes.has(id);
+  }
+
   async cleanupCandidates(): Promise<DelegatedWorkerLane[]> {
     await this.initialize();
     this.assertCompleteInventory();
@@ -506,6 +521,7 @@ export class DelegatedWorkerSessionStore {
       const changed: DelegatedWorkerLane[] = [];
       for (const lane of this.lanes.values()) {
         if (lane.nativeDeleteRequested || lane.threadId !== threadId || lane.workspaceGeneration >= currentGeneration) continue;
+        if (lane.backend === 'agy' && lane.contextRetired && lane.nativeHistoryExitUnconfirmed) continue;
         const next: DelegatedWorkerLane = { ...lane, state: 'dirty', cleanupPending: true,
           cleanupError: 'Working directory changed; delegated worker context was invalidated.', updatedAt: Date.now() };
         await this.writeAndRemember(next);
@@ -515,13 +531,53 @@ export class DelegatedWorkerSessionStore {
     });
   }
 
-  async markForReset(threadId: string, backend?: DelegationBackend): Promise<DelegatedWorkerLane[]> {
+  /**
+   * Metadata-only logical retirement for a startup-loaded dirty AGY restart orphan.
+   * Re-verifies id, generation and state inside the store write queue and durably
+   * persists retirement intent using the remove() retirement shape without queuing
+   * native deletion or touching pointers/files.
+   */
+  async retireRestartOrphanAgyLane(id: string, expectedGeneration: number): Promise<DelegatedWorkerLane> {
+    if (!UUID_RE.test(id) || !validGeneration(expectedGeneration)) {
+      throw new Error('Invalid delegated worker lane reference');
+    }
+    await this.initialize();
+    return this.mutate(async () => {
+      this.assertCompleteInventory();
+      const lane = this.lanes.get(id);
+      const generation = lane?.contextGeneration ?? 0;
+      if (!lane || generation !== expectedGeneration || !this.isEligibleRetirableAgyOrphan(lane, new Set([id]))) {
+        throw new Error('Delegated AGY worker lane is not eligible for logical retirement.');
+      }
+      const retired: DelegatedWorkerLane = {
+        ...lane,
+        state: 'dirty',
+        contextRetired: true,
+        contextResetPending: false,
+        cleanupPending: false,
+        initializedPrompt: undefined,
+        lastClearedGeneration: generation,
+        contextGeneration: generation + 1,
+        shutdownConfirmedGeneration: undefined,
+        nativeGroupExitGeneration: undefined,
+        nativeHistoryExitUnconfirmed: true,
+        updatedAt: Date.now(),
+      };
+      await this.writeAndRemember(retired);
+      this.startupDirtyLanes.delete(id);
+      return clone(retired);
+    });
+  }
+
+  async markForReset(threadId: string, backend?: DelegationBackend, excludeLaneIds?: ReadonlySet<string>): Promise<DelegatedWorkerLane[]> {
     await this.initialize();
     return this.mutate(async () => {
       this.assertCompleteInventory();
       const changed: DelegatedWorkerLane[] = [];
       for (const lane of this.lanes.values()) {
         if (lane.nativeDeleteRequested || lane.threadId !== threadId || (backend && lane.backend !== backend)) continue;
+        if (excludeLaneIds?.has(lane.id)) continue;
+        if (lane.backend === 'agy' && lane.contextRetired && lane.nativeHistoryExitUnconfirmed) continue;
         const next: DelegatedWorkerLane = { ...lane, state: 'dirty', cleanupPending: true,
           shutdownConfirmedGeneration: lane.state === 'ready' ? lane.contextGeneration ?? 0 : lane.shutdownConfirmedGeneration,
           cleanupError: 'Delegated worker context was reset.', updatedAt: Date.now() };
@@ -593,22 +649,60 @@ export class DelegatedWorkerSessionStore {
     await this.mutate(async () => { this.resettableLanes(threadId); });
   }
 
+  private isEligibleRetirableAgyOrphan(lane: DelegatedWorkerLane, retirableAgyLaneIds?: ReadonlySet<string>): boolean {
+    return lane.backend === 'agy'
+      && lane.state === 'dirty'
+      && lane.cleanupPending !== true
+      && lane.shutdownConfirmedGeneration === undefined
+      && lane.contextRetired !== true
+      && lane.contextResetPending !== true
+      && lane.nativeDeleteRequested !== true
+      && lane.workspaceDiscarded !== true
+      && this.startupDirtyLanes.has(lane.id)
+      && Boolean(retirableAgyLaneIds?.has(lane.id));
+  }
+
+  private isEligibleRetainedAgyNativeDeleteOrphan(
+    lane: DelegatedWorkerLane,
+    retainedAgyNativeDeleteLaneIds?: ReadonlySet<string>,
+  ): boolean {
+    return lane.backend === 'agy'
+      && lane.state === 'dirty'
+      && lane.cleanupPending !== true
+      && lane.shutdownConfirmedGeneration === undefined
+      && lane.contextRetired !== true
+      && lane.contextResetPending !== true
+      && lane.nativeDeleteRequested === true
+      && lane.workspaceDiscarded !== true
+      && this.startupDirtyLanes.has(lane.id)
+      && Boolean(retainedAgyNativeDeleteLaneIds?.has(lane.id));
+  }
+
   /** Return lanes needing cleanup while retaining unresolved parent-reset deletions. */
-  async assertThreadDeletionAllowed(threadId: string): Promise<DelegatedWorkerLane[]> {
+  async assertThreadDeletionAllowed(
+    threadId: string,
+    options: {
+      retirableAgyLaneIds?: ReadonlySet<string>;
+      retainedAgyNativeDeleteLaneIds?: ReadonlySet<string>;
+    } = {},
+  ): Promise<DelegatedWorkerLane[]> {
     await this.initialize();
     return this.mutate(async () => {
       this.assertCompleteInventory();
       const lanes = [...this.lanes.values()].filter(lane => lane.threadId === threadId);
-      const retained = (lane: DelegatedWorkerLane) => lane.backend !== 'agy'
-        && lane.state === 'dirty' && lane.cleanupPending === false
+      const retained = (lane: DelegatedWorkerLane) => lane.state === 'dirty' && lane.cleanupPending === false
         && lane.nativeDeleteRequested === true
         && (lane.nativeDeletion?.state === 'pending' || lane.nativeDeletion?.state === 'waiting-exit')
         && !lane.nativeSession && !lane.nativeSessionHistory?.length && !lane.initializedPrompt
         && !lane.nativeHistoryExitUnconfirmed && !lane.nativeMaintenanceExitUnconfirmed && !lane.nativeSessionConflict;
-      if (lanes.some(lane => !retained(lane) && !contextResettable(lane))) {
+      const retainedAgy = (lane: DelegatedWorkerLane) =>
+        this.isEligibleRetainedAgyNativeDeleteOrphan(lane, options.retainedAgyNativeDeleteLaneIds);
+      const retirableAgy = (lane: DelegatedWorkerLane) =>
+        this.isEligibleRetirableAgyOrphan(lane, options.retirableAgyLaneIds);
+      if (lanes.some(lane => !retained(lane) && !retainedAgy(lane) && !retirableAgy(lane) && !contextResettable(lane))) {
         throw new Error('Cannot delete thread context: a Worker is active or its shutdown is unconfirmed. Wait for confirmed exit before retrying.');
       }
-      return lanes.filter(lane => !retained(lane)).map(clone);
+      return lanes.filter(lane => !retained(lane) && !retainedAgy(lane)).map(clone);
     });
   }
 
@@ -679,6 +773,14 @@ export class DelegatedWorkerSessionStore {
     // Per-record failures quarantine history, not independent fresh allocation.
     // Directory failures still reject admission; no partial directory scan is used.
     const loaded = new Map<string, DelegatedWorkerLane>();
+    const startupDirty = new Set<string>();
+    const isStartupDirtyCandidate = (lane: DelegatedWorkerLane): boolean =>
+      lane.state === 'dirty'
+      && lane.cleanupPending !== true
+      && lane.shutdownConfirmedGeneration === undefined
+      && lane.contextRetired !== true
+      && lane.contextResetPending !== true
+      && lane.workspaceDiscarded !== true;
     try {
       await fs.mkdir(this.directory, { recursive: true, mode: 0o700 });
       const names = await fs.readdir(this.directory);
@@ -707,8 +809,10 @@ export class DelegatedWorkerSessionStore {
               cleanupError: lane.cleanupError ?? 'The CLI stopped before worker cleanup was confirmed.', updatedAt: Date.now() };
             await this.writeRecord(dirty);
             loaded.set(id, dirty);
+            if (isStartupDirtyCandidate(dirty)) startupDirty.add(id);
           } else {
             loaded.set(id, lane);
+            if (isStartupDirtyCandidate(lane)) startupDirty.add(id);
           }
         } catch { this.quarantine(name); }
       }
@@ -718,6 +822,7 @@ export class DelegatedWorkerSessionStore {
       throw new Error('Cannot load delegated worker inventory. Check local CLI storage and repair unreadable or invalid lane records before retrying /clear.', { cause });
     }
     for (const [id, lane] of loaded) this.lanes.set(id, lane);
+    for (const id of startupDirty) this.startupDirtyLanes.add(id);
   }
 
   private assertIdentity(identity: DelegatedWorkerLaneIdentity): void {
@@ -753,15 +858,17 @@ export class DelegatedWorkerSessionStore {
       if (Buffer.byteLength(serialized) > 64 * 1024) throw new Error('Delegated worker record exceeds its retained metadata limit');
       // Windows FlushFileBuffers requires a writable handle. Keep the exclusive
       // creation handle through writing and syncing, before publishing the record.
+      const durableSync = Boolean(lane.nativeSession || lane.nativeSessionHistory?.length
+        || lane.nativeDeleteRequested || lane.nativeGroupExitGeneration !== undefined || lane.contextRetired);
       const handle = await fs.open(temporary, 'wx', 0o600);
       try {
         await handle.writeFile(serialized);
-        if (lane.nativeSession || lane.nativeSessionHistory?.length || lane.nativeDeleteRequested || lane.nativeGroupExitGeneration !== undefined) {
+        if (durableSync) {
           await handle.sync();
         }
       } finally { await handle.close(); }
       await replaceAtomicFile(temporary, file);
-      if (lane.nativeSession || lane.nativeSessionHistory?.length || lane.nativeDeleteRequested || lane.nativeGroupExitGeneration !== undefined) syncDirectory(this.directory);
+      if (durableSync) syncDirectory(this.directory);
     } finally {
       await fs.rm(temporary, { force: true }).catch(() => undefined);
     }

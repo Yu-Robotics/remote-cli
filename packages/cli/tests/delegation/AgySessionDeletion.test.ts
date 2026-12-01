@@ -6,7 +6,7 @@ import path from 'path';
 import { createRequire } from 'module';
 import { LinuxHistoryAnchor } from '../../src/delegation/LinuxHistoryAnchor';
 import { captureAgyDeletionTarget, deleteOwnedAgySession, validAgyDeletionPreparation,
-  validAgyDeletionTarget, type AgyDeletionPreparation, type AgyDeletionTarget } from '../../src/delegation/AgySessionDeletion';
+  validAgyDeletionTarget, verifyAgyDeletionTarget, type AgyDeletionPreparation, type AgyDeletionTarget } from '../../src/delegation/AgySessionDeletion';
 
 const capabilities = vi.hoisted(() => ({ sqlite: true }));
 vi.mock('module', async importOriginal => {
@@ -317,5 +317,85 @@ describe('AGY exact owned history cleanup', () => {
     vi.mocked(os.homedir).mockReturnValue(home);
     vi.spyOn(process, 'platform', 'get').mockReturnValue('freebsd');
     expect((await remove()).state).toBe('unsupported');
+  });
+
+  describe('OPEN-3/F14 tolerant sibling pointer mode split', () => {
+    it.each([
+      ['truncated JSON', '{'],
+      ['non-object JSON array', '[]'],
+      ['empty object', '{}'],
+      ['non-string id', JSON.stringify({ id: 42 })],
+      ['empty id', JSON.stringify({ id: '' })],
+      ['overlong id', JSON.stringify({ id: 'x'.repeat(257) })],
+    ])('tolerates unrelated unparseable/schema-invalid sibling (%s) on capture and reuse while strict erasure still holds', async (_label, body) => {
+      const badSibling = path.join(target.pointerRoot.path, 'broken-sibling.json');
+      await fs.writeFile(badSibling, body);
+
+      // Capture and tolerant reuse succeed.
+      const captured = await captureAgyDeletionTarget({ sessionId: ID, executorThreadId: LANE, home, cwd: home, command: 'agy' });
+      expect(captured.sessionId).toBe(ID);
+      await expect(verifyAgyDeletionTarget(target, false, false, true)).resolves.toBeUndefined();
+
+      // Strict verification and erasure still refuse.
+      await expect(verifyAgyDeletionTarget(target, false, false)).rejects.toThrow();
+      expect((await remove()).state).toBe('held');
+      expect(await fs.readFile(db(), 'utf8')).toContain('synthetic conversation');
+    });
+
+    it('still refuses duplicate session id and changed or corrupt target pointer in tolerant mode', async () => {
+      const duplicate = path.join(target.pointerRoot.path, 'duplicate.json');
+      await fs.writeFile(duplicate, JSON.stringify({ id: ID }));
+      await expect(verifyAgyDeletionTarget(target, false, false, true)).rejects.toThrow('another reference');
+      await expect(captureAgyDeletionTarget({ sessionId: ID, executorThreadId: LANE, home, cwd: home, command: 'agy' }))
+        .rejects.toThrow('another reference');
+      await fs.unlink(duplicate);
+
+      await fs.writeFile(target.pointer, '{');
+      await expect(verifyAgyDeletionTarget(target, false, false, true)).rejects.toThrow(SyntaxError);
+      await fs.writeFile(target.pointer, JSON.stringify({ id: OTHER }));
+      await expect(verifyAgyDeletionTarget(target, false, false, true)).rejects.toThrow('pointer changed');
+    });
+
+    it('still rejects oversized, unreadable, hardlinked, or symlinked siblings in tolerant mode', async () => {
+      const oversized = path.join(target.pointerRoot.path, 'oversized.json');
+      await fs.writeFile(oversized, 'x'.repeat(65_537));
+      await expect(verifyAgyDeletionTarget(target, false, false, true)).rejects.toThrow('inspection limit');
+      await fs.unlink(oversized);
+
+      const unreadable = path.join(target.pointerRoot.path, 'unreadable.json');
+      await fs.writeFile(unreadable, '{}');
+      const openSpy = vi.spyOn(fs, 'open').mockImplementationOnce(async () => {
+        throw Object.assign(new Error('Synthetic EACCES'), { code: 'EACCES' });
+      });
+      await expect(verifyAgyDeletionTarget(target, false, false, true)).rejects.toMatchObject({ code: 'EACCES' });
+      openSpy.mockRestore();
+      await fs.unlink(unreadable);
+
+      const outside = path.join(home, 'sibling-target.json');
+      await fs.writeFile(outside, '{}');
+      const hardlink = path.join(target.pointerRoot.path, 'hardlink.json');
+      try {
+        await fs.link(outside, hardlink);
+        await expect(verifyAgyDeletionTarget(target, false, false, true)).rejects.toThrow();
+      } finally {
+        await fs.rm(hardlink, { force: true });
+      }
+
+      const symlink = path.join(target.pointerRoot.path, 'symlink.json');
+      let symlinkCreated = false;
+      try {
+        await fs.symlink(outside, symlink, 'file');
+        symlinkCreated = true;
+      } catch (error) {
+        if (!['EPERM', 'EACCES', 'ENOSYS', 'ENOTSUP'].includes((error as NodeJS.ErrnoException).code ?? '')) throw error;
+      }
+      if (symlinkCreated) {
+        try {
+          await expect(verifyAgyDeletionTarget(target, false, false, true)).rejects.toThrow();
+        } finally {
+          await fs.rm(symlink, { force: true });
+        }
+      }
+    });
   });
 });

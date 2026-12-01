@@ -636,7 +636,7 @@ without replaying the request or attachments. New workers and partial progress d
 not reset this limit. Remaining obligations end the request with a failure and are
 preserved for explicit later handling. Preserved non-retryable recovery holds end
 the request with a failure.
-From CLI 1.6.305, unconfirmed worker cleanup that quarantines the delivery workspace ends automatic closeout immediately with a failure and the affected task IDs. No further model rounds or artifact actions are attempted in that request. Files, pending artifacts, recovery evidence, and workspace guards remain intact. Confirm that the workers have stopped, restart the CLI, and inspect `remote-cli delegation storage scan` locally before resolving the remaining artifacts. A restart alone does not prove artifact delivery or authorize deletion.
+From CLI 1.6.305, unconfirmed worker cleanup that quarantines the delivery workspace ends automatic closeout immediately with a failure and the affected task IDs. No further model rounds or artifact actions are attempted in that request. Files, pending artifacts, recovery evidence, and workspace guards remain intact. From CLI 1.6.308, supported executors re-probe the same owned handle in the background (and on `/abort` or execution checks) to resume finalization and release slots/leases once exit confirms without requiring a CLI restart, while historical pre-collect missing-artifact lanes are silently retired via a durable metadata-only sidecar without removing files or relaxing the two-round closeout limit for real pending/recovery artifacts. Live foreign writers and uncertain ownership metadata remain fenced.
 Coordinator errors, abort, and shutdown do not start more closeout rounds. This
 does not guarantee functional correctness or replay old tasks. Retained artifacts
 survive disposable checkout removal.
@@ -686,8 +686,21 @@ workers, unconfirmed shutdowns, and stale cards after lane reuse are rejected.
 From CLI 1.6.306, AGY archives stale allocation, checkpoint and native-schedule
 records during clear instead of refusing solely because those records exist.
 Missing observational tool receipts also no longer override a completed ACP turn
-or block its successor. Actual native failures remain failures. Shared reset,
-concurrency, authorization and permanent-history deletion checks remain in place.
+or block its successor. Actual native failures remain failures. From CLI 1.6.307,
+timed-out cancel or settings waits stay attached so late native replies still
+settle on the live host while explicit `/abort` retires hung unsettled requests
+via confirmed process-group close (retryable with `/abort`), healthy live hosts
+stay on the normal execution path, corrupt session pointers are quarantined
+instead of blocking startup or deletion, and idle AGY threads with retained
+recovery or worker history can be logically deleted without erasing native files. From CLI
+1.6.308, startup-loaded dirty AGY restart-orphan worker lanes with a retired
+missing-artifact sidecar also permit AGY-only logical `/delegation reset` and
+`/thread delete` (including after `/clear` or `/new` set `nativeDeleteRequested`
+on that lane), keeping old files untouched and allocating fresh lanes; unproven-exit
+AGY worker homes are retained even when the pointer is absent, and AGY worker
+capture/reuse tolerate unrelated unparseable sibling pointers while erasure stays
+strict. Shared reset, non-AGY gates, ownership locks, concurrency, authorization
+and permanent-history deletion checks remain in place.
 **Context cleared** appears only after CLI acknowledgement; timeouts and failures
 allow explicit retry. An interrupted clear stays non-resumable until a retry
 finishes. From CLI 1.6.138, retrying an old shared-directory lane's clear after a

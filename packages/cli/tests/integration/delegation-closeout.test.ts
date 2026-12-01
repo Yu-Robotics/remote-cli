@@ -136,7 +136,8 @@ describe('code-enforced delegated artifact closeout', { timeout: 30_000 }, () =>
     expect(wait).not.toHaveBeenCalled();
     expect(response()).toMatchObject({ success: false, error: expect.stringContaining('Automatic closeout retries have stopped') });
     expect(response().error).toContain(heldId);
-    expect(response().error).toContain('restart the CLI');
+    expect(response().error).not.toContain('restart the CLI');
+    expect(response().error).toContain('/abort');
     expect(await fs.readFile(path.join(workerRoot, 'source.txt'), 'utf8')).toBe('worker change\n');
     expect(await fs.readFile(path.join(fixture.root, 'source.txt'), 'utf8')).toBe('first\nsecond\nthird\n');
     expect((handler as any).delegation.blocksWorkspace(fixture.root, threads.getDefaultThread().id)).toBe(true);

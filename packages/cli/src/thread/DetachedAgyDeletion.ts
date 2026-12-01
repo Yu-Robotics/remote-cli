@@ -3,7 +3,7 @@ import { constants, promises as fs, type BigIntStats } from 'fs';
 import path from 'path';
 import { bootIdentity } from '../delegation/OwnershipRuntime';
 import { exclusiveLocalVolume } from './AgyDeletionVolume';
-import { agyOwnershipReview, agySavedSelectionDeletion } from '../executor/agy/AgySessionSelection';
+import { agyOwnershipReview, loadAgySessionPointer } from '../executor/agy/AgySessionSelection';
 
 export const threadUuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 const sessionId = /^[a-zA-Z0-9_-]{1,128}$/;
@@ -51,8 +51,18 @@ async function archivedSessions(archive: string): Promise<string[]> {
   return [...sessions].sort();
 }
 
+export interface AgyDeletionInspection {
+  /**
+   * 'erase': safe to remove thread AGY files.
+   * 'archived': clean detached ACP archive eligible for observeDetachedDeletion.
+   * 'retain-only': allow logical thread deletion while keeping AGY files byte-identical.
+   */
+  mode: 'erase' | 'archived' | 'retain-only';
+  archived: string[];
+}
+
 /** Validate independent ownership first, including sidecars left by interrupted writes. */
-export async function inspectAgyDeletion(root: string, id: string, allowCurrent = false): Promise<string[]> {
+export async function inspectAgyDeletion(root: string, id: string, allowCurrent = false): Promise<AgyDeletionInspection> {
   if (!threadUuid.test(id)) throw new Error('Invalid thread ID for data cleanup');
   const sessions = path.join(root, 'agy-sessions');
   const homes = path.join(root, 'agy-homes');
@@ -60,31 +70,55 @@ export async function inspectAgyDeletion(root: string, id: string, allowCurrent 
   await directory(root);
   await directory(homes);
   await directory(home);
-  if (!await directory(sessions)) return [];
+  if (!await directory(sessions)) return { mode: 'erase', archived: [] };
   const pointer = path.join(sessions, id + '.json');
-  if (await stat(pointer + '.recovery-records')) throw new Error('AGY archived recovery evidence must be retained before native data erasure.');
-  if (await stat(pointer + '.allocation-unconfirmed')) throw new Error(`AGY allocation ownership is unconfirmed. ${agyOwnershipReview}`);
-  if (await stat(pointer + '.checkpoint.lock')) throw new Error('AGY checkpoint transition is unconfirmed. Retry deletion after the transition finishes. If it stays blocked, ask the device operator to inspect the checkpoint.');
+  if (await stat(pointer + '.recovery-records')
+    || await stat(pointer + '.allocation-unconfirmed')
+    || await stat(pointer + '.checkpoint.lock')) {
+    return { mode: 'retain-only', archived: [] };
+  }
   const archive = pointer + '.detached-acp';
   const detached = await directory(archive);
-  const current = await stat(pointer) ? await json(pointer) : undefined;
-  if (current !== undefined && (typeof current?.id !== 'string' || !sessionId.test(current.id))) uncertain();
+  const loaded = loadAgySessionPointer(pointer);
+  if (loaded.kind === 'corrupt') {
+    return { mode: 'retain-only', archived: [] };
+  }
+  const current = loaded.kind === 'valid' ? loaded.pointer : undefined;
+  const nonCanonicalPointer = (loaded.kind === 'valid' && !loaded.canonical)
+    || (loaded.kind === 'absent' && loaded.danglingSymlink === true);
+  const sessionEntries = await fs.readdir(sessions);
+  if (sessionEntries.some(name => name.startsWith(id + '.json.corrupt-'))) {
+    return { mode: 'retain-only', archived: [] };
+  }
   if (await stat(pointer + '.native-schedules')) {
     const owner = await json(pointer + '.native-schedules');
     if (!current || owner?.sessionId !== current.id || typeof owner.hostId !== 'string' || !owner.hostId
-      || owner.retired !== true || detached || (current.transport === 'acp' && !allowCurrent)) {
+      || owner.retired !== true) {
       throw new Error(`AGY native host retirement is unconfirmed for deletion. Schedule ownership was retained. ${agyOwnershipReview}`);
     }
+    if (detached || nonCanonicalPointer || (current.transport === 'acp' && !allowCurrent)) {
+      return { mode: 'retain-only', archived: [] };
+    }
   }
-  if (current?.transport === 'acp' && !allowCurrent) throw new Error(agySavedSelectionDeletion);
-  if (!detached) return [];
-  if (current && current.transport !== 'acp') uncertain();
-  for (const name of await fs.readdir(sessions)) {
-    if (name.startsWith(id + '.') && name !== path.basename(archive) && name !== path.basename(pointer)) uncertain();
+  if (nonCanonicalPointer) {
+    return { mode: 'retain-only', archived: [] };
   }
-  if (await stat(home) && (await fs.readdir(home)).some(name =>
-    name.startsWith('.remote-cli-agy-hooks') && name !== '.remote-cli-agy-hooks.gate')) uncertain();
-  return archivedSessions(archive);
+  if (current?.transport === 'acp' && !allowCurrent) {
+    return { mode: 'retain-only', archived: [] };
+  }
+  const hasUnexpectedHooks = Boolean(await stat(home) && (await fs.readdir(home)).some(name =>
+    name.startsWith('.remote-cli-agy-hooks') && name !== '.remote-cli-agy-hooks.gate'));
+  if (!detached) {
+    if (hasUnexpectedHooks) return { mode: 'retain-only', archived: [] };
+    return { mode: 'erase', archived: [] };
+  }
+  if (current && current.transport !== 'acp') return { mode: 'retain-only', archived: [] };
+  if (sessionEntries.some(name =>
+    name.startsWith(id + '.') && name !== path.basename(archive) && name !== path.basename(pointer))) {
+    return { mode: 'retain-only', archived: [] };
+  }
+  if (hasUnexpectedHooks) return { mode: 'retain-only', archived: [] };
+  return { mode: 'archived', archived: await archivedSessions(archive) };
 }
 
 interface BootProof {

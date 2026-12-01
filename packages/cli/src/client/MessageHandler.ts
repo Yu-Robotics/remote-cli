@@ -2274,12 +2274,11 @@ You can also use natural language commands to control Claude Code CLI.`,
           && this.threadPool.getExistingExecutor(threadId) === executor && this.threadPool.getBackendKey(threadId) === 'agy';
       };
       const authorized = () => routeCurrent() && !!source && this.humanTimestampFresh(source.createdAt);
-      if (agyUserMessage && !routeCurrent()) {
-        take();
-        return;
-      }
-      if (agyUserMessage && !authorized()) throw new Error('The original Feishu message expired or its timestamp is too far ahead.');
       const recover = agyUserMessage && executor.needsAgyHumanRecovery?.(source.originalMessageId);
+      if (recover && !routeCurrent()) {
+        throw new Error('This queued message could not be delivered after reconnect. Please send it again.');
+      }
+      if (recover && !authorized()) throw new Error('The original Feishu message expired or its timestamp is too far ahead.');
       const recoverHumanTurn = recover ? (_prompt: string, options: ExecuteOptions) => {
         if (!executor.resumeAgyChat) throw new Error('This AGY executor does not support recovery from a Feishu message.');
         if (!authorized()) throw new Error('The original Feishu message expired or its route changed.');
@@ -2293,7 +2292,7 @@ You can also use natural language commands to control Claude Code CLI.`,
       } : undefined;
       const processedContent = processFileReadContent(this.expandCommandShortcuts(command.content));
       await this.executeCommand(command.messageId, threadId, processedContent, executor, command.attachments, { current, start, take }, {
-        recoverHumanTurn, agyHumanMessage: agyUserMessage && authorized(),
+        recoverHumanTurn, agyHumanMessage: agyUserMessage,
       });
     } catch (error) {
       if (!current() || this.cancelledOperations.has(operationToken) || this.activeThreadOperations.get(threadId)?.token !== operationToken) return;
@@ -3357,7 +3356,7 @@ You can also use natural language commands to control Claude Code CLI.`,
           const ids = quarantined.map(issue => issue.taskId).join(', ');
           return complete(false, `Worker cleanup could not be confirmed; artifact closeout is blocked for ${ids}. `
             + 'Automatic closeout retries have stopped. Files and unresolved artifact obligations are preserved. '
-            + 'Confirm the workers have stopped, then restart the CLI and inspect remote-cli delegation storage scan locally.');
+            + 'Wait for the worker to stop; supported backends recheck exit confirmation automatically and /abort can trigger a recheck.');
         }
         if (unresolved.length && closeoutRounds >= DELEGATION_LIMITS.closeoutRounds) {
           const detail = unresolved.map(issue => `- ${issue.taskId} (${issue.backend}): ${issue.status}`).join('\n');

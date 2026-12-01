@@ -793,6 +793,27 @@ If the recovered session still has unverified history, changes to its managed
 tools wait while chat continues on the current connection. A verified session
 can reconnect with its new tools once the CLI confirms the saved history.
 
+From CLI 1.6.307, healthy live AGY hosts continue on the normal execution path
+after model changes or completed turns without entering restricted recovery mode
+or consulting the cold confirmation ledger. Queued-message reconnect and
+5-minute age checks apply only to cold recovery after host loss, and failed
+queued recovery replies explicitly in Feishu. When a foreground cancellation
+(5 s) or settings control (`session/set_config_option`, 10 s) wait times out, the
+live AGY host stays attached so late native replies still settle on the same
+runtime (keeping live attachments and settings working); if a request remains
+hung, sending `/abort` in Feishu explicitly retires the unsettled runtime via
+confirmed process-group close so the next message can cold-resume the same
+session, and `/abort` can retry retirement if close initially fails. Non-main AGY
+turns (workers, scheduled turns, and managed continuations) retain streamed ACP
+output when native `Stop` hooks are absent and ACP returns `end_turn` (except
+when native schedules are retained), while `MAX_ITERATIONS` and `ERROR`
+terminations still report failure without breaking `end_turn` scheduling or
+checkpoint settlement for non-error `Stop` reasons. Corrupt AGY session
+pointers are quarantined to `<pointer>.corrupt-*` rather than blocking startup
+or deletion, AGY model catalog failures log bounded redacted diagnostics locally,
+and cold `/effort` and `/compact` guide users to send a normal message before
+retrying.
+
 Explicit `/clear` may archive a selection when ownership guards permit,
 without executing or erasing its native history. Old AGY recovery markers alone
 do not prevent clear. Active native requests and live schedule mutations must
@@ -800,6 +821,21 @@ finish or be retired first. Shared incomplete-reset checks remain unchanged for
 all backends, including AGY. Thread data erasure
 has stricter proof requirements than selection reset. From CLI 1.6.270, an idle
 thread with only detached main ACP history can be deleted with `/thread delete`.
+From CLI 1.6.307, idle AGY threads with recovery markers, post-restart ACP
+pointers without prior `/clear`, or retained AGY worker native files can also
+be logically deleted with `/thread delete` while keeping those native files
+untouched on disk; active processes, busy queues, unretired native schedules,
+and unconfirmed shutdowns still block deletion.
+From CLI 1.6.308, startup-loaded dirty AGY restart-orphan worker lanes whose
+missing-artifact obligation was retired also permit AGY-only logical
+`/delegation reset` and `/thread delete` (including after `/clear` or `/new`
+queued an exit-gated native deletion request on that lane), isolating old native
+and worktree files untouched and allocating fresh lanes for later work, while
+unproven-exit AGY worker homes are retained even when the pointer file is
+absent; AGY worker capture and reuse also skip unrelated unparseable sibling
+`*.json` pointers while keeping erasure verification strict. Non-AGY reset and
+deletion gates, live foreign-writer blocks, and uncertain ownership-metadata
+fences remain unchanged.
 Its name and thread slot become available immediately. On supported local Linux
 volumes, the CLI can erase the old history on startup after a subsequent host
 reboot if it can still verify the files and their ownership. On other platforms
@@ -1564,7 +1600,7 @@ Files, artifacts, and recovery evidence remain preserved for explicit later hand
 obligations are missing artifacts whose checkouts are explicitly preserved for manual
 recovery, the request ends with an error identifying those tasks. Review them locally
 with `remote-cli delegation storage scan`. Other actionable artifacts are handled first.
-From CLI 1.6.305, unconfirmed worker cleanup that quarantines the delivery workspace ends automatic closeout immediately with a failure and the affected task IDs. No further model rounds or artifact actions are attempted in that request. Files, pending artifacts, recovery evidence, and workspace guards remain intact. Confirm that the workers have stopped, restart the CLI, and inspect `remote-cli delegation storage scan` locally before resolving the remaining artifacts. A restart alone does not prove artifact delivery or authorize deletion.
+From CLI 1.6.305, unconfirmed worker cleanup that quarantines the delivery workspace ends automatic closeout immediately with a failure and the affected task IDs. No further model rounds or artifact actions are attempted in that request. Files, pending artifacts, recovery evidence, and workspace guards remain intact. From CLI 1.6.308, when the executor supports managed process-group exit confirmation, the CLI performs bounded background exit re-probes on the same owned executor handle (also triggerable via `/abort` or a subsequent execution check on that workspace, without ever signaling a raw stored PID); once exit confirms, post-exit finalization resumes once, global capacity and workspace leases are released, and queued tasks proceed without requiring a CLI restart. Backends without process-group confirmation, unconfirmable OS hangs, live foreign writers (which block execution host-wide), and uncertain ownership metadata (such as legacy placeholders, corrupted records, interrupted reservations, or Windows pre-reboot child journals) remain fenced until resolved or rebooted. Also from CLI 1.6.308, historical pre-collect missing-artifact lanes from prior CLI lifetimes (strict `ENOENT` with an existing `artifacts/` directory, dirty lane state, no holds or live ownership) are silently retired via a durable metadata-only sidecar bound to `(laneId, taskId)` without deleting files or changing the fixed two-round closeout limit for real pending or recovery artifacts.
 During automatic retries the request stays busy and queued work
 waits. Use `/abort` to stop, or `/clear` to retire the conversation; shutdown also
 cancels a pending wait without another model turn. Unrelated backend failures keep

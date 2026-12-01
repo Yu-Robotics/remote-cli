@@ -1,6 +1,5 @@
-import fs from 'fs';
+import fs, { constants } from 'fs';
 import path from 'path';
-import os from 'os';
 import { isWorkerLaneExecutorId, type DelegatedWorkerLane } from '../../delegation/DelegatedWorkerSessionStore';
 import { createHash, randomUUID } from 'crypto';
 import { syncDirectory } from '../../delegation/OwnershipRuntime';
@@ -8,11 +7,136 @@ import { syncDirectory } from '../../delegation/OwnershipRuntime';
 export const agyOwnershipReview = 'Keep this thread and ask the device operator to inspect AGY ownership. Use /thread list to choose another thread if needed.';
 export const agySavedSelectionDeletion = 'AGY ACP host retirement is unconfirmed. To delete the thread, run /clear in the target thread to reset its conversation and archive its AGY selection, then retry /thread delete <name>.';
 
+const AGY_SESSION_ID_RE = /^[a-zA-Z0-9_-]{1,128}$/;
+const MAX_POINTER_BYTES = 65536n;
+
+export interface AgySessionPointerData {
+  id: string;
+  transport?: unknown;
+  [key: string]: unknown;
+}
+
+export type AgySessionPointerResult =
+  | { kind: 'absent'; danglingSymlink?: boolean }
+  | { kind: 'valid'; pointer: AgySessionPointerData; canonical: boolean }
+  | { kind: 'corrupt'; quarantinedPath: string };
+
 /** Preflight for an explicit pointer reset, including when AGY is inactive.
  * Missing ownership is never permission to resume or erase native history. */
 function present(file: string): boolean {
   try { fs.lstatSync(file); return true; }
   catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false; throw error; }
+}
+
+function hasCorruptPointerSidecar(pointer: string): boolean {
+  const parent = path.dirname(pointer);
+  const prefix = path.basename(pointer) + '.corrupt-';
+  try {
+    return fs.readdirSync(parent).some(name => name.startsWith(prefix));
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
+    throw error;
+  }
+}
+
+function isValidAgyPointerObject(value: unknown): value is AgySessionPointerData {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const record = value as Record<string, unknown>;
+  return typeof record.id === 'string' && AGY_SESSION_ID_RE.test(record.id);
+}
+
+/**
+ * Shared AGY pointer loader.
+ *
+ * Preserves pre-R1 read/admission semantics for valid regular files, symlinks
+ * to regular files, hardlinks, oversized valid JSON (>64 KiB), and dangling
+ * symlinks (treated as absent) while reporting `canonical` so physical native
+ * erasure checks remain strictly restricted to canonical regular files <=64 KiB
+ * with nlink === 1.
+ *
+ * Distinguishes ENOENT (absent), parse/schema corruption (atomically renamed
+ * aside at the pointer entry itself to `<pointer>.corrupt-<timestamp>-<id>`
+ * without modifying symlink targets), and OS I/O or permission errors such as
+ * EACCES/EIO (always rethrown without mutating disk).
+ */
+export function loadAgySessionPointer(pointer: string): AgySessionPointerResult {
+  let stat: fs.BigIntStats;
+  try {
+    stat = fs.lstatSync(pointer, { bigint: true });
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { kind: 'absent' };
+    throw error;
+  }
+
+  const isSymlink = stat.isSymbolicLink();
+  const parent = path.dirname(pointer);
+  const canonicalParent = fs.realpathSync(parent);
+  let canonical = false;
+
+  if (isSymlink) {
+    let targetStat: fs.BigIntStats;
+    try {
+      targetStat = fs.statSync(pointer, { bigint: true });
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+        return { kind: 'absent', danglingSymlink: true };
+      }
+      throw error;
+    }
+    if (!targetStat.isFile()) {
+      throw new Error('Unsafe AGY session pointer.');
+    }
+  } else {
+    if (!stat.isFile()) {
+      throw new Error('Unsafe AGY session pointer.');
+    }
+    const canonicalPointer = fs.realpathSync(pointer);
+    canonical = stat.nlink === 1n
+      && stat.size <= MAX_POINTER_BYTES
+      && canonicalPointer === path.join(canonicalParent, path.basename(pointer));
+  }
+
+  let raw: string;
+  let fd: number;
+  try {
+    const flags = isSymlink ? constants.O_RDONLY : (constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+    fd = fs.openSync(pointer, flags);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+      return isSymlink ? { kind: 'absent', danglingSymlink: true } : { kind: 'absent' };
+    }
+    throw error;
+  }
+  try {
+    const opened = fs.fstatSync(fd, { bigint: true });
+    if (!opened.isFile()) {
+      throw new Error('Unsafe AGY session pointer.');
+    }
+    if (canonical && (opened.dev !== stat.dev || opened.ino !== stat.ino)) {
+      throw new Error('AGY session pointer changed during read.');
+    }
+    raw = fs.readFileSync(fd, 'utf8');
+  } finally {
+    fs.closeSync(fd);
+  }
+
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (isValidAgyPointerObject(parsed)) {
+      return { kind: 'valid', pointer: parsed, canonical };
+    }
+  } catch (error) {
+    if (!(error instanceof SyntaxError)) throw error;
+  }
+
+  const quarantinedPath = `${pointer}.corrupt-${Date.now()}-${randomUUID().slice(0, 8)}`;
+  fs.renameSync(pointer, quarantinedPath);
+  if (process.platform !== 'win32' && !isSymlink) {
+    const qfd = fs.openSync(quarantinedPath, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+    try { fs.fsyncSync(qfd); } finally { fs.closeSync(qfd); }
+  }
+  syncDirectory(canonicalParent);
+  return { kind: 'corrupt', quarantinedPath };
 }
 
 /** Bind a clean exit to the original SQLite files and hook transcript. A changed
@@ -60,14 +184,13 @@ export function assertAgyHistoryDeletable(pointer: string): void {
 }
 
 /** Archive an unconfirmed ACP selection before unlinking it. Returns false for
- * legacy or absent pointers. Never edits native history or starts a process. */
+ * legacy, absent, or newly quarantined corrupt pointers. Never edits native history. */
 export function detachAgySelection(pointer: string): boolean {
   archiveAgyRecoveryRecords(pointer);
-  let session: { id?: unknown; transport?: unknown };
-  try { session = JSON.parse(fs.readFileSync(pointer, 'utf8')); }
-  catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false; throw error; }
+  const loaded = loadAgySessionPointer(pointer);
+  if (loaded.kind !== 'valid') return false;
+  const session = loaded.pointer;
   if (session.transport !== 'acp') return false;
-  if (typeof session.id !== 'string' || !session.id) throw new Error('Invalid saved AGY ACP selection; state was retained.');
   const archive = pointer + '.detached-acp';
   fs.mkdirSync(archive, { recursive: true, mode: 0o700 });
   const key = createHash('sha256').update(session.id).digest('hex');
@@ -84,26 +207,78 @@ export function detachAgySelection(pointer: string): boolean {
   return true;
 }
 
-/** Parent thread deletion removes the whole lane HOME. A worker archive cannot
- * use the main thread's storage-preserving deletion path. */
+function hasAgyLaneHomeContent(home: string, executorThreadId: string): boolean {
+  const laneHome = path.join(home, '.remote-cli', 'agy-homes', executorThreadId);
+  let stat: fs.Stats;
+  try {
+    stat = fs.lstatSync(laneHome);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
+    return true;
+  }
+  if (!stat.isDirectory() || stat.isSymbolicLink()) return true;
+  try {
+    return fs.readdirSync(laneHome).length > 0;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
+    return true;
+  }
+}
+
+/**
+ * Determine whether an AGY worker lane's native files must be retained intact
+ * during parent logical thread deletion instead of erased.
+ *
+ * Observational filesystem errors (such as EACCES or EIO) fail safe by
+ * returning true (retain) rather than erasing files or introducing a new
+ * control block.
+ */
+export function shouldRetainAgyWorkerLaneFiles(lane: DelegatedWorkerLane, home: string): boolean {
+  if (!isWorkerLaneExecutorId(lane.executorThreadId)) return true;
+  if (lane.nativeHistoryExitUnconfirmed || lane.nativeMaintenanceExitUnconfirmed || lane.nativeSessionConflict) {
+    return true;
+  }
+  try {
+    const pointer = path.join(home, '.remote-cli', 'agy-sessions', lane.executorThreadId + '.json');
+    for (const suffix of ['.recovery-records', '.allocation-unconfirmed', '.checkpoint.lock', '.native-schedules', '.detached-acp']) {
+      if (present(pointer + suffix)) return true;
+    }
+    if (hasCorruptPointerSidecar(pointer)) return true;
+    if (lane.nativeGroupExitGeneration !== (lane.contextGeneration ?? 0) && hasAgyLaneHomeContent(home, lane.executorThreadId)) {
+      return true;
+    }
+    let stat: fs.BigIntStats;
+    try {
+      stat = fs.lstatSync(pointer, { bigint: true });
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
+      return true;
+    }
+    if (!stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1n || stat.size > MAX_POINTER_BYTES) {
+      return true;
+    }
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(fs.readFileSync(pointer, 'utf8'));
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
+      return true;
+    }
+    if (!isValidAgyPointerObject(parsed)) return true;
+    if (parsed.transport === 'acp' && (lane.nativeGroupExitGeneration !== (lane.contextGeneration ?? 0)
+      || lane.nativeSession?.backend !== 'agy' || lane.nativeSession.sessionId !== parsed.id
+      || lane.nativeSession.executorThreadId !== lane.executorThreadId || lane.nativeSession.pointer !== pointer)) {
+      return true;
+    }
+    return false;
+  } catch {
+    return true;
+  }
+}
+
+/** Validate AGY worker lane identity for logical parent-thread deletion.
+ * Retained recovery/detached/conflict files are preserved on disk rather than
+ * blocking logical deletion of the parent thread. */
 export function assertAgyWorkerLaneDeletable(lane: DelegatedWorkerLane): void {
   if (!isWorkerLaneExecutorId(lane.executorThreadId)) throw new Error('Invalid AGY worker lane identity.');
-  if (lane.nativeHistoryExitUnconfirmed || lane.nativeMaintenanceExitUnconfirmed || lane.nativeSessionConflict) {
-    throw new Error('AGY worker history ownership is unconfirmed.');
-  }
-  for (const home of new Set([process.env.HOME, os.homedir()])) {
-    if (!home) continue;
-    const pointer = path.join(home, '.remote-cli', 'agy-sessions', lane.executorThreadId + '.json');
-    assertAgyHistoryDeletable(pointer);
-    if (present(pointer + '.detached-acp')) throw new Error('Detached AGY worker history must be retained.');
-    if (!present(pointer)) continue;
-    const stat = fs.lstatSync(pointer);
-    if (!stat.isFile() || stat.nlink !== 1 || stat.size > 65536) throw new Error('Unsafe AGY worker selection.');
-    const session = JSON.parse(fs.readFileSync(pointer, 'utf8'));
-    if (session.transport === 'acp' && (lane.nativeGroupExitGeneration !== (lane.contextGeneration ?? 0)
-      || lane.nativeSession?.backend !== 'agy' || lane.nativeSession.sessionId !== session.id
-      || lane.nativeSession.executorThreadId !== lane.executorThreadId || lane.nativeSession.pointer !== pointer)) {
-      throw new Error('AGY worker selection ownership or process-group exit is unconfirmed.');
-    }
-  }
 }

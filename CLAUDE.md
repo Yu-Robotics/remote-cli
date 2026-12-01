@@ -402,10 +402,22 @@ Failed AGY worker startup retains its runtime until exact process-group exit can
 be checked. Missing allocation or native-history receipts keep their recovery and
 deletion restrictions, but do not independently block ordinary workspace execution
 after the original worker group is confirmed stopped.
-An outstanding native request, including one whose local cancellation wait timed
-out, must settle or undergo confirmed process retirement before another request.
+An outstanding native request, including one whose local cancellation (5 s) or
+`session/set_config_option` (10 s) wait timed out, must settle or undergo confirmed
+process-group retirement via `close()` before another request (from CLI 1.6.307,
+timed-out waits stay attached so late native replies settle on the same live host,
+explicit `/abort` retires unsettled non-active requests via `close()` and stays
+retryable if `close()` fails, and actual child exit clears pending request flags).
 Automation, worker reuse, task mutation and durable checkpoints keep their separate
 ownership and history checks; ordinary continuation does not grant those rights.
+From CLI 1.6.307, healthy live main hosts remain on the ordinary `execute()` path
+without consulting `agy-confirmations.json`, non-main turns preserve streamed ACP
+output on `end_turn` without hook `Stop` unless native schedules are retained
+(while separating truthful `success: false` display for non-error `Stop` failures
+such as `MAX_ITERATIONS` from runtime settlement on `end_turn`),
+corrupt session pointers are durably quarantined to `<pointer>.corrupt-*` while OS
+read errors propagate, failed `session/load` does not set `allocationUnconfirmed`,
+and model catalog failures log bounded redacted AGY-local diagnostics.
 Explicit compaction remains summarize-then-reset, not native session compaction.
 Informational commands remain bounded native CLI helpers, never slash text sent to
 inference. Images are forwarded as ACP content; model support remains native-dependent.
@@ -445,6 +457,26 @@ without executing or erasing its native history. Unconfirmed allocation and sche
 ownership remain blockers; use a new thread when guided to do so. Thread data erasure
 has stricter proof requirements than selection reset. From CLI 1.6.270, an idle
 thread with only detached main ACP history can be deleted with `/thread delete`.
+From CLI 1.6.307, idle AGY threads with recovery markers, post-restart ACP
+pointers without prior `/clear`, or retained AGY worker native files also permit
+logical `/thread delete` with native files preserved byte-identically on disk
+(unretired `.native-schedules`, active processes, busy queues, and unconfirmed
+shutdowns still block deletion). From CLI 1.6.308, `loadAgySessionPointer`
+preserves pre-R1 read/continuity/detach admission for valid symlinks, dangling
+symlinks (treated as absent), hardlinks, and >64 KiB valid JSON without touching
+external link targets while keeping physical native erasure strictly canonical
+(`retain-only` otherwise), `shouldRetainAgyWorkerLaneFiles` retains unproven-exit
+`agy-homes/<executorId>` content when the pointer is absent and fails safe by
+retaining on observational `EACCES`/`EIO` errors, startup-loaded dirty AGY
+restart-orphan worker lanes with a verified Part B sidecar permit AGY-only logical
+`/delegation reset` and `/thread delete` (including `/thread delete` after `/clear`
+or `/new` queued `nativeDeleteRequested`, keeping the lane record and exit-gated
+deletion queue intact), `resetWorkerLanes` preserves per-lane partial-success
+semantics without a preflight (`closeoutRemovedLane` still refuses non-AGY or
+ineligible Part B orphans), and AGY worker capture/reuse tolerate unrelated
+unparseable sibling pointers while keeping erasure verification strict. Non-AGY
+reset/deletion gates and `DelegationOwnership` locks remain unchanged (uncertain
+ownership metadata and live foreign writers remain explicit fenced gaps).
 Its name and thread slot become available immediately. On supported local Linux
 volumes, the CLI can erase the old history on startup after a subsequent host
 reboot if it can still verify the files and their ownership. On other platforms
@@ -688,8 +720,14 @@ and cancellations do not refund it. Queue waits expire one hour after admission.
 Other roots with conflicting workspaces or no initial global execution slot are
 rejected, not queued. Never enable shared-checkout parallelism or peer tools implicitly.
 Sibling results are not explicitly forwarded; native lane reuse still retains
-that lane's own earlier task context. Uncertain native setup/exit retains its
-occupied global slot until restart as well as quarantining the workspace.
+that lane's own earlier task context. Uncertain native setup/exit retains its occupied global slot and quarantines the
+overlapping workspace until exit is confirmed; from CLI 1.6.308, executors exposing
+`waitForManagedProcessGroupExit` undergo bounded unref'd same-handle exit re-probing
+(plus on-demand `/abort` and `assertExecutionSafe` triggers, never signaling raw stored
+PIDs), resuming the shared post-exit finalization once and releasing the global slot,
+workspace lease, detached scope/thread maps, and `liveTaskIds` exactly once before
+pumping waiting tasks. Backends without process-group confirmation and unconfirmable
+OS hangs remain quarantined without falsely promising automatic recovery.
 From 1.6.140, await Git lane acquisition, baseline capture, checkout preparation,
 and repository-lock waits outside the native startup deadline. Cancellation must
 wait for owned mutations to settle and recheck startability before construction.
@@ -829,7 +867,15 @@ the ordinary failure path. Preserve the checkout and its recovery evidence.
 A delivery workspace quarantined by unconfirmed worker cleanup is a terminal
 closeout blocker for the current request, including mixed pending artifacts.
 Report failure once without more model turns; retain workspace guards, files,
-and unresolved obligations for verified recovery after worker stop and restart.
+and unresolved obligations while supported backends recheck exit confirmation
+automatically or on `/abort`. Historical pre-collect missing-artifact lanes from
+prior CLI lifetimes (strict `ENOENT` with an existing canonical `artifacts/`
+directory, dirty lane state, no holds or live/active/detached ownership) are
+silently retired via a durable metadata-only sidecar under
+`delegation-workspaces/retired-obligations/` (created lazily only during
+retirement, not during global workspace initialization) bound to `(laneId, taskId)` under
+`ensureOwnership()` + `withLane()`, without Git operations, worktree removal,
+or relaxing the fixed two-round closeout limit for real pending or recovery artifacts.
 Coordinator failure/abort/shutdown never triggers more model turns. A
 failed or cancelled worker's edits still require disposition unless the whole
 request is cancelled. Explicit retention preserves artifacts, including recovery

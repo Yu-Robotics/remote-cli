@@ -109,11 +109,16 @@ export async function captureAgyDeletionTarget(input: {
     pointerRoot: await historyDirectory(pointerRoot), pointer, pointerHash: hash((await bytes(pointer, 65536)).toString('utf8')) };
   // A legacy shared cache prevents deletion, but not ownership observation or
   // ordinary execution. Preserve the receipt so cleanup can report that boundary.
-  await verifyAgyDeletionTarget(target, false, false);
+  await verifyAgyDeletionTarget(target, false, false, true);
   return target;
 }
 
-export async function verifyAgyDeletionTarget(target: AgyDeletionTarget, detached = false, requirePrivateCache = true): Promise<void> {
+export async function verifyAgyDeletionTarget(
+  target: AgyDeletionTarget,
+  detached = false,
+  requirePrivateCache = true,
+  tolerateUnparseableSiblings = false,
+): Promise<void> {
   if (!validAgyDeletionTarget(target) || os.homedir() !== target.home.path) throw new Error('AGY native home changed');
   for (const root of [target.home, target.nativeHome, target.scope, target.pointerRoot]) await verifyHistoryDirectory(root);
   // Future workers have a private cache; legacy shared-cache lanes need manual review.
@@ -124,10 +129,24 @@ export async function verifyAgyDeletionTarget(target: AgyDeletionTarget, detache
   for (const name of names) {
     if (!name.endsWith('.json')) continue;
     const file = path.join(target.pointerRoot.path, name);
+    // Keep bounded file-shape and I/O checks outside tolerant parsing so
+    // EACCES/EIO, oversize files, symlinks, hardlinks and non-regular files still throw.
     const text = (await bytes(file, 65536)).toString('utf8');
-    const pointer = JSON.parse(text);
-    if (!pointer || typeof pointer.id !== 'string' || !pointer.id || pointer.id.length > 256) throw new Error('Ambiguous AGY pointer');
-    if (file !== target.pointer) {
+    const isSibling = file !== target.pointer;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(text);
+    } catch (error) {
+      if (isSibling && tolerateUnparseableSiblings && error instanceof SyntaxError) continue;
+      throw error;
+    }
+    const pointer = parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+      ? parsed as { id?: unknown; adopted?: unknown } : undefined;
+    if (!pointer || typeof pointer.id !== 'string' || !pointer.id || pointer.id.length > 256) {
+      if (isSibling && tolerateUnparseableSiblings) continue;
+      throw new Error('Ambiguous AGY pointer');
+    }
+    if (isSibling) {
       if (pointer.id.toLowerCase() === target.sessionId) throw new Error('AGY history has another reference');
       continue;
     }

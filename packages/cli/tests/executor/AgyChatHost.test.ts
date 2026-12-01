@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { AgyChatHost } from '../../src/executor/agy/AgyChatHost';
+import { AgyCancelTimeoutError, AgyChatHost } from '../../src/executor/agy/AgyChatHost';
 import type { AcpTransport } from '../../src/executor/acp/AcpClient';
 import type { TranscriptRecord } from '../../src/scheduling/agy/transcript';
 function fixture() {
@@ -137,11 +137,46 @@ describe('AGY ordinary ACP terminal and reuse policy', () => {
     f.host.cancelForeground(); f.finish('cancelled'); await expect(pending).rejects.toThrow('uncertain effect');
     expect(f.host.reusable).toBe(false);
   });
-  it('bounds a missing cancellation terminal and refuses a successor', async () => {
+  it('bounds a missing cancellation terminal with AgyCancelTimeoutError and clears nativePending on process exit', async () => {
     vi.useFakeTimers(); const f = fixture(); const pending = f.host.prompt([]);
-    const rejected = expect(pending).rejects.toThrow('unconfirmed'); f.host.cancelForeground();
+    const rejected = expect(pending).rejects.toBeInstanceOf(AgyCancelTimeoutError); f.host.cancelForeground();
     await vi.advanceTimersByTimeAsync(5000); await rejected; expect(f.host.reusable).toBe(false);
     expect(f.client.sendCancel).toHaveBeenCalledWith('synthetic-session');
+    expect(f.host.requestPending).toBe(true);
+    f.host.onProcessExit();
+    expect(f.host.requestPending).toBe(false);
+  });
+
+  it('fails turn when Stop reports MAX_ITERATIONS even if ACP returns end_turn while keeping settled=true for runtime parity (C4)', async () => {
+    const f = fixture();
+    const pending = f.host.prompt([{ type: 'text', text: 'Run bounded loop' }]);
+    f.hook('PreInvocation');
+    f.rows.push({ step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', content: 'Partial output before limit' });
+    f.hook('PostInvocation');
+    f.hook('Stop', { terminationReason: 'MAX_ITERATIONS', error: '', fullyIdle: true });
+    f.finish('end_turn');
+    await expect(pending).resolves.toMatchObject({ success: false, settled: true, output: 'Partial output before limit', stopReason: 'end_turn' });
+  });
+
+  it('sets settled=false on actual Stop(ERROR) and on cancelled turns (C4)', async () => {
+    const f = fixture();
+    const errTurn = f.host.prompt([{ type: 'text', text: 'Error turn' }]);
+    f.hook('PreInvocation');
+    f.rows.push({ step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', content: 'Error output' });
+    f.hook('PostInvocation');
+    f.hook('Stop', { terminationReason: 'ERROR', error: 'Synthetic provider failure', fullyIdle: true });
+    f.finish('end_turn');
+    await expect(errTurn).resolves.toMatchObject({
+      success: false,
+      settled: false,
+      nativeFailureError: 'Synthetic provider failure',
+      stopReason: 'end_turn',
+    });
+
+    const cancelTurn = f.host.prompt([{ type: 'text', text: 'Cancel turn' }]);
+    expect(f.host.cancelForeground()).toBe(true);
+    f.finish('cancelled');
+    await expect(cancelTurn).resolves.toMatchObject({ success: false, settled: false, stopReason: 'cancelled' });
   });
   it('does not use historical RUNNING rows to block the next native request', async () => {
     const f = fixture(); const pending = f.host.prompt([]); f.hook('PreInvocation');

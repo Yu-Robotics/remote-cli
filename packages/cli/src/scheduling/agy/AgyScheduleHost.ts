@@ -1,5 +1,6 @@
 import type { AcpTransport } from '../../executor/acp/AcpClient';
 import type { AcpContentBlock } from '../../executor/acp/AcpTypes';
+import { AgyCancelTimeoutError } from '../../executor/agy/AgyChatHost';
 import { AgyHookRelay } from './AgyHookRelay';
 import { AgySessionSchedules } from './AgySessionSchedules';
 
@@ -42,7 +43,9 @@ export class AgyScheduleHost {
     if (this.closing || this.busy) throw new Error('AGY original ACP host is busy or closing.');
     this.schedules.beginForeground(); this.busy = true; this.promptActive = true; this.cancelled = false;
     try {
-      const terminal = await Promise.race([promptNative(blocks),
+      const native = promptNative(blocks);
+      void native.catch(() => {});
+      const terminal = await Promise.race([native,
         new Promise<never>((_, reject) => { this.rejectCancelled = reject; })]);
       if (terminal.stopReason === 'cancelled' || this.cancelled) {
         this.schedules.foregroundCancelled();
@@ -68,7 +71,7 @@ export class AgyScheduleHost {
     this.schedules.foregroundCancelled();
     this.client.sendCancel(this.sessionId);
     this.cancelTimer = setTimeout(() => {
-      this.rejectCancelled?.(new Error('AGY cancellation terminal remains unconfirmed; native host and queued work are retained.'));
+      this.rejectCancelled?.(new AgyCancelTimeoutError('AGY cancellation terminal remains unconfirmed; native host and queued work are retained.'));
     }, this.cancelTimeoutMs);
     return true;
   }

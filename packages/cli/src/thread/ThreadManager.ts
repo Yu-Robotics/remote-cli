@@ -234,7 +234,7 @@ export class ThreadManager {
     await auxiliaryFiles(await fs.realpath(path.dirname(this.storePath)), root, id);
   }
 
-  private async inspectDeletion(root: string, id: string, allowCurrent = false, store = this.store): Promise<string[]> {
+  private async inspectDeletion(root: string, id: string, allowCurrent = false, store = this.store) {
     const thread = store.threads[id];
     if (!thread) throw new Error(`Thread not found: ${id}`);
     if (thread.id !== id) throw new Error('Invalid thread catalog identity.');
@@ -247,14 +247,19 @@ export class ThreadManager {
     await this.commit(async store => {
       const dataDir = await fs.realpath(path.dirname(this.storePath));
       const root = await this.agyRoot();
-      const archived = await this.inspectDeletion(root, id, false, store);
+      const inspection = await this.inspectDeletion(root, id, false, store);
       const auxiliary = await auxiliaryFiles(dataDir, root, id);
       const pointer = path.join(root, 'agy-sessions', id + '.json');
-      if (archived.length) {
+      if (inspection.mode === 'archived') {
         const canonicalHome = await fs.realpath(os.homedir());
         const record: DetachedDeletion = root === path.join(canonicalHome, '.remote-cli')
-          ? await observeDetachedDeletion(root, id, archived, Object.values(store.threads))
+          ? await observeDetachedDeletion(root, id, inspection.archived, Object.values(store.threads))
           : { version: 1, threadId: id };
+        if (auxiliary.length) record.auxiliary = Object.fromEntries(auxiliary.map(e => [e.key, e.identity]));
+        store.deferredAgyDeletions = { ...store.deferredAgyDeletions, [id]: record };
+      } else if (inspection.mode === 'retain-only') {
+        // Logical thread deletion only: keep AGY pointers and native files byte-identical.
+        const record: DetachedDeletion = { version: 1, threadId: id };
         if (auxiliary.length) record.auxiliary = Object.fromEntries(auxiliary.map(e => [e.key, e.identity]));
         store.deferredAgyDeletions = { ...store.deferredAgyDeletions, [id]: record };
       } else {

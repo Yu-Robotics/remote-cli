@@ -46,6 +46,30 @@ export const DELEGATION_LIMITS = { launches: 12, concurrent: 20, closeoutRounds:
   resultBytes: 32 * 1024, continuationBytes: 64 * 1024, summaryBytes: 4 * 1024,
   storageTimeoutMs: 10_000, cancelWaitMs: 250, toolResponseWaitMs: 20_000, calls: 500 } as const;
 
+/** Bounded backoff schedule (5 attempts) for same-handle quarantined exit re-probes. */
+export const DELEGATION_EXIT_REPROBE_DELAYS_MS = [5_000, 15_000, 45_000, 120_000, 300_000] as const;
+
+/** Bounded real event-loop wait for on-demand assertExecutionSafe exit confirmation. */
+export const DELEGATION_FAST_REPROBE_WAIT_MS = 1_500;
+
+// Capture real Node timers at module load so bounded fast-probe waits stay real
+// event-loop waits and cannot deadlock callers when a test installs fake timers.
+const nativeSetTimeout = globalThis.setTimeout.bind(globalThis);
+const nativeClearTimeout = globalThis.clearTimeout.bind(globalThis);
+
+interface QuarantinedExitReprobe {
+  taskId: string;
+  threadId: string;
+  leasePath: string;
+  attempt: number;
+  settled: boolean;
+  timer?: ReturnType<typeof setTimeout>;
+  probing?: Promise<boolean>;
+  finalizing?: Promise<void>;
+  probeNow: (mode?: 'full' | 'fast') => Promise<boolean>;
+  stopTimer: () => void;
+}
+
 /** Bounds and cadence for optional display-only delegated-worker text. */
 export const DELEGATION_TEXT_PROGRESS = {
   flushMs: 2_500,
@@ -240,11 +264,12 @@ function boundedResults(terminal: DelegatedTaskResult[]): DelegatedTaskResult[] 
   return results;
 }
 
-async function deadline<T>(operation: () => T | Promise<T>, milliseconds: number, message = 'Worker cleanup timed out'): Promise<T> {
+async function deadline<T>(operation: () => T | Promise<T>, milliseconds: number, message = 'Worker cleanup timed out', unref = false): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     return await Promise.race([Promise.resolve().then(operation), new Promise<never>((_, reject) => {
       timer = setTimeout(() => reject(new Error(message)), milliseconds);
+      if (unref) timer.unref?.();
     })]);
   } finally { clearTimeout(timer); }
 }
@@ -271,11 +296,16 @@ export class DelegationManager {
   private admissionGate: Promise<void> = Promise.resolve();
   private running = 0;
   private workspaces = new Map<string, { id: string; threadId: string; quarantined: boolean; detached: boolean;
-    permitsDirectExecution?: () => boolean }>();
+    permitsDirectExecution?: () => boolean; hasTask?: (taskId: string) => boolean }>();
   private pumps = new Set<() => void>();
   private scopes = new Map<string, DelegationScope>();
   private readonly detachedScopes = new Map<DelegationScope, Promise<void>>();
   private readonly detachedThreads = new Map<DelegationScope, string>();
+  private readonly scopeTaskLookup = new Map<DelegationScope, (taskId: string) => boolean>();
+  /** Tasks created in this process until finalization is released (including quarantined tasks awaiting re-probe). */
+  private readonly liveTaskIds = new Set<string>();
+  private readonly quarantinedReprobes = new Map<string, QuarantinedExitReprobe>();
+  private readonly quarantinedFinalizations = new Set<Promise<void>>();
   private readonly timeouts: Required<DelegationTimeoutPolicy>;
 
   constructor(private readonly guard: DirectoryGuard,
@@ -287,6 +317,8 @@ export class DelegationManager {
     workspaceManager = new DelegatedWorkspaceManager(),
     private readonly nativeDeletionClientFactory?: NativeDeletionClientFactory,
     private readonly kimiDeletionClientFactory?: KimiDeletionFactory,
+    private readonly exitReprobeDelaysMs: readonly number[] = DELEGATION_EXIT_REPROBE_DELAYS_MS,
+    private readonly fastReprobeWaitMs = DELEGATION_FAST_REPROBE_WAIT_MS,
   ) {
     this.registry = registry;
     this.store = store;
@@ -377,7 +409,8 @@ export class DelegationManager {
     let maxChildren = 1;
     const workspaceOwner = { id: randomUUID(), threadId: parent.thread.id, quarantined: false, detached: false,
       permitsDirectExecution: () => !integrating && !admissions
-        && [...tasks.values()].every(task => task.settled || task.nativeExitConfirmed === true) };
+        && [...tasks.values()].every(task => task.settled || task.nativeExitConfirmed === true),
+      hasTask: (taskId: string) => tasks.has(taskId) };
     const workspaceGeneration = parent.thread.delegationWorkspaceGeneration ?? 0;
     let execution = 0;
     let acceptingResults = true;
@@ -630,6 +663,7 @@ export class DelegationManager {
       }
       task.settle();
       activeTasks.delete(task);
+      if (!task.quarantineWorkspace) this.liveTaskIds.delete(task.record.id);
       releaseWorkspaceIfIdle();
       for (const start of this.pumps) start();
     };
@@ -659,6 +693,237 @@ export class DelegationManager {
       }
       await task.done;
       return view(task);
+    };
+    let onQuarantineCleared: (() => void) | undefined;
+    const finalizeConfirmedExitBody = async (task: Task, groupConfirmed: boolean): Promise<DelegatedWorkerLane | undefined> => {
+      let readyWorkspaceLane: DelegatedWorkerLane | undefined;
+      if (task.lane) {
+        await this.laneStore.markShutdownConfirmed(task.lane.id, task.lane.contextGeneration ?? 0, groupConfirmed);
+      }
+      if (task.lane && task.preserveUnstartedLane) {
+        if (!task.workspacePreparationStarted) {
+          // Only acquisition changed: no checkout or executor was touched.
+          await this.laneStore.markReady(task.lane.id);
+        } else {
+          await this.workspaceManager.preserveLane(task.lane.id);
+          await this.laneStore.markDirty(task.lane.id,
+            `${task.workspace ? 'Worker process setup did not complete' : 'Worker checkout preparation failed'}; existing context and files were retained for manual recovery.`);
+        }
+      }
+      if (task.lane && task.discardLane) {
+        const lane = task.lane;
+        await this.laneStore.markDirty(lane.id,
+          'Delegated worker setup ended before a reusable context was established.', true).catch(() => undefined);
+        await discardLane(lane);
+        task.lane = undefined;
+      }
+      if (task.lane && !task.preserveUnstartedLane) {
+        try {
+          if (task.workspace) {
+            if (task.workspace.disposalPolicy === 1 && groupConfirmed) {
+              await this.workspaceManager.confirmWorkerExit(task.workspace, task.lane.contextGeneration ?? 0);
+            }
+            task.artifact = await this.workspaceManager.collect(task.workspace, task.record.state === 'succeeded', { exitConfirmed: true, exports: task.exports,
+              preserveForRecovery: () => this.isNativeDeletionRequested(task.lane!) });
+            readyWorkspaceLane = task.lane;
+          } else {
+            await this.laneStore.markReady(task.lane.id);
+          }
+        } catch (error) {
+          const detail = error instanceof Error ? error.message : 'Worker lane persistence failed';
+          if (task.workspace) {
+            // Dispose only proven stopped invalid output; valid artifacts and safety holds remain explicit.
+            await this.workspaceManager.preserveLane(task.lane.id).catch(() => undefined);
+            await this.laneStore.markDirty(task.lane.id, detail).catch(() => undefined);
+            if (task.record.state === 'succeeded') task.record.state = 'failed';
+            let discarded = false;
+            let cleanupReason = 'Exact failed-worker disposal proof is unavailable';
+            if (task.workspace.disposalPolicy === 1 && groupConfirmed) {
+              try {
+                await this.workspaceManager.discardFailedWorker(task.lane.id, task.record.id,
+                  task.record.state as 'failed' | 'cancelled' | 'timed_out' | 'interrupted');
+                discarded = true;
+              } catch (error) { cleanupReason = error instanceof Error ? error.message : cleanupReason; }
+            }
+            task.record.error = bounded(discarded
+              ? `Worker artifact could not be finalized: ${detail}. Failed worker contents were discarded; retry the task if needed.`
+              : `Worker artifact could not be finalized: ${detail}. Cleanup remains held for a safe retry: ${cleanupReason}.`, 4000).text;
+          } else {
+            await this.laneStore.markDirty(task.lane.id, detail, true).catch(() => undefined);
+            await discardLane(task.lane);
+          }
+          console.warn('[Delegation] Worker lane could not be retained:', detail);
+        }
+      }
+      return readyWorkspaceLane;
+    };
+    const settleReadyWorkspaceLane = async (task: Task, readyWorkspaceLane: DelegatedWorkerLane | undefined): Promise<void> => {
+      if (!readyWorkspaceLane) return;
+      // Reclamation awaits subprocess exit; a timeout race must not release a live removal.
+      // The lane stays non-ready until its checkout state is settled.
+      if (task.artifact && task.artifact.disposition !== 'pending' && !await this.isNativeDeletionRequested(readyWorkspaceLane)) {
+        await this.workspaceManager.reclaim(task.record.id);
+      }
+      try { await this.laneStore.markReady(readyWorkspaceLane.id); }
+      catch {
+        await this.workspaceManager.preserveLane(readyWorkspaceLane.id).catch(() => undefined);
+        await this.laneStore.markDirty(readyWorkspaceLane.id, 'Worker lane persistence failed').catch(() => undefined);
+        if (task.record.state === 'succeeded') task.record.state = 'failed';
+        task.record.error = 'Worker context could not be finalized. Artifacts were retained for manual recovery.';
+      }
+    };
+    const isReprobable = (task: Task): boolean =>
+      Boolean(task.executor?.waitForExit && task.executor.waitForManagedProcessGroupExit && task.lane);
+    const quarantineMessage = (task: Task): string => {
+      if (isReprobable(task)) {
+        return 'Worker cleanup could not be confirmed. This workspace remains blocked while exit confirmation is retried; use /abort to recheck or wait for the worker to stop.';
+      }
+      if (task.executor && (!task.executor.waitForExit || !task.executor.waitForManagedProcessGroupExit)) {
+        return 'Worker cleanup could not be confirmed because this backend cannot verify managed process-group exit. This workspace remains blocked and preserved files remain on disk.';
+      }
+      return 'Worker setup or cleanup could not be confirmed. This workspace remains blocked and preserved files remain on disk.';
+    };
+    const registerQuarantinedReprobe = (task: Task): void => {
+      const executor = task.executor;
+      const lane = task.lane;
+      if (!executor?.waitForExit || !executor.waitForManagedProcessGroupExit || !lane) return;
+      if (this.quarantinedReprobes.has(task.record.id)) return;
+      const expectedGeneration = lane.contextGeneration ?? 0;
+      const initialQuarantineError = task.record.error;
+      const runFinalization = (): Promise<void> => {
+        if (entry.finalizing) return entry.finalizing;
+        entry.settled = true;
+        entry.stopTimer();
+        this.quarantinedReprobes.delete(task.record.id);
+        const finishing = (async (): Promise<void> => {
+          try {
+            const currentLane = await this.laneStore.getLane(lane.id);
+            const generationMatches = Boolean(currentLane && (currentLane.contextGeneration ?? 0) === expectedGeneration);
+            const workspaceMatches = !task.workspace || await this.workspaceManager.verifyLaneTask(lane.id, task.record.id);
+            let finalizationFailed = false;
+            if (generationMatches && workspaceMatches) {
+              task.nativeExitConfirmed = true;
+              try {
+                const readyWorkspaceLane = await finalizeConfirmedExitBody(task, true);
+                await settleReadyWorkspaceLane(task, readyWorkspaceLane);
+              } catch (error) {
+                finalizationFailed = true;
+                const detail = error instanceof Error ? error.message : 'Worker lane persistence failed';
+                if (task.workspace && task.lane) {
+                  await this.workspaceManager.preserveLane(task.lane.id).catch(() => undefined);
+                  await this.laneStore.markDirty(task.lane.id, detail).catch(() => undefined);
+                } else if (task.lane) {
+                  await this.laneStore.markDirty(task.lane.id, detail, true).catch(() => undefined);
+                }
+                console.warn('[Delegation] Post-exit worker finalization failed:', detail);
+              }
+            }
+            if (task.record.state === 'interrupted' && task.record.error === initialQuarantineError) {
+              task.record.error = finalizationFailed
+                ? 'Worker cleanup was delayed; process exit was later confirmed, but post-exit finalization failed and files were retained for manual recovery.'
+                : 'Worker cleanup was delayed; process exit was later confirmed and the workspace lease was released.';
+            }
+            await save(task);
+          } catch (error) {
+            console.warn('[Delegation] Post-exit worker recovery failed:', error instanceof Error ? error.message : 'Recovery error');
+          } finally {
+            if (task.ownsSlot) {
+              task.ownsSlot = false;
+              this.running--;
+            }
+            task.quarantineWorkspace = false;
+            this.liveTaskIds.delete(task.record.id);
+            if (![...tasks.values()].some(other => other.quarantineWorkspace)) {
+              workspaceOwner.quarantined = false;
+              releaseWorkspaceIfIdle();
+              onQuarantineCleared?.();
+            }
+            for (const start of this.pumps) start();
+          }
+        })();
+        entry.finalizing = finishing;
+        this.quarantinedFinalizations.add(finishing);
+        void finishing.finally(() => { this.quarantinedFinalizations.delete(finishing); });
+        return finishing;
+      };
+      const confirmExit = (): Promise<boolean> => {
+        if (entry.finalizing || entry.settled) return Promise.resolve(true);
+        if (this.stopping) return Promise.resolve(false);
+        if (entry.probing) return entry.probing;
+        const probe = (async (): Promise<boolean> => {
+          try {
+            await deadline(() => destroyWorker(executor), this.cleanupMs, 'Worker cleanup timed out', true);
+            await deadline(() => executor.waitForManagedProcessGroupExit!(), this.cleanupMs, 'Worker cleanup timed out', true);
+          } catch {
+            return false;
+          }
+          if (entry.settled || this.stopping) return entry.settled;
+          // Start post-exit finalization synchronously so concurrent callers immediately
+          // observe entry.finalizing and await completion once exit is confirmed.
+          void runFinalization();
+          return true;
+        })();
+        entry.probing = probe;
+        void probe.finally(() => {
+          if (entry.probing === probe) entry.probing = undefined;
+        });
+        return probe;
+      };
+      const entry: QuarantinedExitReprobe = {
+        taskId: task.record.id,
+        threadId: parent.thread.id,
+        leasePath,
+        attempt: 0,
+        settled: false,
+        stopTimer: () => {
+          clearTimeout(entry.timer);
+          entry.timer = undefined;
+        },
+        probeNow: async (mode: 'full' | 'fast' = 'full'): Promise<boolean> => {
+          if (entry.finalizing) { await entry.finalizing; return true; }
+          if (entry.settled) return true;
+          if (this.stopping) return false;
+          const exitCheck = confirmExit();
+          if (mode === 'full') {
+            const confirmed = await exitCheck;
+            if (entry.finalizing) { await entry.finalizing; return true; }
+            return confirmed && entry.settled;
+          }
+          // Bounded real event-loop wait for assertExecutionSafe: allows real async
+          // destroy/process-group I/O to confirm exit on the first chat turn while
+          // never stalling unboundedly on a genuinely hung worker or deadlocking under fake timers.
+          const waitMs = Math.max(0, Math.min(this.fastReprobeWaitMs, this.cleanupMs));
+          let timer: ReturnType<typeof setTimeout> | undefined;
+          try {
+            const confirmed = await Promise.race([
+              exitCheck,
+              new Promise<boolean>(resolve => {
+                timer = nativeSetTimeout(() => resolve(false), waitMs);
+                timer.unref?.();
+              }),
+            ]);
+            if (entry.finalizing) { await entry.finalizing; return true; }
+            return confirmed && entry.settled;
+          } finally {
+            if (timer !== undefined) nativeClearTimeout(timer);
+          }
+        },
+      };
+      const scheduleNext = (): void => {
+        if (entry.settled || this.stopping || entry.attempt >= this.exitReprobeDelaysMs.length) return;
+        const delayMs = this.exitReprobeDelaysMs[entry.attempt++];
+        const timer = setTimeout(() => {
+          if (entry.timer !== timer) return;
+          entry.timer = undefined;
+          void entry.probeNow('full').then(confirmed => {
+            if (!confirmed) scheduleNext();
+          }, () => { scheduleNext(); });
+        }, delayMs);
+        timer.unref?.();
+        entry.timer = timer;
+      };
+      this.quarantinedReprobes.set(task.record.id, entry);
+      scheduleNext();
     };
     const run = async (task: Task): Promise<void> => {
       const { configuration, objective } = task;
@@ -986,63 +1251,8 @@ ${prompt}`));
           }
           nativeExitConfirmed = true;
           task.nativeExitConfirmed = released;
-          if (released && task.lane) {
-            await this.laneStore.markShutdownConfirmed(task.lane.id, task.lane.contextGeneration ?? 0, groupConfirmed);
-          }
-          if (released && task.lane && task.preserveUnstartedLane) {
-            if (!task.workspacePreparationStarted) {
-              // Only acquisition changed: no checkout or executor was touched.
-              await this.laneStore.markReady(task.lane.id);
-            } else {
-              await this.workspaceManager.preserveLane(task.lane.id);
-              await this.laneStore.markDirty(task.lane.id,
-                `${task.workspace ? 'Worker process setup did not complete' : 'Worker checkout preparation failed'}; existing context and files were retained for manual recovery.`);
-            }
-          }
-          if (released && task.lane && task.discardLane) {
-            const lane = task.lane;
-            await this.laneStore.markDirty(lane.id,
-              'Delegated worker setup ended before a reusable context was established.', true).catch(() => undefined);
-            await discardLane(lane);
-            task.lane = undefined;
-          }
-          if (released && task.lane && !task.preserveUnstartedLane) {
-            try {
-              if (task.workspace) {
-                if (task.workspace.disposalPolicy === 1 && groupConfirmed) {
-                  await this.workspaceManager.confirmWorkerExit(task.workspace, task.lane.contextGeneration ?? 0);
-                }
-                task.artifact = await this.workspaceManager.collect(task.workspace, task.record.state === 'succeeded', { exitConfirmed: true, exports: task.exports,
-                  preserveForRecovery: () => this.isNativeDeletionRequested(task.lane!) });
-                readyWorkspaceLane = task.lane;
-              } else {
-                await this.laneStore.markReady(task.lane.id);
-              }
-            } catch (error) {
-              const detail = error instanceof Error ? error.message : 'Worker lane persistence failed';
-              if (task.workspace) {
-                // Dispose only proven stopped invalid output; valid artifacts and safety holds remain explicit.
-                await this.workspaceManager.preserveLane(task.lane.id).catch(() => undefined);
-                await this.laneStore.markDirty(task.lane.id, detail).catch(() => undefined);
-                if (task.record.state === 'succeeded') task.record.state = 'failed';
-                let discarded = false;
-                let cleanupReason = 'Exact failed-worker disposal proof is unavailable';
-                if (task.workspace.disposalPolicy === 1 && groupConfirmed) {
-                  try {
-                    await this.workspaceManager.discardFailedWorker(task.lane.id, task.record.id,
-                      task.record.state as 'failed' | 'cancelled' | 'timed_out' | 'interrupted');
-                    discarded = true;
-                  } catch (error) { cleanupReason = error instanceof Error ? error.message : cleanupReason; }
-                }
-                task.record.error = bounded(discarded
-                  ? `Worker artifact could not be finalized: ${detail}. Failed worker contents were discarded; retry the task if needed.`
-                  : `Worker artifact could not be finalized: ${detail}. Cleanup remains held for a safe retry: ${cleanupReason}.`, 4000).text;
-              } else {
-                await this.laneStore.markDirty(task.lane.id, detail, true).catch(() => undefined);
-                await discardLane(task.lane);
-              }
-              console.warn('[Delegation] Worker lane could not be retained:', detail);
-            }
+          if (released) {
+            readyWorkspaceLane = await finalizeConfirmedExitBody(task, groupConfirmed);
           }
         };
         try {
@@ -1067,7 +1277,7 @@ ${prompt}`));
               await deadline(() => this.laneStore.markDirty(task.lane!.id, detail), this.cleanupMs).catch(() => undefined);
             }
             task.record.state = 'interrupted';
-            task.record.error = 'Worker cleanup could not be confirmed. This workspace is blocked until the worker is stopped and the CLI restarts.';
+            task.record.error = quarantineMessage(task);
           }
           console.warn('[Delegation] Worker cleanup failed:', error instanceof Error ? error.message : 'Cleanup failure');
         }
@@ -1081,27 +1291,15 @@ ${prompt}`));
             console.warn('[Delegation] Native session deletion remains held: managed process-group exit is unconfirmed.');
           }
         }
-        if (released && readyWorkspaceLane) {
-          // Reclamation awaits subprocess exit; a timeout race must not release a live removal.
-          // The lane stays non-ready until its checkout state is settled.
-          if (task.artifact && task.artifact.disposition !== 'pending' && !await this.isNativeDeletionRequested(readyWorkspaceLane)) {
-            await this.workspaceManager.reclaim(task.record.id);
-          }
-          try { await this.laneStore.markReady(readyWorkspaceLane.id); }
-          catch {
-            await this.workspaceManager.preserveLane(readyWorkspaceLane.id).catch(() => undefined);
-            await this.laneStore.markDirty(readyWorkspaceLane.id, 'Worker lane persistence failed').catch(() => undefined);
-            if (task.record.state === 'succeeded') task.record.state = 'failed';
-            task.record.error = 'Worker context could not be finalized. Artifacts were retained for manual recovery.';
-          }
-        }
+        if (released) await settleReadyWorkspaceLane(task, readyWorkspaceLane);
         if (released && task.ownsSlot) {
           task.ownsSlot = false;
           this.running--;
         } else if (!released) {
           workspaceOwner.quarantined = true;
           task.record.state = 'interrupted';
-          task.record.error = 'Worker cleanup could not be confirmed. This workspace is blocked until the worker is stopped and the CLI restarts.';
+          task.record.error = quarantineMessage(task);
+          if (isReprobable(task)) registerQuarantinedReprobe(task);
         }
         await finishTask(task);
       }
@@ -1272,10 +1470,12 @@ ${prompt}`));
             activeToolIds: new Set(), done: new Promise<void>(resolve => { resolveDone = resolve; }),
             dispatched: new Promise<void>(resolve => { resolveDispatch = resolve; }), signalDispatch: () => resolveDispatch(),
             settle: () => { if (task.settled) return; task.settled = true; resolveDone(); resolveDispatch(); }, interrupted, interrupt };
+          this.liveTaskIds.add(task.record.id);
           if (first) { activeTasks.add(task); this.running++; }
           try {
             await deadline(() => this.store.write(task.record), DELEGATION_LIMITS.storageTimeoutMs, 'Initial task record write timed out');
           } catch (error) {
+            this.liveTaskIds.delete(task.record.id);
             if (task.ownsSlot) { this.running--; task.ownsSlot = false; activeTasks.delete(task); }
             launches--;
             task.settle();
@@ -1321,6 +1521,7 @@ ${prompt}`));
       return result;
     };
     let closing: Promise<void> | undefined;
+    let closeSettled = false;
     let cancelledScope = false;
     const scope: DelegationScope = {
       invoke,
@@ -1368,7 +1569,7 @@ ${prompt}`));
         if (closed) throw new Error('Delegation was cancelled');
         await this.ensureOwnership();
         const current = [...tasks.values()].filter(task => task.workspace && task.record.startedAt !== undefined);
-        const { issues: durable, incomplete } = await this.pendingArtifactIssues(parent.thread, cwd);
+        const { issues: durable, incomplete } = await this.pendingArtifactIssues(parent.thread, cwd, new Set(tasks.keys()));
         if (incomplete) notify(() => parent.onNotice('Delegation storage inventory is incomplete. Known task obligations are checked; inspect remote-cli delegation storage scan locally for additional records.'));
         const manualRecovery = new Set(durable.filter(issue => issue.status === 'manual-recovery').map(issue => issue.taskId));
         const candidates = new Map(current.map(task => [task.record.id, { taskId: task.record.id, backend: task.record.backend as string }]));
@@ -1479,14 +1680,24 @@ ${prompt}`));
         this.detachedScopes.set(scope, closing);
         this.detachedThreads.set(scope, parent.thread.id);
         void closing.then(() => {
+          closeSettled = true;
           if (!workspaceOwner.quarantined) {
             this.detachedScopes.delete(scope);
             this.detachedThreads.delete(scope);
+            this.scopeTaskLookup.delete(scope);
           }
-        }, () => undefined);
+        }, () => { closeSettled = true; });
         return closing;
       },
     };
+    onQuarantineCleared = () => {
+      if (closed && closeSettled && !workspaceOwner.quarantined) {
+        this.detachedScopes.delete(scope);
+        this.detachedThreads.delete(scope);
+        this.scopeTaskLookup.delete(scope);
+      }
+    };
+    this.scopeTaskLookup.set(scope, taskId => tasks.has(taskId));
     this.pumps.add(pump);
     this.scopes.set(parent.thread.id, scope);
     return scope;
@@ -1610,6 +1821,7 @@ ${prompt}`));
       await this.ensureOwnership();
       const inventory = await this.workspaceManager.enumerateArtifacts({ limit: WORKSPACE_INVENTORY_PAGE_LIMIT });
       await this.discardUnavailableArtifacts(inventory.items);
+      await this.retireMissingArtifactObligations(inventory.items);
       if (this.scopes.size || this.detachedScopes.size || this.running || this.workspaces.size) return { removed: 0, failed: 0 };
       await this.retireRequestedNativeSessions();
       await this.workspaceManager.retryReclamation({ limit: 25,
@@ -1660,7 +1872,12 @@ ${prompt}`));
         || [...this.detachedThreads.values()].includes(threadId)) {
         throw new Error('Cannot delete thread while delegated work is queued, active, or awaiting confirmed shutdown.');
       }
-      return this.laneStore.assertThreadDeletionAllowed(threadId);
+      await this.retireMissingArtifactObligationsForThread(threadId);
+      const { retirable, retainedNativeDelete } = await this.classifyAgyRestartOrphans(threadId, undefined, true);
+      return this.laneStore.assertThreadDeletionAllowed(threadId, {
+        retirableAgyLaneIds: new Set(retirable.map(lane => lane.id)),
+        retainedAgyNativeDeleteLaneIds: new Set(retainedNativeDelete.map(lane => lane.id)),
+      });
     });
   }
 
@@ -1686,8 +1903,20 @@ ${prompt}`));
       if (this.hasActiveTasks(threadId) || this.hasWorkspaceLease(threadId)) {
         throw new Error('Cannot reset delegated worker context while a delegated worker is running. Wait for it to finish or send /abort first.');
       }
-      const result = await this.removeWorkerLanes(await this.laneStore.markForReset(threadId, backend));
-      return result.removed;
+      const hasDetachedScope = [...this.detachedThreads.values()].includes(threadId);
+      if (!hasDetachedScope && (!backend || backend === 'agy')) {
+        await this.retireMissingArtifactObligationsForThread(threadId);
+      }
+      const { retirable } = await this.classifyAgyRestartOrphans(threadId, backend, false);
+      const retirableIds = new Set(retirable.map(lane => lane.id));
+      let retired = 0;
+      for (const lane of retirable) {
+        await this.assertLaneArtifactsClosable(lane, { allowRetiredObligation: true });
+        await this.laneStore.retireRestartOrphanAgyLane(lane.id, lane.contextGeneration ?? 0);
+        retired++;
+      }
+      const result = await this.removeWorkerLanes(await this.laneStore.markForReset(threadId, backend, retirableIds));
+      return retired + result.removed;
     });
   }
 
@@ -1699,9 +1928,22 @@ ${prompt}`));
         || [...this.detachedThreads.values()].includes(threadId)) {
         throw new Error('Cannot delete delegated worker context while a delegated worker is running.');
       }
-      await this.laneStore.assertThreadDeletionAllowed(threadId);
-      const result = await this.removeWorkerLanes(await this.laneStore.markForReset(threadId));
-      return result.removed;
+      await this.retireMissingArtifactObligationsForThread(threadId);
+      const { retirable, retainedNativeDelete } = await this.classifyAgyRestartOrphans(threadId, undefined, true);
+      const retirableIds = new Set(retirable.map(lane => lane.id));
+      const retainedNativeDeleteIds = new Set(retainedNativeDelete.map(lane => lane.id));
+      await this.laneStore.assertThreadDeletionAllowed(threadId, {
+        retirableAgyLaneIds: retirableIds,
+        retainedAgyNativeDeleteLaneIds: retainedNativeDeleteIds,
+      });
+      let retired = 0;
+      for (const lane of retirable) {
+        await this.assertLaneArtifactsClosable(lane, { allowRetiredObligation: true });
+        await this.laneStore.retireRestartOrphanAgyLane(lane.id, lane.contextGeneration ?? 0);
+        retired++;
+      }
+      const result = await this.removeWorkerLanes(await this.laneStore.markForReset(threadId, undefined, retirableIds));
+      return retired + result.removed;
     });
   }
 
@@ -1765,14 +2007,138 @@ ${prompt}`));
     return changed;
   }
 
+  private hasScopeTask(taskId: string): boolean {
+    for (const hasTask of this.scopeTaskLookup.values()) {
+      if (hasTask(taskId)) return true;
+    }
+    return false;
+  }
+
+  private isTaskOwnedOrQuarantined(taskId: string, cwd: string): boolean {
+    if (this.liveTaskIds.has(taskId) || this.hasScopeTask(taskId)) return true;
+    for (const [active, owner] of this.workspaces) {
+      if (owner.hasTask?.(taskId)) return true;
+      if (owner.quarantined && workspacesOverlap(active, cwd)) return true;
+    }
+    return false;
+  }
+
+  private async retireMissingArtifactObligations(
+    items: WorkspaceArtifactSummary[],
+    excludedTaskIds?: ReadonlySet<string>,
+  ): Promise<boolean> {
+    const rawCandidates = new Map(items.filter(value =>
+      !value.discarded && !value.retired && value.disposition === undefined && !value.recovery
+      && value.pendingTaskId === undefined && !value.blocked && !value.cleanup && !value.failedCollection
+      && (value.checkoutState === undefined || value.checkoutState === 'present')
+      && !excludedTaskIds?.has(value.taskId) && !this.isTaskOwnedOrQuarantined(value.taskId, value.cwd),
+    ).map(item => [item.taskId, item]));
+    if (!rawCandidates.size) return false;
+    const eligible: Array<{ item: WorkspaceArtifactSummary; updatedAt: number }> = [];
+    for (const item of rawCandidates.values()) {
+      const lane = await this.laneStore.getLane(item.laneId);
+      if (!lane || lane.state !== 'dirty' || lane.threadId !== item.threadId
+        || lane.workingDirectory !== item.cwd || lane.workspaceGeneration !== item.workspaceGeneration) {
+        continue;
+      }
+      eligible.push({ item, updatedAt: lane.updatedAt });
+    }
+    if (!eligible.length) return false;
+    eligible.sort((left, right) => left.updatedAt - right.updatedAt || left.item.taskId.localeCompare(right.item.taskId));
+    const selected = eligible.slice(0, 25);
+    let changed = false;
+    for (const { item } of selected) {
+      try {
+        const outcome = await this.workspaceManager.retireMissingArtifactObligation(
+          item.laneId,
+          item.taskId,
+          async workspace => {
+            if (excludedTaskIds?.has(workspace.taskId)) return false;
+            if (this.isTaskOwnedOrQuarantined(workspace.taskId, workspace.source.cwd)) return false;
+            const lane = await this.laneStore.getLane(workspace.laneId);
+            return Boolean(
+              lane
+              && lane.state === 'dirty'
+              && lane.threadId === workspace.threadId
+              && lane.workingDirectory === workspace.source.cwd
+              && lane.workspaceGeneration === workspace.workspaceGeneration,
+            );
+          },
+        );
+        if (outcome === 'retired') changed = true;
+      } catch (error) {
+        const detail = error instanceof Error ? error.message.slice(0, 200) : 'Storage failure';
+        console.warn('[Delegation] Could not retire missing-artifact obligation:', detail);
+      }
+    }
+    return changed;
+  }
+
+  private async retireMissingArtifactObligationsForThread(threadId: string): Promise<void> {
+    const inventory = await this.workspaceManager.enumerateArtifacts({
+      threadId,
+      limit: WORKSPACE_INVENTORY_PAGE_LIMIT,
+    });
+    await this.retireMissingArtifactObligations(inventory.items);
+  }
+
+  private async classifyAgyRestartOrphans(
+    threadId: string,
+    backend?: DelegationBackend,
+    includeNativeDeleteRequested = false,
+  ): Promise<{ retirable: DelegatedWorkerLane[]; retainedNativeDelete: DelegatedWorkerLane[] }> {
+    const retirable: DelegatedWorkerLane[] = [];
+    const retainedNativeDelete: DelegatedWorkerLane[] = [];
+    if (backend && backend !== 'agy') return { retirable, retainedNativeDelete };
+    if (this.hasActiveTasks(threadId) || this.hasWorkspaceLease(threadId)
+      || [...this.detachedThreads.values()].includes(threadId)) {
+      return { retirable, retainedNativeDelete };
+    }
+    const lanes = await this.laneStore.lanesForThread(threadId, 'agy');
+    for (const lane of lanes) {
+      if (lane.backend !== 'agy' || lane.state !== 'dirty' || lane.cleanupPending === true
+        || lane.shutdownConfirmedGeneration !== undefined || lane.contextRetired === true
+        || lane.contextResetPending === true || lane.workspaceDiscarded === true
+        || !this.laneStore.isStartupDirtyEligible(lane.id)) {
+        continue;
+      }
+      if (lane.nativeDeleteRequested === true && !includeNativeDeleteRequested) continue;
+      const verified = await this.workspaceManager.verifyRetiredObligationForLane(lane);
+      if (!verified) continue;
+      if (this.isTaskOwnedOrQuarantined(verified.taskId, lane.workingDirectory)) continue;
+      if (lane.nativeDeleteRequested === true) {
+        try {
+          await this.assertLaneArtifactsClosable(lane, { allowRetiredObligation: true });
+          retainedNativeDelete.push(lane);
+        } catch {
+          // Real pending/recovery artifacts remain explicit blockers.
+        }
+      } else {
+        try {
+          await this.assertLaneArtifactsClosable(lane, { allowRetiredObligation: true });
+          retirable.push(lane);
+        } catch {
+          // Real pending/recovery artifacts remain explicit blockers.
+        }
+      }
+    }
+    return { retirable, retainedNativeDelete };
+  }
+
   /** Durable review obligations survive expiry of diagnostic task records. */
-  private async pendingArtifactIssues(thread: Thread, cwd: string): Promise<{ issues: DelegationCloseoutIssue[]; incomplete: boolean }> {
+  private async pendingArtifactIssues(
+    thread: Thread,
+    cwd: string,
+    excludedTaskIds?: ReadonlySet<string>,
+  ): Promise<{ issues: DelegationCloseoutIssue[]; incomplete: boolean }> {
     const options = { threadId: thread.id, cwd, workspaceGeneration: thread.delegationWorkspaceGeneration ?? 0,
       limit: WORKSPACE_INVENTORY_PAGE_LIMIT };
     let inventory = await this.workspaceManager.enumerateArtifacts(options);
-    if (await this.discardUnavailableArtifacts(inventory.items)) inventory = await this.workspaceManager.enumerateArtifacts(options);
+    const discarded = await this.discardUnavailableArtifacts(inventory.items);
+    const retired = await this.retireMissingArtifactObligations(inventory.items, excludedTaskIds);
+    if (discarded || retired) inventory = await this.workspaceManager.enumerateArtifacts(options);
     const issues: DelegationCloseoutIssue[] = inventory.items
-      .filter(item => item.disposition === 'pending' || item.recovery || item.disposition === undefined && !item.discarded)
+      .filter(item => item.disposition === 'pending' || item.recovery || item.disposition === undefined && !item.discarded && !item.retired)
       .map((item): DelegationCloseoutIssue => {
         let status: DelegationCloseoutIssue['status'] = 'unavailable';
         if (item.recovery) status = 'recovery';
@@ -1797,15 +2163,20 @@ ${prompt}`));
     });
   }
 
-  private async closeoutRemovedLane(lane: DelegatedWorkerLane): Promise<void> {
+  /** Read-only artifact and export verification with zero physical reclamation or Git mutation. */
+  private async assertLaneArtifactsClosable(
+    lane: DelegatedWorkerLane,
+    options: { allowRetiredObligation?: boolean } = {},
+  ): Promise<WorkspaceArtifactSummary[]> {
     // One bounded scan covers the entire supported inventory, including settled
     // history. Repeated offset pages would reread the same global files.
     const inventory = await this.workspaceManager.enumerateArtifacts({ threadId: lane.threadId, laneId: lane.id, limit: WORKSPACE_INVENTORY_PAGE_LIMIT });
     if (inventory.incomplete || inventory.total > inventory.items.length) {
       throw new Error('Worker artifact inventory is incomplete; inspect delegation storage before resetting this lane');
     }
-    for (const artifact of inventory.items.filter(item => item.laneId === lane.id)) {
-      if (artifact.discarded && artifact.disposition === undefined && !artifact.recovery) continue;
+    const matching = inventory.items.filter(item => item.laneId === lane.id);
+    for (const artifact of matching) {
+      if ((artifact.discarded || (options.allowRetiredObligation && artifact.retired)) && artifact.disposition === undefined && !artifact.recovery) continue;
       if (artifact.disposition === undefined || artifact.recovery || artifact.blocked
         || artifact.disposalPolicy === 1 && (!artifact.exitConfirmed || !artifact.recoverable)
         || artifact.disposition === 'pending' && artifact.cleanup) {
@@ -1815,6 +2186,16 @@ ${prompt}`));
         try { await this.workspaceManager.getArtifactExports(artifact.taskId); }
         catch { throw new Error('Worker cleanup held [artifact-export-unavailable]: restore the required export before removing native context'); }
       }
+    }
+    return matching;
+  }
+
+  private async closeoutRemovedLane(lane: DelegatedWorkerLane): Promise<void> {
+    // Normal removal keeps pre-R2 closeout semantics: Part B retired sidecars do not
+    // authorize removing non-AGY or ineligible lanes, and settled checkouts may be reclaimed.
+    const artifacts = await this.assertLaneArtifactsClosable(lane, { allowRetiredObligation: false });
+    for (const artifact of artifacts) {
+      if (artifact.discarded && artifact.disposition === undefined && !artifact.recovery) continue;
       // Pending output remains independently discoverable after native context deletion.
       // Older settled artifacts on a reused lane no longer own a physical checkout.
       if (artifact.disposition === 'pending' || artifact.holdReason === 'workspace-unavailable' || artifact.checkoutState === 'reclaimed') continue;
@@ -1844,6 +2225,14 @@ ${prompt}`));
       if (conflicting()) throw new Error('A managed worker may still write files in this workspace. Use /abort to request cancellation. '
         + '/clear and /new detach conversation context; conflicting execution must wait for confirmed worker exit.');
     };
+    if (conflicting() && this.quarantinedReprobes.size) {
+      const canonical = fs.realpathSync(cwd);
+      const overlapping = [...this.quarantinedReprobes.values()]
+        .filter(entry => !entry.settled && workspacesOverlap(entry.leasePath, canonical));
+      if (overlapping.length) {
+        await Promise.allSettled(overlapping.map(entry => entry.probeNow('fast')));
+      }
+    }
     assertWorkspace();
     let evidence: 'checked' | 'unavailable';
     try { evidence = await this.ownership.assertNoKnownForeignWriters(); }
@@ -1868,8 +2257,12 @@ ${prompt}`));
     const scopes = new Set([...this.detachedThreads].filter(([, owner]) => owner === threadId).map(([scope]) => scope));
     const active = this.scopes.get(threadId);
     if (active) scopes.add(active);
-    if (!scopes.size) return;
-    const cleanup = Promise.all([...scopes].map(scope => scope.close(true)));
+    const reprobes = [...this.quarantinedReprobes.values()].filter(entry => !entry.settled && entry.threadId === threadId);
+    if (!scopes.size && !reprobes.length) return;
+    const cleanup = Promise.all([
+      ...[...scopes].map(scope => scope.close(true)),
+      ...reprobes.map(entry => entry.probeNow()),
+    ]);
     await deadline(() => cleanup, Math.min(DELEGATION_LIMITS.cancelWaitMs, this.cleanupMs)).catch(() => undefined);
   }
   async destroy(): Promise<void> {
@@ -1878,8 +2271,9 @@ ${prompt}`));
     const shutdown = (async () => {
       clearTimeout(this.maintenanceTimer);
       this.maintenanceTimer = undefined;
+      for (const entry of this.quarantinedReprobes.values()) entry.stopTimer();
       const active = [...new Set([...this.scopes.values(), ...this.detachedScopes.keys()])].map(scope => scope.close(true));
-      const outcomes = await Promise.allSettled([...active, ...this.detachedScopes.values()]);
+      const outcomes = await Promise.allSettled([...active, ...this.detachedScopes.values(), ...this.quarantinedFinalizations]);
       await Promise.allSettled([...this.publicOperations]);
       await this.maintenance;
       await this.admissionGate;

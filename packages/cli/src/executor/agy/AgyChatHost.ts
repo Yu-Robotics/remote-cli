@@ -65,6 +65,13 @@ export function restoreAgyToolErrors(records: TranscriptRecord[], digest: string
   return errors;
 }
 
+export class AgyCancelTimeoutError extends Error {
+  constructor(message = 'AGY cancellation terminal remains unconfirmed.') {
+    super(message);
+    this.name = 'AgyCancelTimeoutError';
+  }
+}
+
 /** ACP chat with separate native foreground settlement and strict history auditing.
  * This host never supplies original native schedule admission. */
 export class AgyChatHost {
@@ -100,6 +107,7 @@ export class AgyChatHost {
   get humanContinuation(): boolean { return this.settledHumanTurn && !this.blocked && !this.active && !this.nativePending; }
   get requestPending(): boolean { return this.nativePending; }
   get ordinaryRequestPending(): boolean { return this.nativePending && this.nativeForeground; }
+  onProcessExit(): void { this.nativePending = false; }
   /** Observational evidence limits automation, never authenticates a human message. */
   restrictAutomation(reason: string): void { this.policyFailure ??= reason; }
 
@@ -394,7 +402,7 @@ export class AgyChatHost {
     const suspended = this.monitor.suspendForeground();
     return suspended || this.nativeForeground && this.active && !this.blocked;
   }
-  async prompt(blocks: AcpContentBlock[], promptNative = (input: AcpContentBlock[]) => this.client.prompt(this.sessionId, input)): Promise<{ success: boolean; output: string; stopReason: string; nativeFailureError?: string }> {
+  async prompt(blocks: AcpContentBlock[], promptNative = (input: AcpContentBlock[]) => this.client.prompt(this.sessionId, input)): Promise<{ success: boolean; settled: boolean; output: string; stopReason: string; nativeFailureError?: string }> {
     if (this.active || this.nativePending || this.blocked) throw new Error(this.blocked ?? 'AGY chat is busy or has unsettled native work.');
     // ACP owns turn completion for both main chats and workers. Observational
     // tool receipts may limit durable checkpoints, but never gate a new prompt.
@@ -424,6 +432,8 @@ export class AgyChatHost {
         }
         throw error;
       });
+      // Prevent unhandled rejection if a late native RPC error arrives after local cancel timeout.
+      void native.catch(() => {});
       const terminal = await Promise.race([native, new Promise<never>((_, reject) => { this.rejectCancel = reject; })]);
       const result = this.monitor.endForeground();
       if (!result || !this.reusable || this.ordinaryCalls.size
@@ -431,10 +441,11 @@ export class AgyChatHost {
       if (this.blocked) throw new Error(this.blocked);
       if (terminal.stopReason === 'cancelled' || this.cancelled) {
         this.restrictAutomation('AGY foreground was cancelled.');
-        return { success: false, output: 'AGY foreground cancelled; completed side effects remain.', stopReason: 'cancelled' };
+        return { success: false, settled: false, output: 'AGY foreground cancelled; completed side effects remain.', stopReason: 'cancelled' };
       }
       const failure = this.nativeErrorStop || undefined;
-      return { success: !failure && terminal.stopReason === 'end_turn',
+      const settled = !failure && terminal.stopReason === 'end_turn';
+      return { success: settled && result?.success !== false, settled,
         output: result?.output ?? '', stopReason: terminal.stopReason, ...(failure ? { nativeFailureError: failure } : {}) };
     } catch (error) {
       this.restrictAutomation('AGY native request failed; no durable checkpoint was recorded.'); throw error;
@@ -446,7 +457,7 @@ export class AgyChatHost {
   cancelForeground(): boolean {
     if (!this.active || this.cancelled) return false;
     this.cancelled = true; this.client.sendCancel(this.sessionId);
-    this.timer = setTimeout(() => this.rejectCancel?.(new Error('AGY cancellation terminal remains unconfirmed.')), 5000);
+    this.timer = setTimeout(() => this.rejectCancel?.(new AgyCancelTimeoutError('AGY cancellation terminal remains unconfirmed.')), 5000);
     return true;
   }
 }

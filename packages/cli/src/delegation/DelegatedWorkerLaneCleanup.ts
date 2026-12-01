@@ -1,5 +1,5 @@
 import fs from 'fs/promises';
-import { detachAgySelection } from '../executor/agy/AgySessionSelection';
+import { detachAgySelection, shouldRetainAgyWorkerLaneFiles } from '../executor/agy/AgySessionSelection';
 import os from 'os';
 import path from 'path';
 import type { DelegatedWorkerLane } from './DelegatedWorkerSessionStore';
@@ -35,6 +35,7 @@ async function cleanupAtHome(lane: DelegatedWorkerLane, home: string): Promise<v
       ]);
       return;
     case 'agy':
+      if (shouldRetainAgyWorkerLaneFiles(lane, home)) return;
       await unlinkFile(pointer('agy'));
       await fs.rm(path.join(root, 'agy-homes', id), { recursive: true, force: true });
       return;

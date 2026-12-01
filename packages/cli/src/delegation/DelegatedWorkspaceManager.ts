@@ -43,6 +43,14 @@ export interface WorkspaceCollectionOptions {
   preserveForRecovery?: () => Promise<boolean>;
 }
 
+export interface RetiredObligationMarker {
+  version: 1;
+  laneId: string;
+  taskId: string;
+  retiredAt: number;
+  reason: 'no-artifact-record';
+}
+
 export interface WorkspaceArtifactSummary {
   taskId: string;
   laneId: string;
@@ -66,6 +74,8 @@ export interface WorkspaceArtifactSummary {
   cleanup?: WorkspaceCleanupHold;
   /** Explicit loss of the original checkout; not successful collection or delivery. */
   discarded?: { fingerprint: string; planHash: string };
+  /** Metadata-only retirement of a historical missing-artifact obligation. */
+  retired?: RetiredObligationMarker;
 }
 
 export interface IntegrationScratchReceipt {
@@ -326,6 +336,81 @@ export class DelegatedWorkspaceManager {
 
   async isDiscarded(workspace: DelegatedWorkspace): Promise<boolean> {
     return !!await completedLegacyDiscard(this.directory, workspace.laneId, workspace.taskId);
+  }
+
+  /** Re-verify under the lane lock that the persisted workspace still owns this task. */
+  async verifyLaneTask(laneId: string, taskId: string): Promise<boolean> {
+    this.assertId(laneId);
+    this.assertId(taskId);
+    return this.withLane(laneId, async () => {
+      const current = await this.readSnapshot<DelegatedWorkspace>('lanes', laneId);
+      return current?.laneId === laneId && current.taskId === taskId;
+    });
+  }
+
+  /**
+   * Metadata-only retirement of an eligible historical missing-artifact obligation.
+   * Re-verifies lane record, strict artifact ENOENT with an existing canonical
+   * artifacts directory, and caller live-state exclusions under ownership + withLane.
+   */
+  async retireMissingArtifactObligation(
+    laneId: string,
+    expectedTaskId: string,
+    verifyEligibility: (workspace: DelegatedWorkspace) => Promise<boolean> | boolean,
+  ): Promise<'retired' | 'already-retired' | 'ineligible'> {
+    this.assertId(laneId);
+    this.assertId(expectedTaskId);
+    return this.withLane(laneId, async () => {
+      await this.beforeMutation?.();
+      const workspace = await this.readSnapshot<DelegatedWorkspace>('lanes', laneId);
+      if (!this.validRetirableWorkspaceRecord(workspace, laneId) || workspace.taskId !== expectedTaskId) {
+        return 'ineligible';
+      }
+      if (!await this.isStrictlyAbsentArtifact(expectedTaskId)) return 'ineligible';
+      if (!await verifyEligibility(workspace)) return 'ineligible';
+      if (await this.readRetiredObligation(laneId, expectedTaskId)) return 'already-retired';
+      await this.safeDirectory(this.directory);
+      const retiredDir = path.join(this.directory, 'retired-obligations');
+      await this.safeDirectory(retiredDir);
+      const marker: RetiredObligationMarker = {
+        version: 1,
+        laneId,
+        taskId: expectedTaskId,
+        retiredAt: Date.now(),
+        reason: 'no-artifact-record',
+      };
+      const data = JSON.stringify(marker);
+      const target = path.join(retiredDir, `${expectedTaskId}.json`);
+      const temporary = `${target}.${randomUUID()}.tmp`;
+      const handle = await fs.open(temporary, 'wx', 0o600);
+      try {
+        await handle.writeFile(data);
+        await handle.sync();
+      } finally { await handle.close(); }
+      try {
+        await replaceAtomicFile(temporary, target);
+        syncDirectory(retiredDir);
+      } finally { await fs.rm(temporary, { force: true }).catch(() => undefined); }
+      return 'retired';
+    });
+  }
+
+  /** Verify under the lane lock that this lane's current task has a valid Part B retirement marker. */
+  async verifyRetiredObligationForLane(lane: DelegatedWorkerLane): Promise<{ taskId: string } | undefined> {
+    this.assertId(lane.id);
+    return this.withLane(lane.id, async () => {
+      let workspace: DelegatedWorkspace | undefined;
+      try { workspace = await this.readSnapshot<DelegatedWorkspace>('lanes', lane.id); }
+      catch { return undefined; }
+      if (!this.validRetirableWorkspaceRecord(workspace, lane.id)) return undefined;
+      if (workspace.threadId !== lane.threadId
+        || workspace.source.cwd !== lane.workingDirectory
+        || workspace.workspaceGeneration !== lane.workspaceGeneration) {
+        return undefined;
+      }
+      const marker = await this.readRetiredObligation(lane.id, workspace.taskId);
+      return marker ? { taskId: workspace.taskId } : undefined;
+    });
   }
 
   async collect(workspace: DelegatedWorkspace, successful: boolean,
@@ -633,13 +718,17 @@ export class DelegatedWorkspaceManager {
       const item = this.summary(artifact, workspace);
       if (!artifact && workspace && missingArtifacts.has(taskId)) {
         item.discarded = await completedLegacyDiscard(this.directory, workspace.laneId, taskId);
+        if (!item.discarded) {
+          const retired = await this.readRetiredObligation(workspace.laneId, taskId);
+          if (retired) item.retired = retired;
+        }
       }
       if (options.threadId !== undefined && item.threadId !== options.threadId
         || options.cwd !== undefined && item.cwd !== options.cwd
         || options.workspaceGeneration !== undefined && item.workspaceGeneration !== options.workspaceGeneration) continue;
       if (options.laneId !== undefined && item.laneId !== options.laneId) continue;
       if (options.unresolvedOnly && item.disposition !== 'pending' && !item.recovery
-        && (item.disposition !== undefined || item.discarded)) continue;
+        && (item.disposition !== undefined || item.discarded || item.retired)) continue;
       items.push(item);
     }
     items.sort((a, b) => a.taskId.localeCompare(b.taskId));
@@ -655,7 +744,13 @@ export class DelegatedWorkspaceManager {
     const artifact = await this.readSnapshot<Artifact>('artifacts', workspace.taskId);
     if (artifact && (!this.validSummaryArtifact(artifact) || artifact.laneId !== laneId)) throw new Error('Invalid lane artifact');
     const item = this.summary(artifact, workspace);
-    if (!artifact) item.discarded = await completedLegacyDiscard(this.directory, laneId, workspace.taskId);
+    if (!artifact) {
+      item.discarded = await completedLegacyDiscard(this.directory, laneId, workspace.taskId);
+      if (!item.discarded) {
+        const retired = await this.readRetiredObligation(laneId, workspace.taskId);
+        if (retired) item.retired = retired;
+      }
+    }
     return item;
   }
 
@@ -750,7 +845,7 @@ export class DelegatedWorkspaceManager {
     } catch (error) { return { names, incomplete: (error as NodeJS.ErrnoException).code !== 'ENOENT' }; }
   }
 
-  private async readSnapshot<T>(kind: 'lanes' | 'artifacts' | 'scratch', id: string, charge?: (bytes: number) => void): Promise<T | undefined> {
+  private async readSnapshot<T>(kind: 'lanes' | 'artifacts' | 'scratch' | 'retired-obligations', id: string, charge?: (bytes: number) => void): Promise<T | undefined> {
     this.assertId(id);
     const directory = path.join(this.directory, kind);
     try {
@@ -770,6 +865,77 @@ export class DelegatedWorkspaceManager {
         return JSON.parse(buffer.subarray(0, bytesRead).toString('utf8')) as T;
       } finally { await handle.close(); }
     } catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined; throw error; }
+  }
+
+  private validRetirableWorkspaceRecord(workspace: DelegatedWorkspace | undefined, laneId: string): workspace is DelegatedWorkspace {
+    return !!workspace
+      && workspace.laneId === laneId
+      && UUID.test(workspace.taskId)
+      && typeof workspace.threadId === 'string' && workspace.threadId.length > 0
+      && typeof workspace.source?.cwd === 'string' && path.isAbsolute(workspace.source.cwd)
+      && Number.isSafeInteger(workspace.workspaceGeneration) && workspace.workspaceGeneration >= 0
+      && workspace.pendingTaskId === undefined
+      && workspace.blocked !== true
+      && workspace.cleanup === undefined
+      && workspace.failedCollection === undefined
+      && (workspace.checkoutState === undefined || workspace.checkoutState === 'present');
+  }
+
+  private async isCanonicalExistingDirectory(directory: string): Promise<boolean> {
+    try {
+      const stat = await fs.lstat(directory);
+      if (!stat.isDirectory() || stat.isSymbolicLink()) return false;
+      return await fs.realpath(directory) === path.resolve(directory);
+    } catch { return false; }
+  }
+
+  /** Strict ENOENT check on artifacts/<taskId>.json with an existing canonical artifacts directory and no stray .tmp sibling. */
+  private async isStrictlyAbsentArtifact(taskId: string): Promise<boolean> {
+    if (!await this.isCanonicalExistingDirectory(this.directory)) return false;
+    const artifactsDir = path.join(this.directory, 'artifacts');
+    if (!await this.isCanonicalExistingDirectory(artifactsDir)) return false;
+    const artifactFile = path.join(artifactsDir, `${taskId}.json`);
+    try {
+      await fs.lstat(artifactFile);
+      return false;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') return false;
+    }
+    try {
+      const entries = await fs.readdir(artifactsDir);
+      const exact = `${taskId}.json`;
+      const tmpPrefix = `${taskId}.json.`;
+      if (entries.some(name => name === exact || (name.startsWith(tmpPrefix) && name.endsWith('.tmp')))) {
+        return false;
+      }
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  private validRetiredMarker(value: unknown, laneId: string, taskId: string): value is RetiredObligationMarker {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+    const marker = value as Partial<RetiredObligationMarker>;
+    return marker.version === 1
+      && marker.laneId === laneId
+      && marker.taskId === taskId
+      && marker.reason === 'no-artifact-record'
+      && typeof marker.retiredAt === 'number'
+      && Number.isFinite(marker.retiredAt)
+      && marker.retiredAt > 0;
+  }
+
+  private async readRetiredObligation(laneId: string, taskId: string): Promise<RetiredObligationMarker | undefined> {
+    try {
+      const marker = await this.readSnapshot<RetiredObligationMarker>('retired-obligations', taskId);
+      if (!this.validRetiredMarker(marker, laneId, taskId)) return undefined;
+      if (!await this.isStrictlyAbsentArtifact(taskId)) return undefined;
+      return marker;
+    } catch {
+      // Malformed, non-canonical or unreadable markers are never retirement proof.
+      return undefined;
+    }
   }
 
   private async exportDirectory(taskId: string, create = false): Promise<string> {
