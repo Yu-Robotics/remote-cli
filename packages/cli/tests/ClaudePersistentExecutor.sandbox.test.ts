@@ -70,6 +70,7 @@ describe('Claude sandbox launch policy', () => {
     const args = vi.mocked(spawn).mock.calls[0][1] as string[];
     const settings = JSON.parse(args[args.indexOf('--settings') + 1]);
     expect(settings.permissions.allow).toContain('mcp__remote-cli-delegation__remote_cli_schedule_create');
+    expect(settings.permissions.allow).toContain('mcp__remote-cli-delegation__remote_cli_schedule_get');
     expect(settings.permissions.allow.some((name: string) => name.endsWith('__remote_cli_delegate'))).toBe(false);
     expect(settings.permissions.ask).toContain('Write'); expect(args).not.toContain('--dangerously-skip-permissions');
     child.stdout.emit('data', Buffer.from(JSON.stringify({ type: 'system', subtype: 'init', session_id: 'synthetic-session' }) + '\n'));

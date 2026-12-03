@@ -539,6 +539,18 @@ A Feishu bot menu that sends `/skills` opens the same card. For an event-based m
 
 ### Scheduled tasks
 
+From CLI 1.6.310, use `/schedule show <id>` or
+`remote_cli_schedule_get({scheduleId})` for the exact stored task prompt and its
+UTF-8 byte count. List and scheduled-result cards keep their short previews.
+The lookup reads one owned record in the current conversation, including terminal
+states and records from another backend; absent, foreign and purged records are
+indistinguishable. It has no request ID, receipt polling, native action or management
+card. The stored instruction preserves internal whitespace; creation already trims
+its outer whitespace. It is not the entire conversation or the runtime context
+composed by the backend. One query returns up to 16 KiB of prompt without pagination.
+An updated local CLI is required: upgrading only the Router does not add this tool.
+
+
 After upgrading, scheduling is enabled by default for Claude Code, Codex,
 DeepSeek Harness (DSH), AGY, OpenCode, Kimi, Pi, and ZCode. In an established
 conversation, ask for a one-shot or recurring task, for example, “Every weekday
@@ -558,6 +570,7 @@ scheduled work. The slash commands below also work directly.
 /schedule after 5m -- Check the build and summarize failures
 /schedule cron "15 9 * * 1-5" --tz Asia/Shanghai -- Summarize open tasks
 /schedule list
+/schedule show <id>
 /schedule cancel <id>
 ```
 
@@ -928,6 +941,7 @@ remote-cli timer and does not modify the installed backend or global settings.
 /schedule at 2099-01-01T09:15:00+08:00 -- Review the release checklist
 /schedule cron "15 9 * * 1-5" --tz Asia/Shanghai -- Summarize the open tasks
 /schedule list
+/schedule show <id>
 /schedule cancel <id>
 ```
 

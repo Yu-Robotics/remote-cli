@@ -13,6 +13,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 - Corrected deployment, protocol, security, backend-switching, and release instructions; marked superseded plans and test reports as historical.
 
+## [1.6.310] - 2026-12-03
+
+### Added
+- Read an existing task's exact stored instruction with `/schedule show <id>` or `remote_cli_schedule_get({scheduleId})`, including UTF-8 byte count, state, backend, timing rule and stored error. List and scheduled-result cards retain their compact previews.
+- Keep full lookup read-only and scoped to the current owner and conversation, including terminal records and records from other backends. It creates no operation receipt or card and requires no request ID or native action. Purged and foreign records return the same absence result.
+- Validate full lookup receipts in AGY live and recovered history, and expose the tool through the shared MCP, Pi, Claude and Codex catalog. Requires CLI 1.6.310; a Router-only upgrade does not add the tool. Stored instructions are not conversation history or composed runtime context.
+
 ## [1.6.309] - 2026-12-03
 
 ### Fixed

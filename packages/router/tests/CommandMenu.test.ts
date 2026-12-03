@@ -10,6 +10,15 @@ function fixture() {
 }
 
 describe('Feishu command menu', () => {
+  it('submits full instruction lookup from the schedule menu without a mutation confirmation', async () => {
+    const { menu, click, run } = fixture();
+    await click(0, 'group', 'Schedules');
+    await click(1, 'choose', '/schedule show');
+    expect(JSON.stringify(menu.render())).toContain('Schedule ID');
+    await click(2, 'run', undefined, { argument: 'synthetic-task' });
+    expect(run.mock.calls).toEqual([['/schedule show synthetic-task']]);
+  });
+
   it('omits machine and file commands while retaining abort and schedule cancellation', async () => {
     const { menu, click, run } = fixture();
     expect(JSON.stringify(menu.render())).not.toContain('Machines');

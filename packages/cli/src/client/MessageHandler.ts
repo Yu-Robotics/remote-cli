@@ -751,7 +751,7 @@ export class MessageHandler {
       this.sendResponse(message.messageId, threadId, { success: false, error: 'This scheduled turn belongs to another owner.' }, true);
       return;
     }
-    if ((this.automaticUpdateInProgress) && content === '/schedule list') {
+    if ((this.automaticUpdateInProgress) && (content === '/schedule list' || /^\/schedule\s+show(?:\s|$)/.test(content))) {
       this.messageOpenIds.set(message.messageId, message.openId);
       await this.handleScheduleCommand(message, threadId);
       return;
@@ -3041,6 +3041,7 @@ You can also use natural language commands to control Claude Code CLI.`,
           if (!executor.hasDeferredManagedTools?.()) delegationBridge.setGroups(desiredBridgeGroups);
         }
         scheduleScope = this.scheduleToolOperations.scope({ owner, messageId, backend, readOnly: !!recoverHumanTurn, bindingEpoch: this.scheduleBinding?.epoch, current: context.current,
+          get: id => this.readSchedule(owner, id, context.current),
           nativeAction: id => executor.nativeScheduleAction?.(id),
           deleteCleanup: (command, id) => this.runReviewedNativeCleanup(owner, command, id, context.current) as Promise<{ absentIds: string[]; warning: string }>,
           listCleanup: async () => (await (await this.initializeSchedules()).listCleanup(owner)).map(cleanupSummary),
@@ -4048,6 +4049,7 @@ You can also use natural language commands to control Claude Code CLI.`,
           const owner = this.scheduleOwner(threadId, openId);
           scheduleScope = this.scheduleToolOperations.scope({ owner, messageId, backend: record.backend,
             bindingEpoch: record.bindingEpoch, readOnly: true, current,
+            get: id => this.readSchedule(owner, id, current),
             run: async command => {
               assertCurrent();
               if (command.kind !== 'list') throw new Error('Scheduled turns cannot mutate schedules.');
@@ -4220,6 +4222,26 @@ You can also use natural language commands to control Claude Code CLI.`,
       clearTimeout(timer); this.scheduleCardReceipts.delete(message.messageId);
       resolve('Management card unavailable. Use /schedule list; do not recreate the task.');
     });
+  }
+
+  /** Catalog-only read: never acquire a mutation lock or touch a native host. */
+  private async readSchedule(owner: ScheduleOwner, id: string, contextCurrent = () => true, updateSnapshot = false): Promise<ScheduleRecord | undefined> {
+    const epoch = this.imageConnectionEpoch;
+    const backend = this.threadPool.getBackendKey(owner.threadId);
+    const check = () => {
+      if (this.isDestroyed || !this.wsClient.isConnected() || epoch !== this.imageConnectionEpoch
+        || !this.scheduleOwnerCurrent(owner) || backend !== this.threadPool.getBackendKey(owner.threadId)
+        || !contextCurrent() || this.automaticUpdateInProgress && !updateSnapshot) {
+        throw new Error('Scheduling context changed during lookup.');
+      }
+    };
+    check();
+    const service = updateSnapshot ? this.schedules : await this.initializeSchedules();
+    check();
+    if (!service) throw new Error('Stored schedule catalog is unavailable during the automatic update.');
+    const record = await service.get(owner, id);
+    check();
+    return record;
   }
 
   /** Slash commands, management cards and in-turn tools share record-specific admission. */
@@ -4466,6 +4488,16 @@ You can also use natural language commands to control Claude Code CLI.`,
       }
       const owner = this.scheduleOwner(threadId, message.openId);
       if (!this.scheduleOwnerCurrent(owner)) throw new Error('Scheduled task owner does not match this device binding.');
+      if (command.kind === 'show') {
+        const updateSnapshot = this.automaticUpdateInProgress;
+        const record = await this.readSchedule(owner, command.id, () => true, updateSnapshot);
+        if (!record) { respond({ success: true, output: 'Schedule not found in this conversation.' }); return; }
+        const fence = '`'.repeat(Math.max(3, ...Array.from(record.prompt.matchAll(/`+/g), match => match[0].length + 1)));
+        let output = `Schedule ${record.id}\nState: ${record.state}\nBackend: ${record.backend}\nRule: ${record.rule.kind === 'once' ? record.rule.at : `${record.rule.expression} (${record.rule.timezone})`}\nPrompt bytes (UTF-8): ${Buffer.byteLength(record.prompt, 'utf8')}${record.error !== undefined ? `\nError: ${record.error}` : ''}\n\nStored task instruction:\n${fence}text\n${record.prompt}\n${fence}`;
+        if (this.threadPool.getExistingExecutor(threadId)?.hasPendingCancellation?.()) output = `Showing the stored catalog. Native cancellation cleanup is pending. Retry /abort to finish cleanup.\n\n${output}`;
+        if (updateSnapshot) output = `Showing the stored catalog during the automatic update. Check the CLI diagnostics before stopping or restarting the service.\n\n${output}`;
+        respond({ success: true, output }); return;
+      }
       if (command.kind === 'cleanup-review' || command.kind === 'cleanup-confirm') {
         const result = await this.runReviewedNativeCleanup(owner, command,
           createHash('sha256').update(message.messageId ?? uuidv4()).digest('hex'));

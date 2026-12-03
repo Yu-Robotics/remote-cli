@@ -263,10 +263,15 @@ async function fixture(root: string, backend: Backend, executorFactory?: Executo
     async function receipt(index: number, scheduleId: string, output: string, cardExpired = false) {
       const starts = () => feishu.sendStreamingStart.mock.calls.filter(([, intro]) => intro?.includes('Scheduled task result'));
       await vi.waitFor(() => expect(starts()).toHaveLength(index + 1), wait);
-      const [owner, intro, name, cwd, id] = starts()[index];
+      const [owner, intro, name, cwd, id, initialElements] = starts()[index];
       expect([owner, name, cwd]).toEqual([openId, threadName, root]);
-      expect(intro).toContain(task);
-      expect(intro).toContain(`**Backend:** ${backend}`);
+      expect(intro).toBe('**Scheduled task result**');
+      const taskPanel = initialElements?.find(element => element.element_id === 'scheduled_result_task');
+      expect(taskPanel).toMatchObject({
+        tag: 'collapsible_panel', expanded: false,
+        header: { title: { content: 'Task details · preview' } },
+        elements: [{ tag: 'markdown', content: `Backend: ${backend}\n\n${task}` }],
+      });
       expect(id).toEqual(expect.any(String));
       await vi.waitFor(() => expect(acks.filter(ack => ack === id)).toHaveLength(1), wait);
       await settleDelivery();

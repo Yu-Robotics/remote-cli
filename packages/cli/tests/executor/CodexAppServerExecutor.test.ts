@@ -161,6 +161,7 @@ describe('CodexAppServerExecutor', () => {
     await vi.waitFor(() => expect(transport.requests.some(request => request.method === 'turn/start')).toBe(true));
     const config = transport.requests.find(request => request.method === 'thread/start')!.params.config.mcp_servers?.remote_cli_delegation
       ?? transport.requests.find(request => request.method === 'thread/start')!.params.config['mcp_servers.remote_cli_delegation'];
+    expect(config.enabled_tools).toContain('remote_cli_schedule_get');
     expect(config.enabled_tools).toContain('remote_cli_schedule_create'); expect(config.enabled_tools).not.toContain('remote_cli_delegate');
     transport.emit({ method: 'turn/completed', params: { threadId: 'codex-thread-1', turn: { id: 'turn-1', status: 'completed' } } }); await first;
     await executor.configureManagedTools({ ...registration, groups: ['delegation', 'scheduling'] });

@@ -320,7 +320,7 @@ export class AgySessionSchedules {
       return { decision: 'deny', reason: 'AGY questions require an interactive foreground turn.' };
     }
     const op = this.operation;
-    if (!['schedule', 'manage_task'].includes(call.name) && !/remote_cli_schedule_(create|list|cancel|purge|operation|capabilities)$/.test(call.name)) this.backgroundUnknown = true;
+    if (!['schedule', 'manage_task'].includes(call.name) && !/remote_cli_schedule_(create|list|get|cancel|purge|operation|capabilities)$/.test(call.name)) this.backgroundUnknown = true;
     if (!op) return ['schedule', 'manage_task'].includes(call.name) ? deny : { decision: 'allow' };
     if (this.scope?.inTurn && !['schedule', 'manage_task'].includes(call.name)) return { decision: 'allow' };
     if (this.scope && (this.scope.ended || !this.scope.current() || this.scope.inTurn && !this.foreground)) return deny;

@@ -5,6 +5,13 @@ const now = Date.parse('2030-01-01T00:00:10Z');
 const parse = (text: string) => parseScheduleCommand(text, now);
 
 describe('ScheduleCommand', () => {
+  it('parses show only with one valid ID and never treats malformed schedule input as model text', () => {
+    expect(parse('/schedule show synthetic-task')).toEqual({ kind: 'show', id: 'synthetic-task' });
+    for (const text of ['/schedule show', '/schedule show a b', '/schedule show __proto__', '/schedule show constructor', '/schedule get a']) {
+      expect(parse(text)?.kind).toBe('invalid');
+    }
+    expect(SCHEDULE_USAGE).toContain('/schedule show <id>');
+  });
   it('recognizes only the command and returns explicit control actions', () => {
     expect(parse('Explain /schedule')).toBeUndefined();
     expect(parse('/schedules')).toBeUndefined();

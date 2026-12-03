@@ -891,6 +891,20 @@ unset preferences as previously owned. Managed worker cleanup must be confirmed
 before releasing its workspace reservation. See `DELEGATION_PLAN.md` for the product contract,
 limits, and validation matrix.
 
+## Full Scheduled-Task Lookup
+
+From CLI 1.6.310, `remote_cli_schedule_get({scheduleId})` and `/schedule show <id>`
+read the exact stored prompt, up to 16 KiB UTF-8, plus its byte count and public
+schedule metadata. Lists and result cards remain previews. Creation trims outer
+whitespace; lookup preserves the stored string, including CRLF and internal spaces.
+This is not conversation history or composed runtime context. Lookup is scoped like
+catalog list, includes all states and backends, and never invokes native tools,
+creates receipts or cards, or changes execution admission. Check context freshness
+before and after reads. AGY terminal/context history recognizes exact lookup receipts
+and bounded errors, including errors rejecting invalid arguments. Updated CLI tools
+are required; a Router-only upgrade cannot add the lookup to an old CLI. There is
+no protocol version bump or change to the 1.6.309 scheduled-result card renderer.
+
 ## Common Pitfalls
 
 1. **Forgetting to reload ConfigManager**: Always call `initialize()` again after commands that modify config

@@ -1,3 +1,4 @@
+import { fullPrompt, fullPromptRecord } from '../scheduling/fullPromptFixture';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { spawn, type ChildProcessWithoutNullStreams } from 'child_process';
 import fs from 'fs/promises';
@@ -67,7 +68,7 @@ describe('native delegation tool adapters', () => {
       const deleteCleanup = vi.fn(async () => ({ absentIds: ['native-a'], warning: 'Current host only' }));
       const purge = vi.fn(async () => ({ selectedIds: ['managed-a'], removedIds: ['managed-a'], alreadyRemovedIds: [], pending: [], errors: [] }));
       const scope = new ScheduleToolOperations().scope({ owner: { threadId: 'thread', openId: 'owner', generation: 'current' },
-        messageId: 'foreground', backend: 'dsh', current: () => true, run, deleteCleanup, purge, present: async () => 'Delivered' });
+        messageId: 'foreground', backend: 'dsh', current: () => true, get: async () => fullPromptRecord(), run, deleteCleanup, purge, present: async () => 'Delivered' });
       retire = bridge.activate((name, args) => scope.invoke(name, args));
       const args = { requestId: 'native-request', when: { kind: 'after', amount: 5, unit: 'm' }, prompt: 'Synthetic task' };
       const first = await request(3, 'tools/call', { name: 'remote_cli_schedule_create', arguments: args });
@@ -80,6 +81,13 @@ describe('native delegation tool adapters', () => {
       const purged = await request(6, 'tools/call', { name: 'remote_cli_schedule_purge', arguments: { requestId: 'purge', scheduleIds: ['managed-a'] } });
       expect(JSON.parse(purged.content[0].text)).toMatchObject({ status: 'succeeded', purge: { removedIds: ['managed-a'] } });
       expect(deleteCleanup).toHaveBeenCalledOnce(); expect(purge).toHaveBeenCalledOnce();
+      const detail = await request(7, 'tools/call', { name: 'remote_cli_schedule_get', arguments: { scheduleId: 'synthetic-task' } });
+      expect(JSON.parse(detail.content[0].text)).toEqual({ status: 'succeeded', schedule: {
+        id: 'synthetic-task', state: 'completed', backend: 'codex', rule: fullPromptRecord().rule,
+        prompt: fullPrompt, promptBytes: 16384, error: 'e'.repeat(4096),
+      } });
+      const invalid = await request(8, 'tools/call', { name: 'remote_cli_schedule_get', arguments: { scheduleId: 'constructor' } });
+      expect(invalid.isError).toBe(true);
       await scope.close(); return;
     }
     expect(tools.tools).toHaveLength(DELEGATION_TOOLS.length);
@@ -143,9 +151,13 @@ describe('native delegation tool adapters', () => {
     expect(JSON.parse(result.content[0].text)).toMatchObject({ name: 'remote_cli_schedule_capabilities' });
     const run = vi.fn(async () => []);
     const scope = new ScheduleToolOperations().scope({ owner: { threadId: 'original-thread', openId: 'owner', generation: 'current' },
-      messageId: 'foreground', backend: 'pi', current: () => true, run, present: async () => 'Delivered' });
+      messageId: 'foreground', backend: 'pi', current: () => true, get: async () => fullPromptRecord(), run, present: async () => 'Delivered' });
     retire = bridge.activate((name, args) => scope.invoke(name, args));
     try {
+      const get = tools.find(tool => tool.name === 'remote_cli_schedule_get');
+      const detail = await get.execute('read', { scheduleId: 'synthetic-task' });
+      expect(JSON.parse(detail.content[0].text).schedule.prompt).toBe(fullPrompt);
+      expect(detail.details.schedule.promptBytes).toBe(16384);
       const create = tools.find(tool => tool.name === 'remote_cli_schedule_create');
       const cancel = tools.find(tool => tool.name === 'remote_cli_schedule_cancel');
       const args = { requestId: 'daily-review', when: { kind: 'cron', expression: '0 9 * * *', timezone: 'UTC' }, prompt: 'Review the open changes.' };

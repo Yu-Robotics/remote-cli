@@ -669,6 +669,15 @@ export class ScheduleService {
     return this.serial(async () => [...this.records.values()].filter(record => sameOwner(record, owner)).map(record => structuredClone(record)));
   }
 
+  /** Read one owned stored definition without probing native execution. */
+  async get(owner: ScheduleOwner, id: string): Promise<ScheduleRecord | undefined> {
+    this.checkReady(); validateOwner(owner); validateScheduleId(id);
+    return this.serial(async () => {
+      const record = this.records.get(id);
+      return record && sameOwner(record, owner) ? structuredClone(record) : undefined;
+    });
+  }
+
   /** Commit context erasure before reset advances its generation. Late host results
    * require their original record object and cannot recreate a removed definition. */
   clearHostContext(threadId: string, authorize: () => ScheduleOwner | undefined, allowNativeRecovery: boolean): Promise<number> {

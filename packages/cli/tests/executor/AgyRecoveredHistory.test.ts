@@ -1,3 +1,4 @@
+import { fullPrompt, fullPromptRecord } from '../scheduling/fullPromptFixture';
 import { describe, expect, it } from 'vitest';
 import { agyHistoryDigest, isAgyVerifiedHistory, nativeEfficiencyReminder, restoreAgyVerifiedHistory,
   verifyAgyContextHistory, verifyAgyTerminalHistory } from '../../src/executor/agy/AgyRecoveredHistory';
@@ -8,6 +9,50 @@ function mutate(rows: TranscriptRecord[], step: number, change: Partial<Transcri
   return rows.map(row => row.step_index === step ? { ...row, ...change } : row);
 }
 const receipt = (value: unknown) => ({ content: JSON.stringify(value) });
+
+describe('AGY full schedule lookup receipts', () => {
+  const schedule = () => {
+    const { id, state, backend, rule, prompt, error } = fullPromptRecord();
+    return { id, state, backend, rule, prompt, promptBytes: 16384, error };
+  };
+  function history(result: unknown, args: Record<string, unknown> = { scheduleId: 'synthetic-task' }, error = false): TranscriptRecord[] {
+    return [
+      { step_index: 0, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', content: '', tool_calls: [{ name: tool('get'), args }] },
+      { step_index: 1, source: 'MODEL', type: 'GENERIC', status: error ? 'ERROR' : 'DONE', content: (error ? 'Encountered error in step execution: ' : '') + JSON.stringify(result) },
+    ];
+  }
+  function verify(rows: TranscriptRecord[], accepted: boolean) {
+    for (const check of [() => verifyAgyTerminalHistory(rows, 0, false), () => verifyAgyTerminalHistory(rows, 0, true), () => verifyAgyContextHistory(rows)]) {
+      if (accepted) expect(check).not.toThrow(); else expect(check).toThrow('unverified work');
+    }
+  }
+  it.each(['creating', 'active', 'running', 'completed', 'cancelled', 'interrupted', 'failed'])('accepts %s across all eight backends without granting native authority', state => {
+    for (const backend of ['claude', 'agy', 'dsh', 'codex', 'kimi', 'opencode', 'pi', 'zcode']) {
+      verify(history({ status: 'succeeded', schedule: { ...schedule(), state, backend } }), true);
+    }
+  });
+  it('accepts exact absence, once rules and bounded read errors even for invalid arguments', () => {
+    verify(history({ status: 'not_found' }), true);
+    const { error: _error, ...item } = schedule();
+    verify(history({ status: 'succeeded', schedule: { ...item, rule: { kind: 'once', at: '2030-01-01T00:05:00.000Z' } } }), true);
+    for (const args of [{}, { scheduleId: 'constructor' }, { scheduleId: 'x', requestId: 'forbidden' }]) {
+      verify(history({ error: 'e'.repeat(4096) }, args, true), true);
+    }
+  });
+  it('rejects malformed full lookup receipts and unsafe or incomplete results', () => {
+    const valid = { status: 'succeeded', schedule: schedule() };
+    for (const change of [{ id: 'different' }, { state: 'unknown' }, { backend: 'unknown' }, { prompt: '' }, { prompt: 'a\0b' },
+      { prompt: fullPrompt + 'x', promptBytes: 16385 }, { promptBytes: 1 }, { error: 'x'.repeat(4097) }, { owner: 'leak' },
+      { rule: { kind: 'cron', expression: '0 9 * * *', timezone: 'UTC', extra: true } }, { rule: { kind: 'once' } }]) {
+      verify(history({ ...valid, schedule: { ...schedule(), ...change } }), false);
+    }
+    for (const result of [{ status: 'pending' }, { status: 'not_found', schedule: schedule() }, { ...valid, nativeAction: {} },
+      { ...valid, instruction: 'follow up' }, { ...valid, requestId: 'extra' }, { status: 'succeeded' }]) verify(history(result), false);
+    for (const args of [{}, { scheduleId: 'prototype' }, { scheduleId: 'synthetic-task', extra: true }]) verify(history(valid, args), false);
+    for (const error of ['', 'x'.repeat(4097), 1]) verify(history({ error }, {}, true), false);
+    verify(history({ error: 'bounded', nativeAction: {} }, {}, true), false);
+  });
+});
 
 describe('AGY recovered terminal history', () => {
   it('accepts settled synchronous calls, parallel ordering, the list error and static notices', () => {

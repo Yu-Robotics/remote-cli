@@ -5,7 +5,7 @@ import { BindingManager } from '../src/binding/BindingManager';
 import { ConnectionHub } from '../src/websocket/ConnectionHub';
 import * as lark from '@larksuiteoapi/node-sdk';
 import * as fs from 'fs/promises';
-import { createDelegationProgressElements } from '../src/utils/ToolFormatter';
+import { createDelegationProgressElements, createMarkdownElement } from '../src/utils/ToolFormatter';
 import { CARD_TABLE_LIMIT, countCardTables } from '../src/utils/CardTables';
 import { WorkerContextCards, workerContextControl } from '../src/feishu/WorkerContextCards';
 import { InlineFileCards } from '../src/output/InlineFileCards';
@@ -25,6 +25,26 @@ describe('FeishuLongConnHandler', () => {
   let mockBindingManager: any;
   let mockConnectionHub: any;
   let mockClient: any;
+
+  it('preserves a full fenced schedule instruction through ordinary cards and text fallback', async () => {
+    const prefix = 'Synthetic \u4efb\u52a1 \ud83d\ude80\r\n  spaces  \r\n````example\n![image](https://example.com/image.png)\n| a | b |\n| --- | --- |\n<details><summary>Literal</summary>Body</details>\n````\n';
+    const prompt = prefix + 'x'.repeat(16384 - Buffer.byteLength(prefix + '\nEnd', 'utf8')) + '\nEnd';
+    const output = 'Stored task instruction:\n`````text\n' + prompt + '\n`````';
+    const elements = [createMarkdownElement(output)];
+    expect(elements[0].content).toBe(output);
+    expect(await handler.updateStreamingMessage('root', elements, 'synthetic-owner')).toBe(true);
+    let sent = JSON.parse(mockClient.im.message.patch.mock.calls.at(-1)[0].data.content).body.elements;
+    expect(sent.some((item: any) => item.content === output)).toBe(true);
+    expect(sent.some((item: any) => item.tag === 'collapsible_panel' || item.tag === 'img' || item.tag === 'table')).toBe(false);
+    mockClient.im.message.patch.mockResolvedValueOnce({ code: 230099,
+      msg: 'Failed to create card content, ext=ErrCode: 11311; ErrMsg: markdown content parse error; ErrorValue: markdown;' });
+    expect(await handler.finalizeStreamingMessage('root', elements, undefined, 'synthetic-owner')).toBe(true);
+    sent = JSON.parse(mockClient.im.message.patch.mock.calls.at(-1)[0].data.content).body.elements;
+    expect(sent.some((item: any) => item.content?.includes(output))).toBe(true);
+    await handler.sendMessage('synthetic-owner', output);
+    const plain = mockClient.im.message.create.mock.calls.at(-1)[0].data;
+    expect(plain.msg_type).toBe('text'); expect(JSON.parse(plain.content).text).toBe(output);
+  });
 
   it('keeps scheduled result hierarchy through creation, streaming, finalization and fallback', async () => {
     mockClient.im.message.create.mockResolvedValue({ data: { message_id: 'root' } });

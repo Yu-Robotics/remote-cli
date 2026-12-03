@@ -1,3 +1,6 @@
+import { validateScheduleId, validateSchedulePrompt, validateScheduleRule } from '../../scheduling/ScheduleCommand';
+import { isHostScheduleBackend } from '../../scheduling/ScheduleCapabilities';
+import type { ScheduleRule } from '../../scheduling/types';
 import { createHash } from 'crypto';
 import { agyUnknownToolRejection } from './AgyValidationRejection';
 import { MAX_RECORDS, NOTIFICATION_PREFIX, nativeWake, nativeRestartNotice, receiptText, type TranscriptRecord } from '../../scheduling/agy/transcript';
@@ -59,8 +62,9 @@ function terminalReceipt(name: string, args: Record<string, unknown>, receipt: T
   const text = receiptText(receipt);
   if (text === undefined) return false;
   if (receipt.status === 'ERROR') {
-    // The bounded read-only list failure is the only accepted error receipt.
-    if (name !== scheduleTool + 'list' || !listArgs(args, false) || !text.startsWith(errorPrefix)) return false;
+    // Read failures are terminal, including rejected get arguments.
+    if (!(name === scheduleTool + 'get' || name === scheduleTool + 'list' && listArgs(args, false))
+      || !text.startsWith(errorPrefix)) return false;
     const error = parse(text.slice(errorPrefix.length));
     return !!error && exactKeys(error, ['error']) && typeof error.error === 'string' && error.error.length > 0 && error.error.length <= 4096;
   }
@@ -82,6 +86,23 @@ function terminalReceipt(name: string, args: Record<string, unknown>, receipt: T
   if (name === scheduleTool + 'list') {
     return listArgs(args, true) && result.requestId === args.requestId
       && (result.status === 'succeeded' && Array.isArray(result.records) || result.status === 'failed');
+  }
+  if (name === scheduleTool + 'get') {
+    try {
+      if (!exactKeys(args, ['scheduleId'])) return false;
+      validateScheduleId(args.scheduleId);
+      if (result.status === 'not_found') return exactKeys(result, ['status']);
+      const item = result.schedule;
+      if (result.status !== 'succeeded' || !exactKeys(result, ['status', 'schedule']) || !record(item)
+        || !exactKeys(item, ['id', 'state', 'backend', 'rule', 'prompt', 'promptBytes'], ['error'])
+        || item.id !== args.scheduleId || !isHostScheduleBackend(item.backend)
+        || !['creating', 'active', 'running', 'completed', 'cancelled', 'interrupted', 'failed'].includes(item.state as string)) return false;
+      validateSchedulePrompt(item.prompt);
+      if (item.promptBytes !== Buffer.byteLength(item.prompt, 'utf8') || !record(item.rule)
+        || !exactKeys(item.rule, item.rule.kind === 'once' ? ['kind', 'at'] : ['kind', 'expression', 'timezone'])) return false;
+      validateScheduleRule(item.rule as unknown as ScheduleRule);
+      return !Object.hasOwn(item, 'error') || typeof item.error === 'string' && item.error.length <= 4096;
+    } catch { return false; }
   }
   if (name === scheduleTool + 'create') {
     const records = result.records;
@@ -213,6 +234,11 @@ export function verifyAgyContextHistory(rows: TranscriptRecord[], scheduleId?: s
         if (!receipt || !['DONE', 'ERROR'].includes(receipt.status)) throw new Error(unverified);
         const result = parse(receiptText(receipt) ?? '');
         if (result && !settled(result)) throw new Error(unverified);
+        if (call.name === scheduleTool + 'get') {
+          const { toolSummary, ...args } = call.args;
+          if (row.status !== 'DONE' || toolSummary !== undefined && typeof toolSummary !== 'string'
+            || !terminalReceipt(call.name, args, receipt, false)) throw new Error(unverified);
+        }
         if (scheduleId && call.name === scheduleTool + 'create' && result?.scheduleId === scheduleId) {
           const { toolSummary, ...args } = call.args;
           if ((toolSummary === undefined || typeof toolSummary === 'string') && terminalReceipt(call.name, args, receipt, false)) foundSchedule = true;

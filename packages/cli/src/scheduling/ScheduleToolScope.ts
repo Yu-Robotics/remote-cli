@@ -17,6 +17,7 @@ interface Options {
   backend: keyof typeof HOST_SCHEDULE_CAPABILITIES;
   current(): boolean;
   run(command: ScheduleOperation, scheduleId: string, allowNativeAction: () => void): Promise<ScheduleRecord[]>;
+  get?(id: string): Promise<ScheduleRecord | undefined>;
   reviewCleanup?(id: string): Promise<NativeCleanupReview>;
   deleteCleanup?(command: Extract<ScheduleCommand, { kind: 'cleanup-confirm' }>, id: string): Promise<{ absentIds: string[]; warning: string }>;
   listCleanup?(): Promise<{ id: string; backend: string; reason: string; detail: string }[]>;
@@ -92,14 +93,26 @@ export class ScheduleToolScope {
   constructor(private readonly options: Options, private readonly receipts: Map<string, Receipt>) {}
   async invoke(name: string, args: Record<string, unknown>): Promise<unknown> {
     if (!this.active || !this.options.current()) throw new Error('Scheduling turn is no longer active. Use /schedule list.');
-    if (this.options.readOnly && !['remote_cli_schedule_list', 'remote_cli_schedule_capabilities', 'remote_cli_schedule_operation'].includes(name)) {
-      throw new Error('Only schedule list, capabilities and their receipts are available during this read-only turn.');
+    if (this.options.readOnly && !['remote_cli_schedule_list', 'remote_cli_schedule_get', 'remote_cli_schedule_capabilities', 'remote_cli_schedule_operation'].includes(name)) {
+      throw new Error('Only schedule list, get, capabilities and their receipts are available during this read-only turn.');
     }
     if (!object(args)) throw new Error('Invalid scheduling arguments.');
     if (name === 'remote_cli_schedule_capabilities') {
       keys(args, []);
       return { backend: this.options.backend, capability: HOST_SCHEDULE_CAPABILITIES[this.options.backend],
         now: new Date().toISOString(), hostTimezone: Intl.DateTimeFormat().resolvedOptions().timeZone };
+    }
+    if (name === 'remote_cli_schedule_get') {
+      keys(args, ['scheduleId']); validateScheduleId(args.scheduleId);
+      if (!this.options.get) throw new Error('Schedule lookup is unavailable.');
+      const record = await this.options.get(args.scheduleId);
+      if (!this.active || !this.options.current()) throw new Error('Scheduling context changed during lookup.');
+      if (!record) return { status: 'not_found' };
+      return { status: 'succeeded', schedule: {
+        id: record.id, state: record.state, backend: record.backend, rule: structuredClone(record.rule),
+        prompt: record.prompt, promptBytes: Buffer.byteLength(record.prompt, 'utf8'),
+        ...(record.error !== undefined ? { error: record.error } : {}),
+      } };
     }
     if (typeof args.requestId !== 'string' || !/^[A-Za-z0-9_-]{1,80}$/.test(args.requestId)) throw new Error('A stable requestId is required.');
     const identity = this.requestIdentity();

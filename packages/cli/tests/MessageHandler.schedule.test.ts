@@ -1,3 +1,4 @@
+import { fullPrompt, fullPromptRecord } from './scheduling/fullPromptFixture';
 import { AgyHostScheduleUnavailable, AgyManualResumeScheduleSkip } from '../src/scheduling/types';
 import { ScheduleCards } from '../../router/src/feishu/ScheduleCards';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -113,6 +114,87 @@ describe('MessageHandler schedule management and delivery', () => {
   const owner = () => ({ threadId: 'thread-a', openId: 'owner', generation: (f.handler as any).scheduleGeneration('thread-a') });
   const records = () => ((f.handler as any).schedules as ScheduleService).list({ ...owner(), bindingEpoch: binding.epoch });
 
+  it('shows the exact full stored prompt without management cards or model execution', async () => {
+    await f.bind(true, true); await f.send(`/schedule after 5m -- ${fullPrompt}`);
+    const [record] = await records(); const raw = f.handler as any;
+    const menu = vi.spyOn(raw.scheduleCards, 'open'); menu.mockClear();
+    raw.scheduleManagement.add('thread-a'); // A read must not wait on native mutation admission.
+    (f.executor as any).hasPendingCancellation = () => true;
+    await f.send(`/schedule show ${record.id}`);
+    const response = f.responses().at(-1);
+    expect(response).toMatchObject({ success: true, output: expect.stringContaining('Prompt bytes (UTF-8): 16384') });
+    expect(response.output).toContain('`````text\n' + fullPrompt + '\n`````');
+    expect(response.output).toContain('cancellation cleanup is pending');
+    expect(response.scheduleMenu).toBeUndefined(); expect(menu).not.toHaveBeenCalled();
+    expect(f.executor.execute).not.toHaveBeenCalled(); expect(f.executor.withNativeScheduleOperation).not.toHaveBeenCalled();
+    raw.scheduleManagement.clear();
+    for (const command of ['/schedule show', '/schedule show constructor', '/schedule show a b', '/schedule get x']) {
+      await f.send(command); expect(f.responses().at(-1).success).toBe(false);
+    }
+    await f.send('/schedule show absent'); expect(f.responses().at(-1).output).toContain('not found');
+    await f.send(`/schedule show ${record.id}`, 'thread-b'); expect(f.responses().at(-1).output).toContain('not found');
+    expect(f.executor.execute).not.toHaveBeenCalled();
+  });
+
+  it('reads an already-loaded update snapshot and reports unavailability instead of absence', async () => {
+    await f.bind(true); await f.send('/schedule after 5m -- Synthetic stored instruction');
+    const [record] = await records(); const raw = f.handler as any;
+    const initialize = vi.spyOn(raw, 'initializeSchedules'); initialize.mockClear();
+    raw.automaticUpdateInProgress = true;
+    await f.send(`/schedule show ${record.id}`);
+    expect(f.responses().at(-1)).toMatchObject({ success: true, output: expect.stringContaining('during the automatic update') });
+    expect(f.responses().at(-1).output).toContain(record.prompt);
+    expect(f.responses().at(-1).scheduleMenu).toBeUndefined(); expect(initialize).not.toHaveBeenCalled();
+    const service = raw.schedules; raw.schedules = undefined;
+    await f.send(`/schedule show ${record.id}`);
+    expect(f.responses().at(-1)).toMatchObject({ success: false, error: expect.stringContaining('unavailable') });
+    raw.schedules = service; raw.automaticUpdateInProgress = false;
+  });
+
+  it.each(['generation', 'binding', 'connection'])('rejects show after %s changes during a read', async boundary => {
+    await f.bind(); const raw = f.handler as any;
+    const service = await raw.initializeSchedules();
+    vi.spyOn(service, 'get').mockImplementationOnce(async () => {
+      if (boundary === 'generation') f.threads[0].delegationWorkspaceGeneration = 42;
+      if (boundary === 'binding') raw.scheduleBinding = { ...binding, epoch: 'changed' };
+      if (boundary === 'connection') raw.imageConnectionEpoch++;
+      return fullPromptRecord();
+    });
+    await f.send('/schedule show synthetic-task');
+    expect(f.responses().at(-1)).toMatchObject({ success: false, error: expect.stringContaining('context changed') });
+  });
+
+  it('checks context after initialization before reading and propagates storage errors', async () => {
+    await f.bind(); const raw = f.handler as any; const service = await raw.initializeSchedules();
+    const get = vi.spyOn(service, 'get');
+    vi.spyOn(raw, 'initializeSchedules').mockImplementationOnce(async () => {
+      raw.imageConnectionEpoch++; return service;
+    });
+    await f.send('/schedule show synthetic-task');
+    expect(f.responses().at(-1)).toMatchObject({ success: false, error: expect.stringContaining('context changed') });
+    expect(get).not.toHaveBeenCalled();
+    get.mockRejectedValueOnce(new Error('Synthetic catalog failure'));
+    await f.send('/schedule show synthetic-task');
+    expect(f.responses().at(-1)).toMatchObject({ success: false, error: 'Synthetic catalog failure' });
+    const stored = fullPromptRecord(); get.mockResolvedValueOnce(stored);
+    await f.send('/schedule show synthetic-task');
+    expect(f.responses().at(-1).output).toContain(`Error: ${stored.error}\n`);
+  });
+
+  it('supplies full cross-backend lookup to a foreground scope without cards', async () => {
+    await f.bind(true, true); await f.send(`/schedule after 5m -- ${fullPrompt}`);
+    const [record] = await records(); f.setBackend('codex');
+    f.ws.send.mockClear();
+    f.executor.execute.mockImplementationOnce(async () => {
+      expect(await invoke('remote_cli_schedule_get', { scheduleId: record.id })).toMatchObject({ status: 'succeeded',
+        schedule: { prompt: fullPrompt, promptBytes: 16384, backend: 'claude' } });
+      return { success: true };
+    });
+    await f.send('Read the stored instruction', 'thread-a', { isSlashCommand: false });
+    expect(f.executor.execute).toHaveBeenCalledOnce();
+    expect(f.ws.send.mock.calls.some(([message]) => message.type === 'schedule_tool_card')).toBe(false);
+  });
+
   it.each(['/clear', '/new'])('%s erases only the original thread host records and durably fences their IDs', async command => {
     await f.bind();
     await f.send('/schedule after 5m -- Original task');
@@ -207,10 +289,12 @@ describe('MessageHandler schedule management and delivery', () => {
     const { dispatch, record } = await dispatchFixture();
     const service = (f.handler as any).schedules;
     vi.spyOn(service, 'list').mockResolvedValue([{ ...record, state: 'active' }]);
+    vi.spyOn(service, 'get').mockResolvedValue({ ...record, prompt: fullPrompt });
     let retained: any;
     f.executor.execute.mockImplementation(async () => {
       expect(f.executor.configureManagedTools).toHaveBeenCalled();
       retained = (f.handler as any).delegationBridges.get('thread-a').handler;
+      expect(await invoke('remote_cli_schedule_get', { scheduleId: record.id })).toMatchObject({ status: 'succeeded', schedule: { prompt: fullPrompt, promptBytes: 16384 } });
       expect(await invoke('remote_cli_schedule_list', { requestId: 'list' })).toMatchObject({
         status: 'succeeded', records: [{ id: record.id, state: 'active' }],
       });
@@ -488,6 +572,9 @@ describe('MessageHandler schedule management and delivery', () => {
       options.onAgyHumanPromptAdmitted!(() => true);
       const bridge = (f.handler as any).delegationBridges.get(threadId);
       listed = await bridge.handler('remote_cli_schedule_list', { requestId: 'owned-list' }, 'native-call');
+      expect(await bridge.handler('remote_cli_schedule_get', { scheduleId: before[0].id }, 'native-get')).toMatchObject({
+        status: 'succeeded', schedule: { prompt: before[0].prompt, promptBytes: Buffer.byteLength(before[0].prompt, 'utf8') },
+      });
       return { success: true };
     });
     Object.assign(f.executor, { needsAgyHumanRecovery: vi.fn().mockReturnValueOnce(true), resumeAgyChat: resume });

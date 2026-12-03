@@ -71,5 +71,6 @@ export const SCHEDULE_CAPABILITIES = [
   '',
   'The local CLI keeps new task definitions across restarts. Keep it running when a task is due. Cron uses the specified IANA timezone and skips firings missed while the CLI was offline.',
   'Runs require access to the original conversation. The CLI sends results to its Feishu thread and does not repeat a dispatch with an unknown outcome.',
+  'Use /schedule show <id> or remote_cli_schedule_get to read the full stored prompt (up to 16 KiB), not conversation history. Requires an updated local CLI; a Router-only upgrade does not add the tool.',
   'Use /schedule list to find the task ID and /schedule cancel <id> to stop future runs. Existing native tasks stay in the catalog for manual cleanup.',
 ].join('\n');

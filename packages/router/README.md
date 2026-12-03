@@ -51,6 +51,15 @@ Choices use opaque stored tokens rather than command text or stale ordinals. Cal
 
 ## Scheduled tasks
 
+The command menu includes `/schedule show <id>` for the full stored instruction.
+The CLI returns state, backend, rule, UTF-8 byte count and any stored error before
+a dynamically sized code fence that preserves the prompt as literal text.
+List and scheduled-result cards retain previews; the existing result-card layout
+is unchanged. This requires CLI 1.6.310. A Router-only upgrade does not register
+`remote_cli_schedule_get` on an older CLI. The query returns stored instructions,
+not the full conversation or backend runtime context; it does not create a card
+menu, operation receipt or native action.
+
 After upgrading, scheduling is enabled by default for Claude Code, Codex,
 DeepSeek Harness (DSH), AGY, OpenCode, Kimi, Pi, and ZCode. In an established
 conversation, ask for a one-shot or recurring task, for example, “Every weekday
@@ -70,6 +79,7 @@ scheduled work. The slash commands below also work directly.
 /schedule after 5m -- Check the build and summarize failures
 /schedule cron "15 9 * * 1-5" --tz Asia/Shanghai -- Summarize open tasks
 /schedule list
+/schedule show <id>
 /schedule cancel <id>
 ```
 

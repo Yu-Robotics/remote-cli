@@ -55,7 +55,7 @@ const groups = {
     choice('/clear', 'Clear conversation (/new)', undefined, 'Clear this thread, its worker contexts, and its local schedules?'),
   ],
   Schedules: [
-    choice('/schedule list', 'Scheduled tasks'), choice('/schedule after', 'Run after a delay', 'Delay (e.g. 15m)'),
+    choice('/schedule list', 'Scheduled tasks'), choice('/schedule show', 'Full task instruction', 'Schedule ID'), choice('/schedule after', 'Run after a delay', 'Delay (e.g. 15m)'),
     choice('/schedule at', 'Run at a time', 'ISO timestamp with UTC offset'),
     choice('/schedule cron', 'Recurring task', 'Five cron fields (e.g. 0 9 * * 1-5)'),
     choice('/schedule cancel', 'Cancel schedule', 'Schedule ID'), choice('/schedule capabilities', 'Capabilities'),

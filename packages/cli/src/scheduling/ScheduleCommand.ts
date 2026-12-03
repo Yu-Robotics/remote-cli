@@ -8,6 +8,7 @@ export const SCHEDULE_USAGE = [
   '/schedule',
   '/schedule capabilities',
   '/schedule list',
+  '/schedule show <id>',
   '/schedule cancel <id>',
   '/schedule purge <managed-id,...|all>',
   '/schedule purge <managed-id,...> --forget-unresolved',
@@ -18,11 +19,13 @@ export const SCHEDULE_USAGE = [
   '/schedule cron "<five cron fields>" --tz <IANA timezone> -- <prompt>',
   'The local CLI saves new schedules across restarts. Keep it running when a task is due. Tasks run in the original conversation and results return to its Feishu thread.',
   'One-shot times round up to the next minute. After downtime the CLI reports missed one-shots and skips missed cron runs.',
+  '/schedule show <id> returns the full stored prompt, not the entire conversation. List and result cards show previews.',
   '/schedule list shows the local catalog. Older native schedules remain available for manual cleanup.',
 ].join('\n');
 
 export type ScheduleCommand =
   | { kind: 'help' | 'capabilities' | 'list' }
+  | { kind: 'show'; id: string }
   | { kind: 'cancel'; id: string }
   | { kind: 'purge'; selection: { ids: string[]; forgetUnresolved?: true } | { all: true } }
   | { kind: 'cleanup-review'; ids?: string[] }
@@ -83,6 +86,8 @@ export function parseScheduleCommand(content: string, nowMs = Date.now()): Sched
   if (!args || args === 'help') return { kind: 'help' };
   if (args === 'capabilities' || args === 'list') return { kind: args };
   try {
+    const show = /^show\s+(\S+)$/.exec(args);
+    if (show) { validateScheduleId(show[1]); return { kind: 'show', id: show[1] }; }
     const review = /^cleanup review(?:\s+(\S+))?$/.exec(args);
     if (review) {
       const ids = review[1]?.split(','); ids?.forEach(validateScheduleId);

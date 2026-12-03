@@ -1,3 +1,4 @@
+import { fullPrompt, fullPromptRecord } from './scheduling/fullPromptFixture';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as fs from 'node:fs/promises';
 import os from 'node:os';
@@ -58,6 +59,41 @@ describe('ScheduleService', () => {
     await fs.rm(directory, { recursive: true, force: true });
   });
 
+  it('gets every stored state and backend with list ownership, clone isolation and no native probing', async () => {
+    const service = make(); await service.initialize();
+    const record = { ...fullPromptRecord(), ...owner, cwd: directory };
+    const states: ScheduleRecord['state'][] = ['creating', 'active', 'running', 'completed', 'cancelled', 'interrupted', 'failed'];
+    const backends: ScheduleRecord['backend'][] = ['claude', 'agy', 'dsh', 'codex', 'kimi', 'opencode', 'pi', 'zcode'];
+    for (const state of states) for (const backend of backends) {
+      (service as any).records.set(record.id, { ...record, state, backend });
+      expect(await service.get(owner, record.id)).toEqual((await service.list(owner))[0]);
+    }
+    const copy = (await service.get(owner, record.id))!; copy.prompt = 'changed'; copy.rule = { kind: 'once', at: '2030-01-01T00:05:00.000Z' };
+    expect((await service.get(owner, record.id))!.prompt).toBe(fullPrompt);
+    for (const change of [{ threadId: 'other' }, { openId: 'other' }, { generation: 'other' }]) {
+      expect(await service.get({ ...owner, ...change }, record.id)).toBeUndefined();
+    }
+    expect(await service.get({ ...owner, bindingEpoch: 'new' }, record.id)).toBeDefined(); // Legacy native records predate epochs.
+    (service as any).records.set(record.id, { ...record, engine: 'host', bindingEpoch: 'old' });
+    expect(await service.get({ ...owner, bindingEpoch: 'new' }, record.id)).toBeUndefined();
+    expect(await service.get({ ...owner, bindingEpoch: 'old' }, record.id)).toBeDefined();
+    (service as any).records.set(record.id, { ...record, engine: 'host' });
+    expect(await service.get(owner, record.id)).toBeUndefined();
+    expect(await service.get(owner, 'absent')).toBeUndefined();
+    expect(cleanupFor).not.toHaveBeenCalled(); expect(deliver).not.toHaveBeenCalled(); expect(current).not.toHaveBeenCalled();
+    (service as any).records.clear();
+  });
+
+  it('propagates catalog readiness, validation and fault errors from get', async () => {
+    const service = make();
+    await expect(service.get(owner, 'x')).rejects.toThrow();
+    await service.initialize();
+    for (const id of ['__proto__', 'constructor', 'prototype', '', '../x']) await expect(service.get(owner, id)).rejects.toThrow();
+    await expect(service.get({ ...owner, openId: '' }, 'x')).rejects.toThrow();
+    (service as any).fault = new Error('Synthetic fault');
+    await expect(service.get(owner, 'x')).rejects.toThrow();
+  });
+
   describe('host timing', () => {
     const owner: ScheduleOwner = { threadId: 'thread-a', openId: 'user-a', generation: 'epoch-a', bindingEpoch: 'binding-a' };
     const read = async () => JSON.parse(await fs.readFile(path.join(directory, HOST_SCHEDULE_CATALOG_FILE), 'utf8'));
@@ -82,6 +118,17 @@ describe('ScheduleService', () => {
       cleanupFor.mockImplementation(() => { throw new Error('Unexpected native cleanup lookup'); });
     });
     afterEach(() => vi.useRealTimers());
+
+    it('round-trips the full stored prompt across restart and returns absence after purge', async () => {
+      const service = await run(vi.fn());
+      await service.create(owner, { ...hostInput(), prompt: fullPrompt });
+      expect((await service.get(owner, 'host-a'))?.prompt).toBe(fullPrompt);
+      await service.destroy();
+      const restored = await run(vi.fn());
+      expect((await restored.get(owner, 'host-a'))?.prompt).toBe(fullPrompt);
+      await restored.purge(owner, { ids: ['host-a'] });
+      expect(await restored.get(owner, 'host-a')).toBeUndefined();
+    });
 
     it('shares 30 live slots across threads and releases a slot on cancellation', async () => {
       const service = await run(vi.fn());

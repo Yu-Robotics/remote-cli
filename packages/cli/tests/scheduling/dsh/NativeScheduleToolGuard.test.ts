@@ -11,6 +11,7 @@ it('denies direct native scheduling from the first tool invocation, regardless o
     expect(check({ name })).toContain('managed scheduling tools');
   }
   expect(check({ name: 'remote_cli_schedule_create' })).toBeUndefined();
+  expect(check({ name: 'remote_cli_schedule_get' })).toBeUndefined();
   expect(check({ name: 'read_file' })).toBeUndefined();
   expect(provide).toHaveBeenCalledWith('remoteCliScheduleGuardReady', {});
   expect(guard.mock.invocationCallOrder[0]).toBeLessThan(provide.mock.invocationCallOrder[0]);

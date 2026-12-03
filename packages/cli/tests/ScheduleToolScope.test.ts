@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
+import { fullPrompt, fullPromptRecord } from './scheduling/fullPromptFixture';
 import { ScheduleToolOperations } from '../src/scheduling/ScheduleToolScope';
 const owner = { openId: 'user', threadId: 'thread', generation: 'generation' };
 const args = { requestId: 'request', when: { kind: 'after', amount: 5, unit: 'm' }, prompt: 'Synthetic task' };
@@ -9,6 +10,57 @@ function fixture() {
   return { operations, options, scope: operations.scope(options) };
 }
 describe('ScheduleToolScope', () => {
+  it('reads full stored prompts without receipts, effects, native actions or presentation even at quota', async () => {
+    const f = fixture(); const record = fullPromptRecord();
+    const get = vi.fn(async () => record); const nativeAction = vi.fn();
+    const scope = f.operations.scope({ ...f.options, get, nativeAction, readOnly: true });
+    (scope as any).receipts = new Map(Array.from({ length: 200 }, (_, i) => [String(i), {}]));
+    (scope as any).tasks = new Set(Array.from({ length: 5 }, () => Promise.resolve()));
+    const result: any = await scope.invoke('remote_cli_schedule_get', { scheduleId: record.id });
+    expect(result).toEqual({ status: 'succeeded', schedule: { id: record.id, state: record.state, backend: record.backend,
+      rule: record.rule, prompt: fullPrompt, promptBytes: 16384, error: record.error } });
+    result.schedule.rule.timezone = 'changed';
+    expect(record.rule).toMatchObject({ timezone: 'UTC' });
+    expect(scope.hasSideEffects).toBe(false); expect((scope as any).receipts.size).toBe(200);
+    expect((scope as any).tasks.size).toBe(5);
+    expect(f.options.run).not.toHaveBeenCalled(); expect(f.options.present).not.toHaveBeenCalled(); expect(nativeAction).not.toHaveBeenCalled();
+    await scope.close();
+  });
+
+  it('distinguishes absence from invalid arguments, missing callback, storage failure and stale scope', async () => {
+    const f = fixture(); const get = vi.fn(async () => undefined);
+    const scope = f.operations.scope({ ...f.options, get });
+    expect(await scope.invoke('remote_cli_schedule_get', { scheduleId: 'absent' })).toEqual({ status: 'not_found' });
+    for (const args of [{}, { scheduleId: '' }, { scheduleId: '__proto__' }, { scheduleId: 'constructor' },
+      { scheduleId: 'prototype' }, { scheduleId: '../bad' }, { scheduleId: 'x', requestId: 'extra' }, { scheduleId: 'x', owner: 'other' }]) {
+      await expect(scope.invoke('remote_cli_schedule_get', args)).rejects.toThrow();
+    }
+    expect(get).toHaveBeenCalledOnce();
+    await expect(f.scope.invoke('remote_cli_schedule_get', { scheduleId: 'x' })).rejects.toThrow('unavailable');
+    get.mockRejectedValueOnce(new Error('Synthetic storage failure'));
+    await expect(scope.invoke('remote_cli_schedule_get', { scheduleId: 'x' })).rejects.toThrow('storage failure');
+    f.options.current.mockReturnValue(false);
+    await expect(scope.invoke('remote_cli_schedule_get', { scheduleId: 'x' })).rejects.toThrow('no longer active');
+    expect(get).toHaveBeenCalledTimes(2);
+    f.options.current.mockReturnValue(true); await scope.close();
+    await expect(scope.invoke('remote_cli_schedule_get', { scheduleId: 'x' })).rejects.toThrow('no longer active');
+  });
+
+  it.each(['changed', 'closed'])('rejects a completed read after the scope is %s', async reason => {
+    const f = fixture(); let finish!: (value: ReturnType<typeof fullPromptRecord>) => void;
+    const scope = f.operations.scope({ ...f.options, get: () => new Promise(resolve => { finish = resolve; }) });
+    const pending = scope.invoke('remote_cli_schedule_get', { scheduleId: 'synthetic-task' });
+    if (reason === 'closed') await scope.close(); else f.options.current.mockReturnValue(false);
+    finish(fullPromptRecord()); await expect(pending).rejects.toThrow('context changed');
+  });
+
+  it('keeps list prompts at 240 characters after adding full lookup', async () => {
+    const f = fixture(); const record = fullPromptRecord();
+    const scope = f.operations.scope({ ...f.options, run: async () => [record] });
+    expect(await scope.invoke('remote_cli_schedule_list', { requestId: 'preview' })).toMatchObject({ records: [{ prompt: fullPrompt.slice(0, 240) }] });
+    await scope.close();
+  });
+
   it.each(['claude', 'agy', 'dsh'] as const)('keeps %s list and its receipt read-only even if the runner requests a native action', async backend => {
     const f = fixture(); let finish!: (value: []) => void;
     const run = vi.fn((_command, _id, allowNativeAction: () => void) => {
@@ -36,7 +88,7 @@ describe('ScheduleToolScope', () => {
     const read = f.operations.scope({ ...f.options, readOnly: true, run });
     try {
       await expect(read.invoke('remote_cli_schedule_operation', { requestId: args.requestId })).rejects.toThrow('Unknown operation');
-      await expect(read.invoke('remote_cli_launch', {})).rejects.toThrow('Only schedule list, capabilities and their receipts are available during this read-only turn.');
+      await expect(read.invoke('remote_cli_launch', {})).rejects.toThrow('Only schedule list, get, capabilities and their receipts are available during this read-only turn.');
       const query = { requestId: 'inventory' };
       expect(await read.invoke('remote_cli_schedule_list', query)).toMatchObject({ status: 'pending' });
       expect(await read.invoke('remote_cli_schedule_operation', query)).toMatchObject({ status: 'pending' });

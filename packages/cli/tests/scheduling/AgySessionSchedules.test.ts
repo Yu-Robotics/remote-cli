@@ -62,6 +62,12 @@ function harness(timeoutMs = 20) {
     create: (id = 'job-a', prompt = 'Equal work', admit?: () => boolean) => bridge.create(input(id, prompt), event => events.push(event), admit) };
 }
 
+it('keeps full managed schedule reads out of unknown background-work tracking', () => {
+  const h = harness(); h.hook('SessionStart'); h.begin();
+  expect(h.tool({ tool: 'mcp_remote-cli-delegation_remote_cli_schedule_get', input: { scheduleId: 'synthetic-task' } }).decision).toEqual({ decision: 'allow' });
+  expect((h.bridge as any).backgroundUnknown).toBe(false);
+});
+
 describe('AGY in-turn schedule dispatch deadlines', () => {
   afterEach(() => { vi.useRealTimers(); vi.restoreAllMocks(); });
   const flush = () => vi.advanceTimersByTimeAsync(0);
