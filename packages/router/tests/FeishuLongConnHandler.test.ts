@@ -70,7 +70,7 @@ describe('FeishuLongConnHandler', () => {
     expect(rendered.filter((e: any) => e.tag === 'collapsible_panel')).toHaveLength(2);
   });
 
-  it('renders scheduled headings and lossless tables through initial, update, final, fallback and continuation cards', async () => {
+  it('preserves original scheduled Markdown tables and headings through initial, update, final, fallback and continuation cards', async () => {
     let nextCard = 0;
     mockClient.im.message.create.mockImplementation(async () => ({ data: { message_id: `result-${++nextCard}` } }));
     const intro = scheduledResultIntro('codex', 'Synthetic preview');
@@ -80,13 +80,10 @@ describe('FeishuLongConnHandler', () => {
     const body = [...intro, { tag: 'markdown', content: prefix + heading + table }];
     const elements = (call: any) => JSON.parse(call[0].data.content).body.elements;
     const check = (items: any[]) => {
-      expect(items.some(e => e.content === heading)).toBe(true);
-      expect(items.some(e => e.content === prefix)).toBe(true);
-      expect(items.some(e => e.content === '#### Field → Result\n')).toBe(true);
-      expect(items.find(e => e.tag === 'column_set')?.columns[0].elements).toEqual([
-        { tag: 'markdown', content: '##### Metric\n' }, { tag: 'markdown', content: 'Full value' },
-      ]);
-      expect(countCardTables(items)).toBe(0);
+      expect(items.some(e => e.content === prefix + heading + table)).toBe(true);
+      expect(items.some(e => e.tag === 'column_set')).toBe(false);
+      expect(items.filter(e => e.tag === 'hr' && e.element_id === 'scheduled_result_separator')).toHaveLength(1);
+      expect(countCardTables(items)).toBe(1);
     };
     await handler.sendStreamingStart('owner', '', 'Synthetic thread', undefined, 'task', body);
     check(elements(mockClient.im.message.create.mock.calls.at(-1)));
@@ -99,22 +96,19 @@ describe('FeishuLongConnHandler', () => {
     mockClient.im.message.patch.mockResolvedValueOnce({ code: 230099,
       msg: 'Failed to create card content, ext=ErrCode: 11311; ErrMsg: markdown content parse error; ErrorValue: markdown;' });
     expect(await handler.finalizeStreamingMessage('root', body, undefined, 'owner')).toBe(true);
-    expect(JSON.stringify(elements(mockClient.im.message.patch.mock.calls.at(-1)))).toContain('Full value');
+    expect(elements(mockClient.im.message.patch.mock.calls.at(-1)).some((e: any) => e.content?.includes(prefix + heading + table))).toBe(true);
     mockClient.im.message.patch.mockClear(); mockClient.im.message.create.mockClear();
-    const rows = Array.from({ length: 220 }, (_, i) => `| Row ${i} | ${'Long content '.repeat(100)}END-${i} |\n`);
+    // Native Markdown uses fewer elements than 311 label/value groups; exceed its card budget.
+    const rows = Array.from({ length: 1500 }, (_, i) => `| Row ${i} | ${'Long content '.repeat(100)}END-${i} |\n`);
     const largeTable = '| Field | Result |\n| --- | --- |\n' + rows.join('');
-    expect(await handler.finalizeStreamingMessage('root', [...intro, { tag: 'markdown', content: prefix + heading + largeTable }], undefined, 'owner')).toBe(true);
+    expect(await handler.finalizeStreamingMessage('overflow-root', [...intro, { tag: 'markdown', content: prefix + heading + largeTable }], undefined, 'owner')).toBe(true);
     const cards = [...mockClient.im.message.patch.mock.calls, ...mockClient.im.message.create.mock.calls].map(elements);
     expect(cards.length).toBeGreaterThan(1);
-    expect(cards.every(card => countCardTables(card) === 0)).toBe(true);
-    const groups = cards.flat().filter(e => e.tag === 'column_set');
-    expect(groups).toHaveLength(rows.length);
-    groups.forEach((group, i) => {
-      expect(group.columns[0].elements).toEqual([
-        { tag: 'markdown', content: `##### Row ${i}\n` },
-        { tag: 'markdown', content: `${'Long content '.repeat(100)}END-${i}` },
-      ]);
-    });
+    expect(cards.some(card => countCardTables(card) > 0)).toBe(true);
+    expect(cards.flat().some(e => e.tag === 'column_set')).toBe(false);
+    const chunks = cards.flat().filter(e => e.tag === 'markdown' && e.content && !e.element_id
+      && (e.content.includes('|') || e.content.includes('Long content')));
+    expect(chunks.map(e => e.content).join('')).toBe(prefix + heading + largeTable);
   });
 
   it('preserves all scheduled disclosure chunks and task preview across overflow cards', async () => {

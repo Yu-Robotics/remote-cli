@@ -86,13 +86,14 @@ scheduled work. The slash commands below also work directly.
 From Router 1.6.309, scheduled result cards prioritize output and place the available
 task preview in a collapsed Task details panel. Thread and working directory remain
 in the existing header. Complete standalone output disclosures become native panels;
-unsupported or incomplete markup and code examples remain literal. No full-prompt
-lookup is added.
-From Router 1.6.311, scheduled results isolate Markdown heading blocks and render
-tables as wrapping item/value groups (two columns) or labeled row groups (more
-columns). Labels stay with values on continuation cards. Ambiguous or nested tables
-retain their source; oversized cells use bounded literal chunks. Inline hashes and
-code examples stay literal. No model formatting call is made; stored output is unchanged.
+unsupported or incomplete markup and code examples remain literal. The 1.6.309 card change itself added no full-prompt
+lookup; CLI 1.6.310 added the separate lookup described above.
+Router 1.6.312 restores the scheduled-result renderer from 1.6.310, removing
+1.6.311's label/value table groups and heading separation. Pipe tables remain
+ordinary Markdown for native rendering; native table cells may still clip long
+content, and ambiguous inline hashes remain literal. The compact result heading,
+collapsed Task details preview and full-prompt lookup remain available. Stored
+output and task execution are unchanged; no model formatting call is made.
 
 For a one-shot at a specific time, use `/schedule at <ISO timestamp with Z or offset> -- <prompt>`.
 Cron takes five fields and an explicit IANA timezone. Month and weekday names

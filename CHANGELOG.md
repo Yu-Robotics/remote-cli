@@ -13,6 +13,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 - Corrected deployment, protocol, security, backend-switching, and release instructions; marked superseded plans and test reports as historical.
 
+## [1.6.312] - 2026-12-03
+
+### Changed
+- Restore `ScheduledResultCard.ts` byte-for-byte from verified 1.6.310, reverting 1.6.311's label/value table expansion and heading transformations after the mobile layout regression. Pipe tables use the previous native Markdown presentation; long native table cells can still clip and ambiguous inline hashes remain literal.
+- Preserve the 1.6.309 compact scheduled-result hierarchy and collapsed task preview, plus 1.6.310 full stored-prompt lookup via `remote_cli_schedule_get` and `/schedule show <id>`. This is a forward-version rollback; 1.6.311 history remains recorded.
+
 ## [1.6.311] - 2026-12-03
 
 ### Fixed

@@ -600,11 +600,12 @@ existing header identifies the thread and working directory. Complete standalone
 `<details><summary>...</summary>` output blocks use native collapsed panels.
 Nested, incomplete, attributed, and code-example markup stays literal. This
 presentation does not retrieve the full task prompt or change task execution.
-From Router 1.6.311, scheduled results isolate Markdown heading blocks and render
-tables as wrapping item/value groups (two columns) or labeled row groups (more
-columns). Labels stay with values on continuation cards. Ambiguous or nested tables
-retain their source; oversized cells use bounded literal chunks. Inline hashes and
-code examples stay literal. No model formatting call is made; stored output is unchanged.
+Router 1.6.312 restores the scheduled-result renderer from 1.6.310, removing
+1.6.311's label/value table groups and heading separation. Pipe tables remain
+ordinary Markdown for native rendering; native table cells may still clip long
+content, and ambiguous inline hashes remain literal. The compact result heading,
+collapsed Task details preview and full-prompt lookup remain available. Stored
+output and task execution are unchanged; no model formatting call is made.
 A scheduled turn can request approval through a supported approval card. If a
 required question or approval has no delivery route, the occurrence stops and
 its result explains how to continue interactively. Send the task as a normal
