@@ -112,6 +112,11 @@ describe('ScheduleService', () => {
       clock += milliseconds;
       await vi.advanceTimersByTimeAsync(milliseconds);
     };
+    // Timer callbacks launch tracked work without awaiting real catalog I/O.
+    // Use this only when every dispatched occurrence is expected to finish.
+    const settleHostWork = async (service: ScheduleService) => {
+      while (service['tasks'].size) await Promise.all([...service['tasks']]);
+    };
     beforeEach(() => {
       clock = now;
       vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
@@ -575,7 +580,8 @@ describe('ScheduleService', () => {
       await service.create(owner, hostInput('cron', true));
       for (let i = 1; i <= 3; i++) {
         await tick(interval);
-        await vi.waitFor(async () => expect((await read()).pending).toHaveLength(i));
+        await settleHostWork(service);
+        expect((await read()).pending).toHaveLength(i);
         const row = (await service.list(owner))[0];
         expect(row).toMatchObject({ state: 'active', nextDueAt: clock + interval });
         expect(row.lastOccurrence).toEqual(i === 3 ? { dueAt: clock, status: 'succeeded' }
@@ -686,14 +692,16 @@ describe('ScheduleService', () => {
         await tick(10);
         expect((await service.list(owner))[0]).toMatchObject({ state: 'running', inFlightDueAt: now + interval });
         calls[0].finish({ success: true });
-        await vi.waitFor(() => expect(deliver).toHaveBeenCalledOnce());
+        await settleHostWork(service);
+        expect(deliver).toHaveBeenCalledOnce();
         expect((await service.list(owner))[0]).toMatchObject({ state: 'active', nextDueAt: now + 2 * interval });
         await tick(1000);
         await vi.waitFor(() => expect(calls).toHaveLength(3));
         expect(calls[2].id).toBe(slot(2));
         expect(await calls[2].admit()).toBe(true);
         calls[2].finish({ success: true });
-        await vi.waitFor(() => expect(deliver).toHaveBeenCalledTimes(2));
+        await settleHostWork(service);
+        expect(deliver).toHaveBeenCalledTimes(2);
         expect(deliver.mock.calls[1][0].occurrenceId).toBe(slot(2));
       });
 
@@ -762,7 +770,8 @@ describe('ScheduleService', () => {
         await tick(2 * interval);
         expect(calls).toHaveLength(1);
         calls[0].finish({ success: true });
-        await vi.waitFor(() => expect(deliver).toHaveBeenCalledOnce());
+        await settleHostWork(service);
+        expect(deliver).toHaveBeenCalledOnce();
         expect((await service.list(owner))[0]).toMatchObject({ state: 'active', nextDueAt: now + 4 * interval });
       });
 
