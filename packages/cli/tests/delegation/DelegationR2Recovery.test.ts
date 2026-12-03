@@ -1585,9 +1585,28 @@ describe('R2 delegation recovery: Part B sidecar retirement, R6/G1 AGY logical r
       managers = managers.filter(item => item !== manager);
     });
 
-    it('F7: setup quarantine before executor construction does not blame backend process-group capability', async () => {
+    it.each([false, true])('F7: setup quarantine before executor construction does not blame backend process-group capability (delayed metadata: %s)', async delayedMetadata => {
       const gate = createDeferred<void>();
       const managerSetup = createManager(undefined, { cleanupMs: 50, reprobeDelaysMs: [10] });
+      const metadataGate = createDeferred<void>();
+      const metadataStarted = createDeferred<void>();
+      const metadataFinished = createDeferred<void>();
+      let metadataPending = false;
+      const originalWrite = managerSetup.store.write.bind(managerSetup.store);
+      vi.spyOn(managerSetup.store, 'write').mockImplementation(async record => {
+        if (record.finishedAt !== undefined) {
+          metadataPending = true;
+          metadataStarted.resolve();
+          if (delayedMetadata) await metadataGate.promise;
+        }
+        await originalWrite(record);
+      });
+      const originalPrune = managerSetup.store.prune.bind(managerSetup.store);
+      vi.spyOn(managerSetup.store, 'prune').mockImplementation(async () => {
+        await originalPrune();
+        metadataPending = false;
+        metadataFinished.resolve();
+      });
       const origMarkRunning = managerSetup.laneStore.markRunning.bind(managerSetup.laneStore);
       const markRunningSpy = vi.spyOn(managerSetup.laneStore, 'markRunning').mockImplementationOnce(async id => {
         const lane = await origMarkRunning(id);
@@ -1607,12 +1626,28 @@ describe('R2 delegation recovery: Part B sidecar retirement, R6/G1 AGY logical r
         expect(setupRes.state).toBe('interrupted');
         expect(setupRes.error).toContain('Worker setup or cleanup could not be confirmed');
         expect(setupRes.error).not.toContain('this backend cannot verify managed process-group exit');
+        await metadataStarted.promise;
+        if (delayedMetadata) {
+          // Reproduce a terminal write that outlives the cleanup deadline.
+          await vi.advanceTimersByTimeAsync(51);
+          vi.useRealTimers();
+          gate.resolve();
+          await markRunningSpy.mock.results[0]?.value;
+          await expect(managerSetup.destroy()).rejects.toThrow('storage ownership was retained');
+          // The old teardown reached fixture removal with this write outstanding.
+          expect(metadataPending).toBe(true);
+        }
       } finally {
         vi.useRealTimers();
         gate.resolve();
+        metadataGate.resolve();
         await markRunningSpy.mock.results[0]?.value;
         await starting.catch(() => undefined);
+        // A deadline and retained ownership do not cancel the store operation.
+        // Join both the terminal write and its subsequent prune before rm.
+        await metadataFinished.promise;
       }
+      expect(metadataPending).toBe(false);
       await expect(managerSetup.destroy()).rejects.toThrow('storage ownership was retained');
       managers = managers.filter(item => item !== managerSetup);
     });
