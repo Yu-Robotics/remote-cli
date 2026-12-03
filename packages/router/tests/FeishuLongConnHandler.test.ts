@@ -1,3 +1,4 @@
+import { scheduledResultIntro } from '../src/utils/ScheduledResultCard';
 import { describe, it, expect, beforeEach, vi, afterEach } from 'vitest';
 import { FeishuLongConnHandler } from '../src/feishu/FeishuLongConnHandler';
 import { BindingManager } from '../src/binding/BindingManager';
@@ -24,6 +25,45 @@ describe('FeishuLongConnHandler', () => {
   let mockBindingManager: any;
   let mockConnectionHub: any;
   let mockClient: any;
+
+  it('keeps scheduled result hierarchy through creation, streaming, finalization and fallback', async () => {
+    mockClient.im.message.create.mockResolvedValue({ data: { message_id: 'root' } });
+    const intro = scheduledResultIntro('codex', 'Synthetic task preview');
+    const output = 'Result before\n<details>\n<summary>Evidence</summary>\nFull evidence\n</details>\nResult after';
+    await handler.sendStreamingStart('owner', 'Scheduled task result', 'Synthetic thread', undefined, 'task', intro);
+    const initial = JSON.parse(mockClient.im.message.create.mock.calls.at(-1)[0].data.content).body.elements;
+    expect(initial.find((e: any) => e.element_id === 'scheduled_result_task')).toMatchObject({ expanded: false });
+    const body = [...intro, { tag: 'markdown', content: output }];
+    await handler.updateStreamingMessage('root', [...intro, { tag: 'markdown', content: 'Result before\n<details>\n<summary>Evidence</summary>\nPartial' }], 'owner', 'Synthetic thread');
+    expect(JSON.stringify(mockClient.im.message.patch.mock.calls.at(-1))).toContain('<details>');
+    await handler.updateStreamingMessage('root', body, 'owner', 'Synthetic thread');
+    let rendered = JSON.parse(mockClient.im.message.patch.mock.calls.at(-1)[0].data.content).body.elements;
+    expect(rendered.find((e: any) => e.header?.title?.content === 'Evidence')).toMatchObject({ expanded: false });
+    expect(rendered.findIndex((e: any) => e.content === 'Result after')).toBeLessThan(rendered.findIndex((e: any) => e.element_id === 'scheduled_result_task'));
+    mockClient.im.message.patch.mockResolvedValueOnce({ code: 230099,
+      msg: 'Failed to create card content, ext=ErrCode: 11311; ErrMsg: markdown content parse error; ErrorValue: markdown;' });
+    expect(await handler.finalizeStreamingMessage('root', body, undefined, 'owner', undefined, 'Synthetic thread')).toBe(true);
+    rendered = JSON.parse(mockClient.im.message.patch.mock.calls.at(-1)[0].data.content).body.elements;
+    for (const value of ['Result before', 'Full evidence', 'Result after', 'Synthetic task preview', 'Completed']) {
+      expect(JSON.stringify(rendered)).toContain(value);
+    }
+    expect(rendered.filter((e: any) => e.tag === 'collapsible_panel')).toHaveLength(2);
+  });
+
+  it('preserves all scheduled disclosure chunks and task preview across overflow cards', async () => {
+    let nextCard = 0;
+    mockClient.im.message.create.mockImplementation(async () => ({ data: { message_id: `part-${++nextCard}` } }));
+    const body = [...scheduledResultIntro('codex', 'Preserved preview'),
+      { tag: 'markdown', content: Array.from({ length: 90 }, (_, i) => `<details>\n<summary>Evidence ${i}</summary>\nExact result ${i}\n</details>\n`).join('') }];
+    expect(await handler.finalizeStreamingMessage('root', body, undefined, 'owner', undefined, 'Synthetic thread')).toBe(true);
+    const cards = [...mockClient.im.message.patch.mock.calls, ...mockClient.im.message.create.mock.calls]
+      .map(call => JSON.parse(call[0].data.content).body.elements).flat();
+    for (let i = 0; i < 90; i++) {
+      expect(cards.filter((e: any) => e.header?.title?.content === `Evidence ${i}`)).toHaveLength(1);
+    }
+    expect(cards.filter((e: any) => e.element_id === 'scheduled_result_task')).toHaveLength(1);
+    expect(mockClient.im.message.create).toHaveBeenCalled();
+  });
 
   it('patches dedicated schedule cards under a bounded payload and rejects negative API receipts', async () => {
     mockClient.im.message.patch.mockResolvedValue({ code: 0 });

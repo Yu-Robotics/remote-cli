@@ -73,6 +73,12 @@ scheduled work. The slash commands below also work directly.
 /schedule cancel <id>
 ```
 
+From Router 1.6.309, scheduled result cards prioritize output and place the available
+task preview in a collapsed Task details panel. Thread and working directory remain
+in the existing header. Complete standalone output disclosures become native panels;
+unsupported or incomplete markup and code examples remain literal. No full-prompt
+lookup is added.
+
 For a one-shot at a specific time, use `/schedule at <ISO timestamp with Z or offset> -- <prompt>`.
 Cron takes five fields and an explicit IANA timezone. Month and weekday names
 are supported. You can also ask

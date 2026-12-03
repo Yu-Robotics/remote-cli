@@ -581,7 +581,12 @@ the waiting run covers those firings. At most one further run can wait behind
 an executing run of the same schedule. If a queued turn fails and pauses the
 thread queue, use `/queue continue` to resume the waiting work.
 When an occurrence finishes, its owner receives a scheduled result card in the
-original Feishu thread with a task preview and the final output or error.
+original Feishu thread with a task preview and the final output or error. From Router 1.6.309,
+result text appears before a collapsed **Task details · preview** panel; the
+existing header identifies the thread and working directory. Complete standalone
+`<details><summary>...</summary>` output blocks use native collapsed panels.
+Nested, incomplete, attributed, and code-example markup stays literal. This
+presentation does not retrieve the full task prompt or change task execution.
 A scheduled turn can request approval through a supported approval card. If a
 required question or approval has no delivery route, the occurrence stops and
 its result explains how to continue interactively. Send the task as a normal

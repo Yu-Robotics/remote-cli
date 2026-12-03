@@ -13,6 +13,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 - Corrected deployment, protocol, security, backend-switching, and release instructions; marked superseded plans and test reports as historical.
 
+## [1.6.309] - 2026-12-03
+
+### Fixed
+- Give scheduled result cards a compact heading and a primary result body, with the available task preview in a collapsed Task details panel. Keep thread and working directory in the existing card header.
+- Render complete standalone output disclosures as native collapsed panels only on scheduled result cards. Preserve unsupported, nested, incomplete and fenced markup literally, and retain result text through card pagination and Markdown fallback.
+
 ## [1.6.308] - 2026-12-01
 
 ### Fixed

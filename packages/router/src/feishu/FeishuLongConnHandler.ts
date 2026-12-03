@@ -1,3 +1,4 @@
+import { prepareScheduledResult } from '../utils/ScheduledResultCard';
 import type { ScheduleCards } from './ScheduleCards';
 import type { InlineFileCards } from '../output/InlineFileCards';
 import { ASSISTANT_FOOTER_ID, THREAD_CONTROLS_ID } from '../output/InlineFileCards';
@@ -1298,11 +1299,11 @@ Examples:
    * Send streaming message with card update support
    * Returns message_id for updating
    */
-  async sendStreamingStart(openId: string, initialText: string = '🤔 Thinking...', threadName?: string, cwd?: string, diagnosticTaskId?: string): Promise<string | null> {
+  async sendStreamingStart(openId: string, initialText: string = '🤔 Thinking...', threadName?: string, cwd?: string, diagnosticTaskId?: string, initialElements?: any[]): Promise<string | null> {
     let attempted = false;
     try {
       const elements = this.createResponseHeaderElements(threadName || 'Resolving thread...', cwd);
-      elements.push({ tag: 'markdown', content: initialText });
+      elements.push(...prepareScheduledResult(initialElements ?? [{ tag: 'markdown', content: initialText }]));
 
       const content = JSON.stringify({ schema: '2.0', body: { elements } });
       attempted = true;
@@ -1867,7 +1868,7 @@ Examples:
         if (shell) shell.activity = normalized;
         else this.activityShells.set(messageId, { activity: normalized });
       }
-      return this._updateStreamingMessage(messageId, [...headerElements, ...elements], openId, headerElements);
+      return this._updateStreamingMessage(messageId, [...headerElements, ...prepareScheduledResult(elements)], openId, headerElements);
     });
   }
 
@@ -2044,7 +2045,7 @@ Examples:
       const footerElements: any[] = bare ? [] : [{ tag: 'markdown', ...(this.inlineFiles?.hasRoot(messageId) ? { element_id: ASSISTANT_FOOTER_ID } : {}), content: noteContent }];
       const metadataElement = !bare && !queueConfirmation ? createExecutionMetadataElement(executionMetadata) : null;
       if (metadataElement) footerElements.push(metadataElement);
-      finalElements.push(...elements, ...footerElements);
+      finalElements.push(...prepareScheduledResult(elements), ...footerElements);
 
       const queueElements = queueConfirmation ? this.createQueueConfirmationElements(queueConfirmation) : [];
       finalElements.push(...queueElements);

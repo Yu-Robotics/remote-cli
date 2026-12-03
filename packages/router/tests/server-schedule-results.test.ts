@@ -203,10 +203,13 @@ describe.each(['claude', 'dsh', 'agy', 'codex', 'opencode', 'kimi', 'zcode', 'pi
     const socket = connect(); await register(socket, capabilities);
     await receive(socket, start());
     const intro = feishu.sendStreamingStart.mock.calls[0][1];
-    expect(intro).toContain('Scheduled task result'); expect(intro).toContain('Original thread');
-    expect(intro).toContain(`**Backend:** ${backend}`);
-    expect(intro).toContain('Review the project'); expect(intro).not.toContain('Queued task started');
-    expect(intro).not.toContain('Remaining in queue');
+    expect(intro).toContain('Scheduled task result');
+    expect(intro).not.toContain('Original thread');
+    expect(intro).not.toContain('Review the project');
+    const initial = feishu.sendStreamingStart.mock.calls[0][5];
+    expect(initial.find((item: any) => item.tag === 'collapsible_panel')).toMatchObject({ expanded: false });
+    expect(JSON.stringify(initial)).toContain('Review the project');
+    expect(JSON.stringify(initial)).not.toContain('Working directory');
     const resolveThread = feishu.setOnResolveThread.mock.calls[0][0];
     expect(await resolveThread('schedule-card', 'owner')).toMatchObject({ threadId: 'original-thread', deviceId: 'device-1' });
     expect(await resolveThread('schedule-card', 'other-owner')).toBeUndefined();
@@ -283,6 +286,7 @@ describe.each(['claude', 'dsh', 'agy', 'codex', 'opencode', 'kimi', 'zcode', 'pi
     await receive(replacement, start()); await receive(replacement, response());
     expect(feishu.sendStreamingStart).toHaveBeenCalledTimes(2);
     expect(feishu.finalizeStreamingMessage.mock.calls[0][0]).toBe('replacement-card');
+    expect(feishu.sendStreamingStart.mock.calls[1][5].find((e: any) => e.element_id === 'scheduled_result_task')).toMatchObject({ expanded: false });
     expect(acks(replacement)).toHaveLength(1);
   });
 
@@ -339,6 +343,7 @@ describe.each(['claude', 'dsh', 'agy', 'codex', 'opencode', 'kimi', 'zcode', 'pi
     await receive(socket, start()); await receive(socket, response());
     expect(feishu.sendStreamingStart).toHaveBeenCalledOnce(); expect(acks(socket)).toHaveLength(1);
     expect(JSON.stringify(feishu.finalizeStreamingMessage.mock.calls[1][1]).match(/Scheduled output/g)).toHaveLength(1);
+    expect(feishu.finalizeStreamingMessage.mock.calls[1][1].filter((e: any) => e.element_id === 'scheduled_result_task')).toHaveLength(1);
   });
 
   it('retries card creation failure without acknowledging an unthreaded fallback', async () => {

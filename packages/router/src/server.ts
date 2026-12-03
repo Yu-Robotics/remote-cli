@@ -1,3 +1,4 @@
+import { scheduledResultIntro } from './utils/ScheduledResultCard';
 import { ScheduleCards } from './feishu/ScheduleCards';
 import { isScheduleBackend } from './types/ScheduleCards';
 import { parseAttachmentHints } from './output/Protocol';
@@ -2588,7 +2589,7 @@ export class RouterServer {
       const escape = (value: string) => value.replace(/[\x00-\x1f\x7f]/g, ' ').replace(/[\\`*_{}\[\]()<>!#|]/g, '\\$&');
       const preview = escape(info.preview).trim() || 'Message preview unavailable';
       const intro = info.source === 'schedule'
-        ? `🕒 **Scheduled task result**\n\n**Thread:** ${escape(info.threadName)} · **Backend:** ${info.backend}\n**Working directory:** ${escape(info.cwd)}\n**Task:** ${preview}`
+        ? `**Scheduled task result**`
         : `<text_tag color='blue'>Running</text_tag>
 
 **${preview}**
@@ -2601,7 +2602,8 @@ Directory: \`${escape(info.cwd)}\` · Remaining: ${info.remainingCount}</font>`;
       const owned = this.scheduleOwnerCheck(openId, deviceId, info.bindingEpoch ?? selectionFence.epoch, isCurrent, !!info.bindingEpoch);
       if (info.source === 'schedule' && !await owned()) return;
       try {
-        cardId = await this.feishuLongConnHandler.sendStreamingStart(openId, intro, info.threadName, info.cwd, messageId);
+        cardId = await this.feishuLongConnHandler.sendStreamingStart(openId, intro, info.threadName, info.cwd, messageId,
+          info.source === 'schedule' ? scheduledResultIntro(info.backend, preview) : undefined);
         if (cardId) this.feishuLongConnHandler.bindDiagnosticTask?.(cardId, messageId);
       } catch (error) {
         deliveryEvent('queued_card_create_failed', { task: taskCorrelation(messageId), ...safeCardError(error) });
@@ -2619,7 +2621,7 @@ Directory: \`${escape(info.cwd)}\` · Remaining: ${info.remainingCount}</font>`;
         threadName: info.threadName,
         cwd: info.cwd,
         feishuMessageId: cardId || fallbackCardId,
-        elements: [createMarkdownElement(intro)],
+        elements: info.source === 'schedule' ? scheduledResultIntro(info.backend, preview) : [createMarkdownElement(intro)],
         currentTextContent: '',
         hasUpdated: false,
         createdAt: Date.now(),
@@ -2795,11 +2797,12 @@ Directory: \`${escape(info.cwd)}\` · Remaining: ${info.remainingCount}</font>`;
       if (feishuMessageId) {
         if (streamData.queueStarted?.source === 'schedule') {
           // Scheduled results have no live stream. Replace the body on retry after a failed PATCH.
-          streamData.elements = streamData.elements.slice(0, 1);
+          streamData.elements = streamData.elements.filter(element =>
+            element.element_id?.startsWith('scheduled_result_'));
           streamData.currentTextContent = output || '';
         }
         // Flush any remaining text content
-        if (streamData.currentTextContent.trim()) {
+        if (streamData.currentTextContent.trim() || (streamData.queueStarted?.source === 'schedule' && streamData.currentTextContent.length)) {
           streamData.elements.push(...this.renderCurrentText(streamData));
           streamData.currentTextContent = '';
           streamData.recoveryPlainText = false;
