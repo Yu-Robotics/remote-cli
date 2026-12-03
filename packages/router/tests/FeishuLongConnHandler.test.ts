@@ -70,6 +70,53 @@ describe('FeishuLongConnHandler', () => {
     expect(rendered.filter((e: any) => e.tag === 'collapsible_panel')).toHaveLength(2);
   });
 
+  it('renders scheduled headings and lossless tables through initial, update, final, fallback and continuation cards', async () => {
+    let nextCard = 0;
+    mockClient.im.message.create.mockImplementation(async () => ({ data: { message_id: `result-${++nextCard}` } }));
+    const intro = scheduledResultIntro('codex', 'Synthetic preview');
+    const prefix = 'Status: $1,234.56.\n';
+    const heading = '## Synthetic review\n';
+    const table = '| Field | Result |\n| --- | --- |\n| Metric | Full value |\n';
+    const body = [...intro, { tag: 'markdown', content: prefix + heading + table }];
+    const elements = (call: any) => JSON.parse(call[0].data.content).body.elements;
+    const check = (items: any[]) => {
+      expect(items.some(e => e.content === heading)).toBe(true);
+      expect(items.some(e => e.content === prefix)).toBe(true);
+      expect(items.some(e => e.content === '#### Field → Result\n')).toBe(true);
+      expect(items.find(e => e.tag === 'column_set')?.columns[0].elements).toEqual([
+        { tag: 'markdown', content: '##### Metric\n' }, { tag: 'markdown', content: 'Full value' },
+      ]);
+      expect(countCardTables(items)).toBe(0);
+    };
+    await handler.sendStreamingStart('owner', '', 'Synthetic thread', undefined, 'task', body);
+    check(elements(mockClient.im.message.create.mock.calls.at(-1)));
+    // Stream snapshots may stop inside a heading marker; accumulated text owns the boundary.
+    await handler.updateStreamingMessage('root', [...intro, { tag: 'markdown', content: prefix + '#' }], 'owner');
+    await handler.updateStreamingMessage('root', body, 'owner');
+    check(elements(mockClient.im.message.patch.mock.calls.at(-1)));
+    expect(await handler.finalizeStreamingMessage('root', body, undefined, 'owner')).toBe(true);
+    check(elements(mockClient.im.message.patch.mock.calls.at(-1)));
+    mockClient.im.message.patch.mockResolvedValueOnce({ code: 230099,
+      msg: 'Failed to create card content, ext=ErrCode: 11311; ErrMsg: markdown content parse error; ErrorValue: markdown;' });
+    expect(await handler.finalizeStreamingMessage('root', body, undefined, 'owner')).toBe(true);
+    expect(JSON.stringify(elements(mockClient.im.message.patch.mock.calls.at(-1)))).toContain('Full value');
+    mockClient.im.message.patch.mockClear(); mockClient.im.message.create.mockClear();
+    const rows = Array.from({ length: 220 }, (_, i) => `| Row ${i} | ${'Long content '.repeat(100)}END-${i} |\n`);
+    const largeTable = '| Field | Result |\n| --- | --- |\n' + rows.join('');
+    expect(await handler.finalizeStreamingMessage('root', [...intro, { tag: 'markdown', content: prefix + heading + largeTable }], undefined, 'owner')).toBe(true);
+    const cards = [...mockClient.im.message.patch.mock.calls, ...mockClient.im.message.create.mock.calls].map(elements);
+    expect(cards.length).toBeGreaterThan(1);
+    expect(cards.every(card => countCardTables(card) === 0)).toBe(true);
+    const groups = cards.flat().filter(e => e.tag === 'column_set');
+    expect(groups).toHaveLength(rows.length);
+    groups.forEach((group, i) => {
+      expect(group.columns[0].elements).toEqual([
+        { tag: 'markdown', content: `##### Row ${i}\n` },
+        { tag: 'markdown', content: `${'Long content '.repeat(100)}END-${i}` },
+      ]);
+    });
+  });
+
   it('preserves all scheduled disclosure chunks and task preview across overflow cards', async () => {
     let nextCard = 0;
     mockClient.im.message.create.mockImplementation(async () => ({ data: { message_id: `part-${++nextCard}` } }));

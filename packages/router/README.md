@@ -88,6 +88,11 @@ task preview in a collapsed Task details panel. Thread and working directory rem
 in the existing header. Complete standalone output disclosures become native panels;
 unsupported or incomplete markup and code examples remain literal. No full-prompt
 lookup is added.
+From Router 1.6.311, scheduled results isolate Markdown heading blocks and render
+tables as wrapping item/value groups (two columns) or labeled row groups (more
+columns). Labels stay with values on continuation cards. Ambiguous or nested tables
+retain their source; oversized cells use bounded literal chunks. Inline hashes and
+code examples stay literal. No model formatting call is made; stored output is unchanged.
 
 For a one-shot at a specific time, use `/schedule at <ISO timestamp with Z or offset> -- <prompt>`.
 Cron takes five fields and an explicit IANA timezone. Month and weekday names

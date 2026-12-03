@@ -221,6 +221,15 @@ describe.each(['claude', 'dsh', 'agy', 'codex', 'opencode', 'kimi', 'zcode', 'pi
     expect(acks(socket)).toHaveLength(1);
   });
 
+  it('passes scheduled response boundaries unchanged to presentation, without joining the intro', async () => {
+    const socket = connect(); await register(socket, capabilities); await receive(socket, start());
+    const output = 'Status: $1,234.56.\n## Review\n| Field | Result |\n| --- | --- |\n| Check | Full text |\n';
+    await receive(socket, response({ output }));
+    const elements = feishu.finalizeStreamingMessage.mock.calls[0][1];
+    expect(elements.filter((item: any) => item.tag === 'markdown' && !item.element_id)).toEqual([{ tag: 'markdown', content: output }]);
+    expect(acks(socket)).toHaveLength(1);
+  });
+
   it('retains both output and error for a failed scheduled occurrence', async () => {
     const socket = connect(); await register(socket, capabilities); await receive(socket, start());
     await receive(socket, response({ success: false, output: 'Partial result', error: 'Native task failed' }));

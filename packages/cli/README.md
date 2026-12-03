@@ -240,6 +240,11 @@ Backend availability uses colored status badges: blue for the coordinator, green
 From CLI 1.6.310, use `/schedule show <id>` or
 `remote_cli_schedule_get({scheduleId})` for the exact stored task prompt and its
 UTF-8 byte count. List and scheduled-result cards keep their short previews.
+From Router 1.6.311, scheduled results isolate Markdown heading blocks and render
+tables as wrapping item/value groups (two columns) or labeled row groups (more
+columns). Labels stay with values on continuation cards. Ambiguous or nested tables
+retain their source; oversized cells use bounded literal chunks. Inline hashes and
+code examples stay literal. No model formatting call is made; stored output is unchanged.
 The lookup reads one owned record in the current conversation, including terminal
 states and records from another backend; absent, foreign and purged records are
 indistinguishable. It has no request ID, receipt polling, native action or management

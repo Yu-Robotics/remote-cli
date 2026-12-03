@@ -13,6 +13,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 - Corrected deployment, protocol, security, backend-switching, and release instructions; marked superseded plans and test reports as historical.
 
+## [1.6.311] - 2026-12-03
+
+### Fixed
+- Isolate parsed scheduled-result Markdown headings before element size splitting, so preceding paragraphs do not share their card element. Ambiguous inline hashes, code examples and raw regions remain literal.
+- Display normal scheduled-result tables as wrapping item/value or labeled row groups, keeping labels attached across continuation cards. Preserve duplicate/empty header positions, short rows and inline formatting; retain source only for ambiguous/nested tables and oversized cells. Handle LF, CRLF and lone-CR block offsets. Formatting is deterministic; stored output, ordinary cards and execution semantics are unchanged.
+
 ## [1.6.310] - 2026-12-03
 
 ### Added
