@@ -64,16 +64,16 @@ describe('DevicePicker with real binding persistence', () => {
     expect(beginSwitch).not.toHaveBeenCalled();
   });
 
-  it('switches back on the same card while retaining main epoch invalidation for other cards', async () => {
+  it('switches back on its own card, expires other pickers, and preserves historical reply authority', async () => {
     const epochA = bindings.getCardThreadEpoch('owner', 'a'), epochB = bindings.getCardThreadEpoch('owner', 'b');
     await store.setCardThread('old-result', { openId: 'owner', deviceId: 'a', threadId: 'thread', epoch: epochA, expiresAt: Date.now() + 60000 });
     await picker.open('owner'); await picker.open('owner');
     const other = offered('Switch', 'card-2');
     expect(await click('Switch')).toContain('Selected Workstation');
     expect((await bindings.getActiveDevice('owner'))?.deviceId).toBe('b');
-    expect(bindings.getCardThreadEpoch('owner', 'a')).not.toBe(epochA);
-    expect(bindings.getCardThreadEpoch('owner', 'b')).not.toBe(epochB);
-    expect(store.getCardThread('old-result')).toBeUndefined();
+    expect(bindings.getCardThreadEpoch('owner', 'a')).toBe(epochA);
+    expect(bindings.getCardThreadEpoch('owner', 'b')).toBe(epochB);
+    expect(store.getCardThread('old-result')).toMatchObject({ deviceId: 'a', threadId: 'thread', epoch: epochA });
     await expect(picker.click('owner', 'card-2', other)).rejects.toThrow('expired');
     expect(await click('Switch')).toContain('Selected Laptop');
     expect((await bindings.getActiveDevice('owner'))?.deviceId).toBe('a');
@@ -82,6 +82,34 @@ describe('DevicePicker with real binding persistence', () => {
     expect(JSON.stringify(rendered.get('card-1'))).toContain('✓ Laptop');
     const restored = new JsonStore(path.join(root, 'bindings.json'), 0); await restored.initialize();
     expect(restored.getUserBinding('owner')?.activeDeviceId).toBe('a'); await restored.flush();
+  });
+
+  it.each(['device', 'thread'])('rejects stale picker authority after an external %s ABA selection', async kind => {
+    await picker.open('owner'); const action = offered('Switch');
+    const revision = store.getSelectionRevision('owner');
+    if (kind === 'device') {
+      await bindings.switchActiveDevice('owner', 'b'); await bindings.switchActiveDevice('owner', 'a');
+    } else {
+      await bindings.selectDeviceThread('owner', 'a', 'one'); await bindings.selectDeviceThread('owner', 'a', 'two');
+    }
+    expect(store.getSelectionRevision('owner')).toBeGreaterThan(revision);
+    await expect(picker.click('owner', 'card-1', action)).rejects.toThrow('expired');
+    expect(beginSwitch).not.toHaveBeenCalled();
+  });
+
+  it('uses the shared plain alias resolver and escapes exactly once', async () => {
+    (picker as any).deps.label = () => 'Studio <north>';
+    await picker.open('owner');
+    expect(JSON.stringify(rendered.get('card-1'))).toContain('Studio &lt;north&gt;');
+    expect(JSON.stringify(rendered.get('card-1'))).not.toContain('&amp;lt;');
+  });
+
+  it('does not advance selection authority on a failed durable write', async () => {
+    const revision = store.getSelectionRevision('owner');
+    vi.spyOn(store as any, 'writeSnapshot').mockRejectedValueOnce(new Error('Synthetic disk failure'));
+    await expect(bindings.switchActiveDevice('owner', 'b')).rejects.toThrow('Synthetic disk failure');
+    expect(store.getSelectionRevision('owner')).toBe(revision);
+    expect(store.getUserBinding('owner')?.activeDeviceId).toBe('a');
   });
 
   it.each(['actor', 'card', 'token', 'revision', 'operation', 'malformed', 'expired'])(

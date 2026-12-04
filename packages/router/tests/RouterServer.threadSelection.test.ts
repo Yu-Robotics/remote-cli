@@ -99,7 +99,7 @@ describe('Router durable selected-thread integration', () => {
     return socket;
   }
 
-  it('switches a legacy online device from the dedicated picker and invalidates old thread cards under main semantics', async () => {
+  it('switches a legacy device with the picker while preserving the original reply route', async () => {
     const context = await createRouter();
     await context.bindings.bindUser('user-a', 'device-a', 'Laptop');
     await context.bindings.bindUser('user-a', 'device-b', 'Workstation');
@@ -119,9 +119,12 @@ describe('Router durable selected-thread integration', () => {
       action: { value: action } })).toMatchObject({ toast: { type: 'success' } });
     expect(intent).toHaveBeenCalledWith('user-a', 'device-b');
     expect(context.store.getUserBinding('user-a').activeDeviceId).toBe('device-b');
-    expect(context.store.getCardThread('old-thread-card')).toBeUndefined();
+    expect(context.store.getCardThread('old-thread-card')).toMatchObject({ deviceId: 'device-a', threadId: 'default-id' });
     expect(JSON.stringify(patch.mock.calls.at(-1))).toContain('✓ Workstation');
-    await startLegacy(context.server, 'device-a');
+    const sourceSocket = await startLegacy(context.server, 'device-a');
+    await text(context, 'original reply', 'old-thread-card');
+    expect(commands(sourceSocket)).toContainEqual(expect.objectContaining({ content: 'original reply', threadId: 'default-id' }));
+    expect(context.store.getUserBinding('user-a').activeDeviceId).toBe('device-b');
     const body = JSON.parse((patch.mock.calls.at(-1)[0] as any).data.content).body.elements;
     const refresh = body.find((e: any) => e.text?.content === 'Refresh').behaviors[0].value;
     await context.feishu.handleCardAction({ operator: { open_id: 'user-a' }, context: { open_message_id: 'picker' }, action: { value: refresh } });
@@ -129,7 +132,7 @@ describe('Router durable selected-thread integration', () => {
     expect(await context.feishu.handleCardAction({ operator: { open_id: 'user-a' }, context: { open_message_id: 'picker' },
       action: { value: back } })).toMatchObject({ toast: { type: 'success' } });
     expect(context.store.getUserBinding('user-a').activeDeviceId).toBe('device-a');
-    expect(context.store.getCardThread('old-thread-card')).toBeUndefined();
+    expect(context.store.getCardThread('old-thread-card')).toMatchObject({ deviceId: 'device-a', threadId: 'default-id' });
   });
 
   async function select(context: any, cardId: string, deviceId: string, threadId: string, openId = 'user-a') {
@@ -314,8 +317,9 @@ describe('Router durable selected-thread integration', () => {
       await text(context, 'blocked message');
       expect(context.feishu.replyToMessage).toHaveBeenLastCalledWith(expect.any(String),
         expect.stringContaining(fault === 'missing active device' ? 'No active device' : 'offline'));
+      const pickerCreate = vi.spyOn(context.feishu.client.im.message, 'create').mockResolvedValue({ code: 0, data: { message_id: 'picker' } });
       await text(context, '/device list');
-      expect(JSON.stringify(context.feishu.sendTaskNotificationCard.mock.calls.at(-1))).toContain('B');
+      expect(JSON.stringify(pickerCreate.mock.calls.at(-1))).toContain('Device settings');
       await text(context, '/device 2');
       expect(context.feishu.replyToMessage).toHaveBeenLastCalledWith(expect.any(String), expect.stringContaining('Switched to device: **B**'));
       await text(context, 'continue on B');
@@ -725,12 +729,26 @@ describe('Router durable selected-thread integration', () => {
     expect(commands(currentSocket).map(command => command.threadId)).toEqual(['target', 'default-id']);
   });
 
+  it.each(['offline', 'stopping', 'saturated'])('rejects %s source switches before reserving any intent', async mode => {
+    const context = await createRouter();
+    await context.bindings.bindUser('user-a', 'device-a', 'A');
+    await select(context, 'old-card', 'device-a', 'target');
+    if (mode !== 'offline') await startLegacy(context.server);
+    if (mode === 'stopping') (context.server as any).stopping = true;
+    if (mode === 'saturated') vi.spyOn(context.server as any, 'canRequestInventory').mockReturnValue(false);
+    const selections = (context.server as any).selections;
+    const fence = selections.beginIntent('user-a', 'device-a');
+    const reserve = vi.spyOn(selections, 'reserveIntent');
+    await expect(context.feishu.onCardSwitchThread('user-a', 'old-card', 'target')).rejects.toThrow(mode === 'offline' ? 'offline' : 'busy');
+    expect(reserve).not.toHaveBeenCalled(); expect(selections.isCurrent(fence)).toBe(true);
+  });
+
   it('rejects missing targets, malformed inventories, unknown cards, wrong users and offline devices after recreation', async () => {
     const first = await createRouter();
     await first.bindings.bindUser('user-a', 'device-a', 'A');
     await select(first, 'old-card', 'device-a', 'target');
     const restored = await createRouter();
-    await expect(restored.feishu.onCardSwitchThread('user-a', 'old-card', 'target', 'Target')).rejects.toThrow('Could not verify');
+    await expect(restored.feishu.onCardSwitchThread('user-a', 'old-card', 'target', 'Target')).rejects.toThrow('offline');
     const socket = await startLegacy(restored.server);
     await expect(restored.feishu.onCardSwitchThread('user-b', 'old-card', 'target', 'Target')).rejects.toThrow('expired');
     await expect(restored.feishu.onCardSwitchThread('user-a', 'lost-pre-upgrade-card', 'target', 'Target')).rejects.toThrow('expired');
@@ -1235,9 +1253,9 @@ describe('Router durable selected-thread integration', () => {
     const context = await createRouter();
     await context.bindings.bindUser('user-a', 'device-a', 'Laptop');
     await context.bindings.bindUser('user-b', 'device-b', 'Other owner');
-    for (const command of ['/thread', '/thread list', '/device', '/device list']) await text(context, command);
-    expect(context.feishu.sendTaskNotificationCard).toHaveBeenCalledTimes(4);
-    expect(JSON.stringify(context.feishu.sendTaskNotificationCard.mock.calls)).toContain('offline');
+    for (const command of ['/thread', '/thread list']) await text(context, command);
+    expect(context.feishu.sendTaskNotificationCard).toHaveBeenCalledTimes(2);
+    expect(JSON.stringify(context.feishu.sendTaskNotificationCard.mock.calls)).toContain('Offline devices (1)');
     const result = await context.feishu.handleCardAction({ operator: { open_id: 'user-b' }, context: { open_message_id: 'forwarded' },
       action: { value: { action: 'thread_manager_open', deviceId: 'device-a' } } });
     expect(result.toast.type).toBe('info');

@@ -14,10 +14,11 @@ interface Target { epoch: string; boundAt: number }
 interface Offer { deviceId?: string; page?: number }
 interface Card {
   token: string; owner: string; id?: string; expires: number; revision: number; page: number;
-  targets: Map<string, Target>; offers: Map<string, Offer>; busy?: Promise<string>;
+  selectionRevision: number; targets: Map<string, Target>; offers: Map<string, Offer>; busy?: Promise<string>;
 }
 export interface DevicePickerDependencies {
   bindings: BindingManager;
+  label?(owner: string, deviceId: string): string | undefined;
   connection(deviceId: string): unknown | undefined;
   create(owner: string, elements: any[]): Promise<string | null>;
   patch(cardId: string, elements: any[]): Promise<boolean>;
@@ -36,7 +37,7 @@ export function devicePickerLabel(device: DeviceBinding): string {
   return `${name && !['Device', 'Unknown Device'].includes(name) ? name : 'Device'} · ${suffix}`;
 }
 
-/** Ephemeral, owner/card/revision-bound picker. Main's selection and epoch semantics stay intact. */
+/** Ephemeral picker with separate selection and ownership authority. */
 export class DevicePicker {
   private readonly cards = new Map<string, Card>();
   private readonly operations = new Set<Promise<unknown>>();
@@ -63,7 +64,7 @@ export class DevicePicker {
       { epoch: this.deps.bindings.getCardThreadEpoch(owner, device.deviceId), boundAt: device.boundAt }]));
   }
   private valid(card: Card, binding: UserBinding | null): boolean {
-    return this.live(card) && (binding?.devices.length ?? 0) === card.targets.size
+    return this.live(card) && card.selectionRevision === this.deps.bindings.getSelectionRevision(card.owner) && (binding?.devices.length ?? 0) === card.targets.size
       && (binding?.devices ?? []).every(device => {
         const target = card.targets.get(device.deviceId);
         return target && target.boundAt === device.boundAt && !!target.epoch
@@ -83,7 +84,7 @@ export class DevicePicker {
       const binding = await this.deps.bindings.getUserBinding(owner);
       if (this.stopped) return false;
       card = { owner, token: randomUUID(), expires: Date.now() + TTL, revision: 0, page: 0,
-        targets: this.snapshot(owner, binding), offers: new Map() };
+        selectionRevision: this.deps.bindings.getSelectionRevision(owner), targets: this.snapshot(owner, binding), offers: new Map() };
       this.cards.set(card.token, card); this.prune();
       const id = await this.deps.create(owner, this.render(card, binding));
       if (typeof id !== 'string' || !id.trim()) throw new Error('Device card delivery could not be confirmed.');
@@ -101,15 +102,18 @@ export class DevicePicker {
     return { tag: 'button', text: { tag: 'plain_text', content: label }, type: primary ? 'primary' : 'default', disabled,
       behaviors: [{ type: 'callback', value: { action: 'device_picker', id: card.token, rev: card.revision, op } }] };
   }
+  private label(owner: string, device: DeviceBinding): string {
+    return this.deps.label?.(owner, device.deviceId) ?? devicePickerLabel(device);
+  }
   private render(card: Card, binding: UserBinding | null): any[] {
     card.offers.clear();
     const devices = binding?.devices ?? [], active = devices.find(device => device.deviceId === binding?.activeDeviceId);
     const pages = Math.max(1, Math.ceil(devices.length / PAGE_SIZE)); card.page = Math.min(card.page, pages - 1);
-    const elements: any[] = [markdown(`**Current device:** ${active ? escape(devicePickerLabel(active)) : 'None'}\nChoose where future messages are sent. Status is a snapshot; Refresh checks again.`), { tag: 'hr' }];
+    const elements: any[] = [markdown(`**Current device:** ${active ? escape(this.label(card.owner, active)) : 'None'}\nChoose where future messages are sent. Status is a snapshot; Refresh checks again.`), { tag: 'hr' }];
     if (!devices.length) elements.push(markdown('No devices bound. Send /bind <binding-code> to add a device.'));
     for (const device of devices.slice(card.page * PAGE_SIZE, (card.page + 1) * PAGE_SIZE)) {
       const selected = device.deviceId === binding?.activeDeviceId, online = !!this.deps.connection(device.deviceId);
-      elements.push(markdown(`**${selected ? '✓ ' : ''}${escape(devicePickerLabel(device))}**\n${online ? 'Online' : 'Offline · Connect the CLI before switching here.'}${selected ? ' · Selected' : ''}\nID: ${escape(plain(device.deviceId, 512))}${device.deviceId.length > 512 ? ' (truncated)' : ''}`),
+      elements.push(markdown(`**${selected ? '✓ ' : ''}${escape(this.label(card.owner, device))}**\n${online ? 'Online' : 'Offline · Connect the CLI before switching here.'}${selected ? ' · Selected' : ''}\nID: ${escape(plain(device.deviceId, 512))}${device.deviceId.length > 512 ? ' (truncated)' : ''}`),
         { tag: 'column_set', flex_mode: 'none', background_style: 'default', columns: [
           { tag: 'column', width: 'weighted', weight: 1, elements: [this.button(card, selected ? 'Selected' : 'Switch', { deviceId: device.deviceId }, selected || !online, selected)] },
         ] });
@@ -156,7 +160,8 @@ export class DevicePicker {
         const result = await this.deps.bindings.switchActiveDevice(card.owner, id, target.epoch,
           () => { admitted = true; this.deps.beginSwitch(card.owner, id); }, {
             current,
-            committed: epochs => {
+            committed: (epochs, selectionRevision) => {
+              card.selectionRevision = selectionRevision;
               saved = true;
               for (const [deviceId, snapshot] of card.targets) {
                 const epoch = epochs.get(deviceId);
@@ -167,7 +172,7 @@ export class DevicePicker {
         if (!result) throw new Error(EXPIRED);
         await this.deps.switched(card.owner, old, id);
         binding = await this.read(card);
-        label = devicePickerLabel(binding!.devices.find(device => device.deviceId === id)!);
+        label = this.label(card.owner, binding!.devices.find(device => device.deviceId === id)!);
       } else card.page = offer.page!;
       binding = await this.read(card);
       patchStarted = true;

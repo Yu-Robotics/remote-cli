@@ -1,3 +1,4 @@
+import { UnifiedThreadManager } from '../src/binding/UnifiedThreadManager';
 import { scheduledResultIntro } from '../src/utils/ScheduledResultCard';
 import { describe, it, expect, beforeEach, vi, afterEach } from 'vitest';
 import { FeishuLongConnHandler } from '../src/feishu/FeishuLongConnHandler';
@@ -186,6 +187,8 @@ describe('FeishuLongConnHandler', () => {
       unbindUser: vi.fn(),
       getUserDevices: vi.fn().mockResolvedValue([]),
       getCardThreadEpoch: vi.fn().mockReturnValue('binding'),
+      getSelectionRevision: vi.fn().mockReturnValue(0),
+      getThreadSelection: vi.fn().mockReturnValue({ status: 'none' }),
       switchActiveDevice: vi.fn(),
       getActiveDevice: vi.fn(),
       unbindDevice: vi.fn(),
@@ -235,7 +238,7 @@ describe('FeishuLongConnHandler', () => {
     handler = new FeishuLongConnHandler({
       appId: 'test_app_id',
       appSecret: 'test_app_secret',
-      store: { mayForwardUnclaimedHumanMessage: () => true, getCardThread: (id: string) => id === 'card-1' ? queueRoute : undefined } as any
+      store: { getUserBinding: () => ({ activeDeviceId: 'other-device' }), mayForwardUnclaimedHumanMessage: () => true, getCardThread: (id: string) => id === 'card-1' ? queueRoute : undefined } as any
     });
 
     handler.setConnectionHub(mockConnectionHub);
@@ -404,8 +407,7 @@ describe('FeishuLongConnHandler', () => {
     const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'manager-card-budget-')));
     const inline = new InlineFileCards(path.join(root, 'journal'), { owns: async () => true, rows: () => [], patch: async () => {} });
     handler.inlineFiles = inline;
-    handler.threadManager = { recent: () => ['one', 'two'].map(token => ({ tag: 'button', text: { tag: 'plain_text', content: token },
-      behaviors: [{ type: 'callback', value: { action: 'thread_remote', token } }] })) } as any;
+    handler.threadManager = { responseControls: (_owner: string, _device: string, source: () => any[]) => ({ token: 'adaptive', elements: [...source(), { tag: 'button', text: { tag: 'plain_text', content: 'All devices & threads' }, behaviors: [{ type: 'callback', value: { action: 'thread_manager_open' } }] }] }), bindResponse: vi.fn() } as any;
     let number = 0;
     const delivered = new Map<string, any[]>();
     mockClient.im.message.create.mockImplementation(async ({ data }) => {
@@ -429,6 +431,314 @@ describe('FeishuLongConnHandler', () => {
       expect(wire).toContain('assistant_threads'); expect(wire).not.toContain('✓');
       for (let i = 0; i < 130; i++) expect(pages.flat().filter(e => e.content === `Body ${i}`)).toHaveLength(1);
     } finally { await inline.destroy(); await fs.rm(root, { recursive: true, force: true }); }
+  });
+
+  // Exercise the real adaptive controller and delivery path; only external transports/storage are synthetic.
+  function adaptiveFixture(online = 3) {
+    const devices = Array.from({ length: online + 1 }, (_, i) => ({ deviceId: `device-${i}`, deviceName: `Computer ${i}`, boundAt: 1 }));
+    const lifetime = (deviceId: string) => ({ openId: 'owner', deviceId, epoch: 'binding', boundAt: 1 });
+    const threads = Array.from({ length: 10 }, (_, i) => ({ id: `thread-${i}`, name: i ? `Project ${i}` : 'default', status: 'idle' as const }));
+    const binding = { activeDeviceId: 'device-0', devices };
+    const store = { getUserBinding: () => binding, getBindingLifetime: (_: string, id: string) => lifetime(id),
+      getCardThread: () => ({ ...lifetime('device-0'), threadId: 'thread-0', expiresAt: Date.now() + 60000 }) };
+    (handler as any).store = store;
+    handler.deviceLabel = (_owner, device) => device;
+    mockBindingManager.getThreadSelection.mockReturnValue({ status: 'none' });
+    const notify = vi.fn(async () => {});
+    const manager = new UnifiedThreadManager({ store, bindings: mockBindingManager,
+      selections: { observeCatalog: async () => {} }, display: { label: (_: string, id: string) => id, get: () => undefined, available: false },
+      catalog: { available: true, view: () => ({ state: 'complete', stale: false, threads }), begin: () => undefined },
+      hub: { getRegisteredConnection: (id: string) => devices.slice(0, online).some(d => d.deviceId === id) ? { deviceId: id } : undefined,
+        isBoundConnectionCurrent: () => true, sendToDevice: async () => false }, notify,
+      create: async () => 'manager-card', patch: (card, elements) => handler.updateApprovalCard(card, elements),
+    } as any);
+    handler.threadManager = manager;
+    mockClient.im.message.patch.mockResolvedValue({ code: 0 });
+    let sequence = 0;
+    mockClient.im.message.create.mockImplementation(async () => ({ code: 0, data: { message_id: `continued-${++sequence}` } }));
+    const offer = (op: string) => {
+      const card: any = [...(manager as any).responses.values(), ...(manager as any).cards.values()].at(-1);
+      const [id] = [...card.offers].find(([, item]: any) => item.op === op)! as any;
+      return { operator: { open_id: 'owner' }, context: { open_message_id: card.cardId },
+        action: { value: { action: 'thread_manager', token: card.token, op: id } } };
+    };
+    return { manager, threads, notify, binding, offer };
+  }
+
+  it.each([165, 168, 169, 177, 180])('keeps %i-node delivered adaptive cards usable at the actual boundary', async nodes => {
+    const { manager, threads, notify } = adaptiveFixture(1);
+    try {
+      // Measure the actual decorated/control footprint, then place the body exactly at the boundary.
+      expect(await handler.finalizeStreamingMessage('measure', [], undefined, 'owner', undefined, 'default', threads, 'thread-0')).toBe(true);
+      const first = JSON.parse(mockClient.im.message.patch.mock.calls.at(-1)[0].data.content).body.elements;
+      const overhead = (handler as any).countTaggedNodes(first, true);
+      mockClient.im.message.patch.mockClear();
+      const body = Array.from({ length: nodes - overhead }, (_, i) => ({ tag: 'markdown', content: `Boundary ${i}` }));
+      expect(await handler.finalizeStreamingMessage('boundary', body, undefined, 'owner', undefined, 'default', threads, 'thread-0')).toBe(true);
+      expect(mockClient.im.message.patch).toHaveBeenCalledOnce();
+      const delivered = JSON.parse(mockClient.im.message.patch.mock.calls[0][0].data.content).body.elements;
+      expect((handler as any).countTaggedNodes(delivered, true)).toBe(nodes);
+      expect(manager.hasResponse('boundary')).toBe(true);
+      await manager.refreshResponse('boundary');
+      expect(manager.hasResponse('boundary')).toBe(true); expect(notify).not.toHaveBeenCalled();
+      const updated = JSON.parse(mockClient.im.message.patch.mock.calls.at(-1)[0].data.content).body.elements;
+      expect((handler as any).countTaggedNodes(updated, true)).toBeLessThanOrEqual(180);
+      expect(JSON.stringify(updated)).toContain('assistant_threads');
+    } finally { await manager.stop(); }
+  });
+
+  it.each([165, 168, 169, 177, 180])('splits a %i-node base before inline files and recalibrates its last adaptive card', async nodes => {
+    const { manager, threads, notify } = adaptiveFixture(1);
+    const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'adaptive-file-boundary-')));
+    const delivered = new Map<string, string>();
+    const patch = async ({ path: target, data }: any) => { delivered.set(target.message_id, data.content); return { code: 0 }; };
+    const inline = new InlineFileCards(path.join(root, 'journal'), { owns: async () => true,
+      rows: identity => [{ ...identity, id: 'file', name: 'result.txt', generation: 1, status: 'ready', op: 'get' as const, size: 1, expiresAt: Date.now() + 60000 }],
+      patch: async (cardId, content) => { await patch({ path: { message_id: cardId }, data: { content } }); } });
+    try {
+      await handler.finalizeStreamingMessage('measure-file', [], undefined, 'owner', undefined, 'default', threads, 'thread-0');
+      const overhead = (handler as any).countTaggedNodes(JSON.parse(mockClient.im.message.patch.mock.calls.at(-1)[0].data.content).body.elements, true);
+      handler.inlineFiles = inline;
+      await inline.admit({ rootId: 'file-boundary', messageId: 'request', openId: 'owner', deviceId: 'device-0', epoch: 'binding', threadId: 'thread-0' });
+      mockClient.im.message.patch.mockImplementation(patch);
+      mockClient.im.message.create.mockImplementation(async ({ data }) => { delivered.set('file-last', data.content); return { code: 0, data: { message_id: 'file-last' } }; });
+      const body = Array.from({ length: nodes - overhead }, (_, i) => ({ tag: 'markdown', content: `File boundary ${i}` }));
+      expect(await handler.finalizeStreamingMessage('file-boundary', body, undefined, 'owner', undefined, 'default', threads, 'thread-0')).toBe(true);
+      expect(delivered.size).toBe(2); expect(manager.hasResponse('file-last')).toBe(true);
+      await manager.refreshResponse('file-last');
+      expect(manager.hasResponse('file-last')).toBe(true); expect(notify).not.toHaveBeenCalled();
+      for (const content of delivered.values()) {
+        const elements = JSON.parse(content).body.elements;
+        expect((handler as any).countTaggedNodes(elements, true)).toBeLessThanOrEqual(180);
+        expect((handler as any).countTaggedNodes(elements.filter(e => e.element_id !== 'output_files_inline'), true)).toBeLessThanOrEqual(140);
+      }
+      const last = delivered.get('file-last')!;
+      expect(last).toContain('assistant_threads'); expect(last).toContain('output_files_inline'); expect(last).toContain('result.txt');
+      const all = [...delivered.values()].flatMap(content => JSON.parse(content).body.elements);
+      for (const element of body) expect(all.filter(e => e.content === element.content)).toHaveLength(1);
+    } finally { await manager.stop(); await inline.destroy(); await fs.rm(root, { recursive: true, force: true }); }
+  });
+
+  it.each(['pending', 'cleared', 'failed'])('preserves worker %s status and attribution through real adaptive patches', async status => {
+    const { manager, threads } = adaptiveFixture();
+    const send = vi.fn(async () => true);
+    const cards = new WorkerContextCards({ ownsDevice: async () => true, available: () => true, send,
+      deviceLabel: () => 'Source workstation', refresh: (card, root) => handler.refreshWorkerContextCard(card, root) });
+    handler.workerContexts = cards;
+    const id = cards.register({ openId: 'owner', deviceId: 'device-0', threadId: 'thread-0', laneId: 'lane', generation: 0 })!;
+    try {
+      expect(await handler.finalizeStreamingMessage('worker', [workerContextControl(id)], undefined, 'owner', undefined, 'default', threads, 'thread-0')).toBe(true);
+      await Promise.resolve(); expect(mockClient.im.message.patch).toHaveBeenCalledOnce();
+      await cards.click('owner', id, 'worker');
+      if (status !== 'pending') await cards.resolve('device-0', { messageId: send.mock.calls[0][1].messageId,
+        success: status === 'cleared', error: 'The Worker context has changed. Use the latest Worker card.' });
+      await manager.refreshResponse('worker');
+      const content = mockClient.im.message.patch.mock.calls.at(-1)[0].data.content;
+      expect(content).toContain('Source workstation');
+      expect(content).toContain(status === 'pending' ? 'Clearing context...' : status === 'cleared' ? 'Context cleared' : 'The Worker context has changed. Use the latest Worker card.');
+      if (status === 'pending') await cards.resolve('device-0', { messageId: send.mock.calls[0][1].messageId, success: true });
+    } finally { await manager.stop(); }
+  });
+
+  it.each(['expand', 'offline', 'refresh', 'detail'].flatMap(op => [false, true].map(failed => ({ op, failed })) ))(
+    'delivers one eventual handler outcome for slow $op (failed: $failed)', async ({ op, failed }) => {
+      const { manager, threads, notify, binding, offer } = adaptiveFixture();
+      try {
+        if (op === 'detail') { await manager.open('owner'); await vi.waitFor(() => expect(mockClient.im.message.patch).toHaveBeenCalled()); }
+        else await handler.finalizeStreamingMessage('navigation', [], undefined, 'owner', undefined, 'default', threads, 'thread-0');
+        // Refresh is offered on an expanded remote group.
+        if (op === 'refresh') await handler.handleCardAction(offer('expand'));
+        await Promise.resolve();
+        let settle!: () => void;
+        mockClient.im.message.patch.mockImplementationOnce(() => new Promise((resolve, reject) => {
+          settle = () => failed ? reject(new Error('Synthetic navigation failure')) : resolve({ code: 0 });
+        }));
+        const event = offer(op), before = JSON.stringify(binding);
+        vi.useFakeTimers();
+        const result = handler.handleCardAction(event);
+        await vi.advanceTimersByTimeAsync(1100);
+        expect((await result).toast.content).toContain('pending');
+        settle();
+        await vi.waitFor(() => expect(notify).toHaveBeenCalledOnce());
+        expect(notify.mock.calls[0][1]).toContain(failed ? 'Synthetic navigation failure' : 'refreshed');
+        expect(JSON.stringify(binding)).toBe(before);
+      } finally { vi.useRealTimers(); await manager.stop(); }
+    });
+
+  it('coalesces duplicate slow New callbacks through the actual handler and emits one outcome', async () => {
+    const { manager, threads, notify, offer } = adaptiveFixture(2);
+    const command = vi.fn();
+    (manager as any).deps.command = command;
+    (manager as any).deps.selections = { beginIntent: () => ({}), isCurrent: () => true };
+    vi.spyOn(manager, 'inventory').mockResolvedValue(threads.slice(0, 2));
+    let release!: () => void;
+    command.mockImplementation(() => new Promise<void>(resolve => { release = resolve; }));
+    try {
+      await handler.finalizeStreamingMessage('duplicate', [], undefined, 'owner', undefined, 'default', threads, 'thread-0');
+      await manager.refreshResponse('duplicate');
+      const event = offer('new');
+      vi.useFakeTimers();
+      const first = handler.handleCardAction(event), second = handler.handleCardAction(event);
+      await vi.advanceTimersByTimeAsync(1100);
+      expect((await first).toast.content).toContain('pending'); expect((await second).toast.content).toContain('pending');
+      expect(command).toHaveBeenCalledOnce();
+      release(); await vi.waitFor(() => expect(notify).toHaveBeenCalledOnce());
+      expect(notify.mock.calls[0][1]).toContain('Creating a thread on device-1');
+    } finally { vi.useRealTimers(); await manager.stop(); }
+  });
+
+  it.each(['/thread', '/THREAD LIST', ' /Thread   List '])('reports create failure for the top-level %s manager entry', async command => {
+    const { manager } = adaptiveFixture();
+    (manager as any).deps.create = async () => null;
+    const reply = vi.spyOn(handler as any, 'replyToMessage').mockResolvedValue(undefined);
+    try {
+      await (handler as any).handleCommand('owner', 'request', command, undefined, undefined, undefined, true);
+      expect(reply).toHaveBeenCalledWith('request', 'Could not open thread controls. Retry /thread.');
+      expect(mockConnectionHub.sendToDevice).not.toHaveBeenCalled();
+    } finally { await manager.stop(); }
+  });
+
+  it.each(['Unknown device selector. Reopen /thread.', 'Device aliases require 1–48 plain characters.', 'Alias was not saved. Reopen /thread.'])(
+    'preserves actionable alias failure: %s', async message => {
+      mockBindingManager.getUserBinding.mockResolvedValue({ activeDeviceId: 'device', devices: [] });
+      handler.onAliasCommand = vi.fn(async () => { throw new Error(message); });
+      const reply = vi.spyOn(handler as any, 'replyToMessage').mockResolvedValue(undefined);
+      await (handler as any).handleCommand('owner', 'alias-request', '/device alias stable-selector Desk', undefined, undefined, undefined, true);
+      expect(reply).toHaveBeenCalledWith('alias-request', message);
+    });
+
+  it('distinguishes alias clearing and malformed alias syntax from a generic device error', async () => {
+    mockBindingManager.getUserBinding.mockResolvedValue({ activeDeviceId: 'device', devices: [] });
+    handler.onAliasCommand = vi.fn(async () => {});
+    const reply = vi.spyOn(handler as any, 'replyToMessage').mockResolvedValue(undefined);
+    await (handler as any).handleCommand('owner', 'alias-request', '/device alias-clear stable-selector', undefined, undefined, undefined, true);
+    expect(handler.onAliasCommand).toHaveBeenCalledWith('owner', 'stable-selector', null);
+    expect(reply).toHaveBeenLastCalledWith('alias-request', 'Device alias cleared.');
+    await (handler as any).handleCommand('owner', 'alias-request', '/device alias', undefined, undefined, undefined, true);
+    expect(reply).toHaveBeenLastCalledWith('alias-request', expect.stringContaining('Use /device alias'));
+    await (handler as any).handleCommand('owner', 'alias-request', '/device alias stable-selector bad\u202elabel', undefined, undefined, undefined, true);
+    expect(reply).toHaveBeenLastCalledWith('alias-request', expect.stringContaining('control or direction'));
+  });
+
+  it.each(['table', 'markdown', 'unknown'])('retains adaptive delivery diagnostics and %s fallback semantics', async mode => {
+    const { manager, threads } = adaptiveFixture();
+    try {
+      await handler.finalizeStreamingMessage('fallback', [{ tag: 'markdown', content: '**Result**' }], undefined, 'owner', undefined, 'default', threads, 'thread-0');
+      const deliver = vi.spyOn((handler as any).cardDiagnostics, 'deliver');
+      if (mode === 'unknown') mockClient.im.message.patch.mockResolvedValueOnce({});
+      else mockClient.im.message.patch.mockRejectedValueOnce({ response: { data: { code: 230099,
+        msg: mode === 'table' ? 'Failed to create card content, ext=ErrCode: 11310; ErrMsg: card table number over limit; ErrorValue: table;'
+          : 'Failed to create card content, ext=ErrCode: 11311; ErrPath: ROOT -> body -> elements -> [7](tag: markdown); ErrMsg: markdown content parse error; ErrorValue: markdown;' } } });
+      mockClient.im.message.patch.mockClear();
+      if (mode === 'unknown') {
+        await expect(manager.refreshResponse('fallback')).rejects.toThrow('not confirmed');
+        expect(manager.hasResponse('fallback')).toBe(false);
+      } else {
+        await manager.refreshResponse('fallback');
+        expect(mockClient.im.message.patch).toHaveBeenCalledTimes(2);
+        expect(manager.hasResponse('fallback')).toBe(true);
+        expect(mockClient.im.message.patch.mock.calls.at(-1)[0].data.content).toContain('Result');
+      }
+      expect(deliver).toHaveBeenCalledWith(expect.objectContaining({ operation: 'controls' }), expect.any(String), expect.any(Function));
+    } finally { await manager.stop(); }
+  });
+
+  it.each([-1, 0, 1])('packs complete multibyte UTF-8 bodies at limit %+i without losing text', delta => {
+    const content = '\u4e2d\u{1f680}';
+    const markdown = { tag: 'markdown', content: '' };
+    const overhead = Buffer.byteLength(JSON.stringify({ schema: '2.0', body: { elements: [markdown] } }));
+    const available = 2900000 + delta - overhead;
+    markdown.content = content.repeat(Math.floor(available / Buffer.byteLength(content))) + 'x'.repeat(available % Buffer.byteLength(content));
+    const chunks = (handler as any).splitElementsIntoChunks([markdown]);
+    expect(chunks.length).toBe(delta <= 0 ? 1 : 2);
+    const output = chunks.flat().filter((e: any) => !e.content.includes('Continued')).map((e: any) => e.content).join('');
+    expect(output === markdown.content).toBe(true);
+    for (const elements of chunks) expect(Buffer.byteLength(JSON.stringify({ schema: '2.0', body: { elements } }))).toBeLessThanOrEqual(2900000);
+  });
+
+  it('delivers oversized individual multibyte Markdown with repeated source headers and intact trailing controls', async () => {
+    mockClient.im.message.patch.mockResolvedValue({ code: 0 });
+    mockClient.im.message.create.mockResolvedValue({ code: 0, data: { message_id: 'continued' } });
+    const content = '\u4e2d\u{1f680}'.repeat(450000);
+    const header = [{ tag: 'markdown', content: 'Source / Project' }];
+    const controls = [{ tag: 'hr', element_id: 'assistant_threads' }, { tag: 'markdown', content: 'Source controls' }];
+    expect(await (handler as any)._updateStreamingMessage('large', [...header, { tag: 'markdown', content }, ...controls], 'owner', header, controls, true)).toBe(true);
+    const payloads = [...mockClient.im.message.patch.mock.calls, ...mockClient.im.message.create.mock.calls].map(([request]) => request.data.content);
+    expect(payloads).toHaveLength(2);
+    for (const payload of payloads) { expect(Buffer.byteLength(payload)).toBeLessThanOrEqual(2900000); expect(payload).toContain('Source / Project'); }
+    const elements = payloads.flatMap(payload => JSON.parse(payload).body.elements);
+    expect(elements.filter(e => e.content && !e.content.includes('Continued') && e.content !== 'Source / Project' && e.content !== 'Source controls').map(e => e.content).join('') === content).toBe(true);
+    expect(elements.filter(e => e.element_id === 'assistant_threads')).toHaveLength(1);
+    expect(JSON.parse(payloads.at(-1)!).body.elements.slice(-2)).toEqual(controls);
+  });
+
+  it.each([1, 2, 3, 7])('budgets actual adaptive controls for %i devices with ten threads and long file-bearing output', async count => {
+    const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'adaptive-output-')));
+    const inline = new InlineFileCards(path.join(root, 'journal'), { owns: async () => true,
+      rows: identity => Array.from({ length: 16 }, (_, i) => ({ ...identity, id: `file-${i}`, name: `result-${i}.txt`,
+        generation: 1, status: 'ready', op: 'get' as const, size: 1024, expiresAt: Date.now() + 60000 })),
+      patch: async (cardId, content) => { await mockClient.im.message.patch({ path: { message_id: cardId }, data: { content } }); } });
+    handler.inlineFiles = inline;
+    const devices = Array.from({ length: count }, (_, i) => ({ deviceId: `device-${i}`, deviceName: `Computer ${i}`, boundAt: 1 }));
+    const lifetime = (deviceId: string) => ({ openId: 'owner', deviceId, epoch: 'binding', boundAt: 1 });
+    const threads = (deviceId: string) => Array.from({ length: 10 }, (_, i) => ({ id: `${deviceId}-${i}`, name: i ? `${deviceId} project ${i}` : 'default', status: 'idle' as const }));
+    const binding = { activeDeviceId: 'device-0', devices };
+    const state = { getUserBinding: () => binding, getBindingLifetime: (_: string, id: string) => lifetime(id),
+      getCardThread: () => ({ ...lifetime('device-0'), threadId: 'device-0-0', expiresAt: Date.now() + 60000 }) };
+    (handler as any).store = state;
+    mockBindingManager.getActiveDevice.mockResolvedValue(devices[0]);
+    mockBindingManager.getThreadSelection.mockReturnValue({ status: 'none' });
+    handler.deviceLabel = (_owner, device) => device;
+    const manager = new UnifiedThreadManager({ store: state, bindings: mockBindingManager,
+      selections: { observeCatalog: async () => {} },
+      display: { label: (_: string, id: string) => id, get: () => undefined, available: false },
+      catalog: { available: true, view: (_: string, id: string) => ({ state: 'complete', stale: false, threads: threads(id) }),
+        begin: () => undefined },
+      hub: { getRegisteredConnection: (id: string) => ({ deviceId: id }), isBoundConnectionCurrent: () => true,
+        sendToDevice: async () => false },
+      notify: async () => {}, create: async () => 'manager', patch: async () => {},
+    } as any);
+    handler.threadManager = manager;
+    let number = 0; const delivered = new Map<string, any[]>();
+    mockClient.im.message.create.mockImplementation(async ({ data }) => {
+      const id = `output-${++number}`; delivered.set(id, JSON.parse(data.content).body.elements);
+      return { code: 0, data: { message_id: id } };
+    });
+    mockClient.im.message.patch.mockImplementation(async ({ path: target, data }) => {
+      delivered.set(target.message_id, JSON.parse(data.content).body.elements); return { code: 0 };
+    });
+    try {
+      const card = await handler.sendStreamingStart('owner', 'Working', undefined, undefined, 'request', undefined, 'device-0');
+      await inline.admit({ rootId: card!, messageId: 'request', openId: 'owner', deviceId: 'device-0', epoch: 'binding', threadId: 'device-0-0' });
+      const body = Array.from({ length: 130 }, (_, i) => ({ tag: 'markdown', content: `Result ${i}: ` + 'x'.repeat(1200) }));
+      expect(await handler.finalizeStreamingMessage(card!, body, undefined, 'owner', undefined, 'default', threads('device-0'), 'device-0-0')).toBe(true);
+      await vi.waitFor(() => expect(mockClient.im.message.patch).toHaveBeenCalled());
+      for (const elements of delivered.values()) {
+        expect((handler as any).countTaggedNodes(elements.filter(e => e.element_id !== 'output_files_inline'), true)).toBeLessThanOrEqual(140);
+        expect((handler as any).countTaggedNodes(elements, true)).toBeLessThanOrEqual(180);
+        expect(Buffer.byteLength(JSON.stringify(elements))).toBeLessThan(2800000);
+      }
+      const payload = JSON.stringify([...delivered.values()]);
+      expect(payload).toContain('assistant_threads'); expect(payload).toContain('thread_manager_open');
+      // Tight output defers remote detail, but never removes access to it or any result paragraph.
+      for (const item of body) expect([...delivered.values()].flat().filter(e => e.content === item.content)).toHaveLength(1);
+      const fileCard = [...delivered].find(([, elements]) => elements.some(e => e.element_id === 'output_files_inline'))!;
+      expect(fileCard).toBeDefined();
+      await manager.refreshResponse(fileCard[0]);
+      expect(manager.hasResponse(fileCard[0])).toBe(true);
+      const seen = new Set<string>();
+      for (let page = 0; page < 16; page++) {
+        const elements = delivered.get(fileCard[0])!;
+        expect((handler as any).countTaggedNodes(elements, true)).toBeLessThanOrEqual(180);
+        const panel = elements.find(e => e.element_id === 'output_files_inline');
+        for (const row of panel.elements) if (row.behaviors?.[0]?.value.action === 'output_file') seen.add(row.behaviors[0].value.id);
+        const next = panel.elements.find((e: any) => e.text?.content === 'Next');
+        if (!next) break;
+        await inline.page('owner', fileCard[0], next.behaviors[0].value);
+      }
+      expect(seen.size).toBe(16);
+      expect(state.getUserBinding()).toEqual(binding);
+    } finally { await manager.stop(); await inline.destroy(); await fs.rm(root, { recursive: true, force: true }); }
   });
 
   it('escapes thread and directory markup and keeps immutable device labels on patches', async () => {

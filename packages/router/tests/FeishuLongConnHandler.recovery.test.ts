@@ -152,7 +152,7 @@ describe('Feishu recovery after a device switch', () => {
     ]);
   });
 
-  it('recovers an undelivered approval by text after its task-card route expires on switch', async () => {
+  it('recovers an undelivered approval on its original task-card route after switching devices', async () => {
     const f = await fixture();
     await f.text('Review draft');
     const taskId = f.send.mock.lastCall![1].messageId;
@@ -166,8 +166,9 @@ describe('Feishu recovery after a device switch', () => {
       await f.switchDevice();
       const before = f.send.mock.calls.length;
       await f.text('no allow-1', taskCard);
-      expect(f.send).toHaveBeenCalledTimes(before);
-      expect(f.sdk.reply.mock.lastCall![0].data.content).toMatch(/thread link has expired.*resend/i);
+      expect(f.send).toHaveBeenCalledTimes(before + 1);
+      expect(f.send).toHaveBeenLastCalledWith('original', expect.objectContaining({ threadId: 'first-thread', content: 'no allow-1' }));
+      expect(f.store.getUserBinding('owner')?.activeDeviceId).toBe('second');
       await f.text('/device 1');
       await f.text('no allow-1');
       expect(f.send).toHaveBeenLastCalledWith('original', expect.objectContaining({ type: 'command', threadId: 'first-thread', content: 'no allow-1' }));

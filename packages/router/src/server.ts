@@ -534,10 +534,12 @@ export class RouterServer {
     this.feishuLongConnHandler.onCardSwitchThread = async (openId: string, cardId: string, threadId: string) => {
       if (typeof threadId !== 'string' || !threadId || threadId.length > 200) throw new Error('Invalid target thread.');
       const source = await this.requireCurrentCardDevice(cardId, openId);
+      const route = this.connectionHub.getRegisteredConnection(source.deviceId);
+      if (!route || !this.connectionHub.isBoundConnectionCurrent(route, openId, id => this.store.getUserByDeviceId(id))) throw new Error('The original device is offline.');
+      if (this.stopping || !this.canRequestInventory(openId)) throw new Error('Thread controls are busy. Retry shortly.');
       const revision = this.selections.reserveIntent(openId);
       const fence = { ...this.selections.intent(openId, source.deviceId, revision), epoch: source.epoch };
       if (!this.selections.isCurrent(fence)) throw new Error('This selection was superseded. Use a fresh thread card.');
-      if (this.stopping || !this.canRequestInventory(openId)) throw new Error('Thread controls are busy. Retry shortly.');
       const messageId = randomUUID();
       return new Promise<string | { notice: string }>((resolve, reject) => {
         const fail = () => {
@@ -546,7 +548,7 @@ export class RouterServer {
         };
         const timer = setTimeout(fail, 2000);
         timer.unref?.();
-        this.threadInventoryRequests.set(messageId, { openId, deviceId: source.deviceId, fence, timer, route: this.connectionHub.getRegisteredConnection(source.deviceId),
+        this.threadInventoryRequests.set(messageId, { openId, deviceId: source.deviceId, fence, timer, route,
           selection: { cardId, threadId, resolve, reject } });
         this.prepareInventoryCatalog(messageId);
         void this.connectionHub.sendToDevice(source.deviceId, { type: 'status', messageId, timestamp: Date.now() })

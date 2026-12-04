@@ -1282,6 +1282,11 @@ describe('RouterServer', () => {
   });
 
   it('should persist a card selection before resolving it', async () => {
+    const socket = {};
+    mockConnectionHub.getRegisteredConnection.mockReturnValue({ deviceId: 'device-1', socket, generation: 1, instance: 'synthetic-router' });
+    mockConnectionHub.isBoundConnectionCurrent = vi.fn().mockReturnValue(true);
+    mockConnectionHub.isRegisteredConnectionCurrent = vi.fn().mockReturnValue(true);
+    vi.spyOn((server as any).catalogs, 'begin').mockReturnValue(undefined);
     const onResolveActiveThread = mockFeishuHandler.setOnResolveActiveThread.mock.calls[0][0];
     await store.setCardThread('card-1', { threadId: 'thread-1', deviceId: 'device-1', openId: 'user-1', epoch: store.getCardThreadEpoch(), expiresAt: Date.now() + 1000 });
     const selecting = mockFeishuHandler.onCardSwitchThread('user-1', 'card-1', 'thread-1', 'Untrusted name');
@@ -1289,7 +1294,7 @@ describe('RouterServer', () => {
     const [messageId] = (server as any).threadInventoryRequests.keys();
     await (server as any).handleThreadInventoryResponse({ messageId, status: { threads: [
       { id: 'default-id', name: 'default', status: 'idle' }, { id: 'thread-1', name: 'Thread 1', status: 'idle' },
-    ] } }, 'device-1', {});
+    ] } }, 'device-1', socket);
     await selecting;
     expect(mockBindingManager.selectDeviceThread).toHaveBeenCalledWith('user-1', 'device-1', 'thread-1', expect.any(Function), expect.any(Function));
     mockBindingManager.getThreadSelection.mockReturnValue({ status: 'valid', threadId: 'thread-1' });

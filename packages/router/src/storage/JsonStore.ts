@@ -107,6 +107,10 @@ class ReplacementUncertainty extends Error {
 export class JsonStore {
   private storePath: string;
   private data: StoreData;
+  private readonly selectionRevisions = new Map<string, number>();
+
+  /** Ephemeral picker authority; ownership and persisted v1 schemas are independent. */
+  getSelectionRevision(openId: string): number { this.assertReconciled(); return this.selectionRevisions.get(openId) ?? 0; }
   private saveTimer: NodeJS.Timeout | null = null;
   private pendingSaves: PendingSave[] = [];
   private writeTail: Promise<void> = Promise.resolve();
@@ -347,14 +351,16 @@ export class JsonStore {
 
   /** Atomic device-only preference change; selected threads and ownership epochs survive. */
   async setActiveDevice(openId: string, deviceId: string, guard = () => true, onCommitAdmitted?: () => void,
-    onCommitted?: (epochs: ReadonlyMap<string, string>) => void): Promise<boolean> {
+    onCommitted?: (epochs: ReadonlyMap<string, string>, selectionRevision: number) => void): Promise<boolean> {
     let committed = false;
+    let selectionRevision = 0;
     let savedEpochs: Map<string, string> | undefined;
     await this.commitQueued(current => {
       if (!guard()) return;
       const binding = current.userBindings[openId];
       if (!binding?.devices.some(device => device.deviceId === deviceId) || current.deviceToUserMap[deviceId] !== openId) return;
       committed = true;
+      selectionRevision = this.getSelectionRevision(openId) + (binding.activeDeviceId === deviceId ? 0 : 1);
       if (onCommitted) savedEpochs = new Map(binding.devices.map(device => [device.deviceId, current.cardThreads!.generations[device.deviceId].epoch]));
       if (binding.activeDeviceId === deviceId) return;
       onCommitAdmitted?.();
@@ -362,7 +368,7 @@ export class JsonStore {
         activeDeviceId: deviceId, updatedAt: Date.now(),
         devices: binding.devices.map(device => ({ ...device, isActive: device.deviceId === deviceId })) } } };
     });
-    if (savedEpochs) onCommitted!(savedEpochs);
+    if (savedEpochs) onCommitted!(savedEpochs, selectionRevision);
     return committed;
   }
 
@@ -622,6 +628,13 @@ export class JsonStore {
         throw error;
       }
       // Publication is authoritative only after replacement and required fsyncs succeed.
+      for (const owner of new Set([...Object.keys(this.data.userBindings), ...Object.keys(draft.userBindings)])) {
+        const route = (data: StoreData) => {
+          const binding = Object.hasOwn(data.userBindings, owner) ? data.userBindings[owner] : undefined;
+          return JSON.stringify([binding?.activeDeviceId, binding?.devices.map(d => [d.deviceId, d.selectedThreadId])]);
+        };
+        if (route(this.data) !== route(draft)) this.selectionRevisions.set(owner, this.getSelectionRevision(owner) + 1);
+      }
       this.data = draft;
     });
     this.writeTail = write.catch(() => undefined);

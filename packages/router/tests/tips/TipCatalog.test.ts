@@ -197,8 +197,13 @@ describe('reviewed illustrated tip catalog', () => {
 
   it('illustrates cross-device navigation and keeps per-device observations explicit', () => {
     const svg = (id: string) => fs.readFileSync(path.join(root, 'docs/tips/svg', `${id}.svg`), 'utf8');
-    expect(svg('device-selection')).toContain('Threads &amp; device');
-    expect(svg('device-selection')).toContain('Edit alias');
+    expect(svg('device-selection')).toContain('Device settings');
+    expect(svg('device-selection')).toContain('Switch');
+    expect(svg('device-selection')).not.toContain('Edit alias');
+    expect(svg('named-project-thread')).toContain('2 online');
+    expect(svg('named-project-thread')).toContain('Workstation');
+    expect(svg('reply-in-original-thread')).toContain('3 online');
+    expect(svg('reply-in-original-thread')).toContain('Expand');
     expect(svg('reply-in-original-thread')).toContain('Reply from: Laptop / A');
     expect(svg('reply-in-original-thread')).toContain('Workstation / B');
     for (const id of ['codex-weekly-reset-notice', 'codex-banked-reset-notice']) {

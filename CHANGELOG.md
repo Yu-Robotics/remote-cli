@@ -16,9 +16,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [1.6.316] - 2026-12-05
 
 ### Added
+- Adapt response and thread-manager layouts to owned online devices: expand one or two device groups, fold other groups at three or more, and load offline devices through a separate entry. Bound remote details and probes, preserve output/file headroom, and keep explicit per-device New and navigation controls.
+- Retain the focused `/device` picker with shared alias labels. Fence stale picker authority with a separate committed selection revision, preserving immutable historical reply origins and same-card switch-back behavior.
 - Open the Router-owned device/thread manager with `/thread`, `/thread list`, or `All devices & threads`. Browse offline devices, refresh bounded inventories, select an exact remote thread atomically, and edit device aliases without changing native sessions.
-- Preserve original device/thread routes across selection changes for replies, queued messages, permissions, files, settings, schedules and worker controls. Existing authorized v1 source-card controls retain their seven-day ownership lifetime; manager and recent-route tokens expire after one hour.
+- Preserve original device/thread routes across selection changes for replies, queued messages, permissions, files, settings, schedules and worker controls. Existing authorized v1 source-card controls retain their seven-day ownership lifetime; manager and remote-device response tokens expire after one hour.
 - Label replies and proactive cards with their source device. Independently deliver scheduled results from multiple devices to the same chat, including colliding native message/occurrence IDs, without changing selection. Account reminders remain separate device observations, with receipt time and non-additive balance guidance.
+
+### Fixed
+- Preserve worker attribution, status, file controls, diagnostics and text fallback during adaptive updates. Use the delivered final chunk's node/UTF-8 budget and split oversized Markdown without losing text or source controls.
+- Deliver one eventual outcome for slow navigation or repeated mutation clicks. Distinguish saved/dispatched actions from failed card updates, retain actionable alias errors, and reject offline/busy source switches before reserving selection intent.
 
 ### Compatibility
 - Retain version-1 binding, card and output-cache schemas, unchanged schedule epochs, and admitted credentialless peers. Optional authenticated hostname enrichment and display/catalog sidecars require no re-enrollment. Old clients keep basic navigation; destructive manager deletion requires explicit-thread admission support.

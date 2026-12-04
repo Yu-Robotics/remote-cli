@@ -247,8 +247,10 @@ export class BindingManager {
     });
   }
 
+  getSelectionRevision(openId: string): number { return this.store.getSelectionRevision(openId); }
+
   async switchActiveDevice(openId: string, deviceId: string, expectedEpoch?: string, onAdmitted?: () => void,
-    admission?: { current(): boolean; committed(epochs: ReadonlyMap<string, string>): void }): Promise<boolean> {
+    admission?: { current(): boolean; committed(epochs: ReadonlyMap<string, string>, selectionRevision: number): void }): Promise<boolean> {
     return this.mutate(async () => {
       if (admission && !admission.current()) return false;
       if (expectedEpoch !== undefined && (!expectedEpoch || this.getCardThreadEpoch(openId, deviceId) !== expectedEpoch)) return false;

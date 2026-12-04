@@ -8,6 +8,7 @@ import { ThreadSelectionManager } from '../src/binding/ThreadSelectionManager';
 import { ConnectionHub } from '../src/websocket/ConnectionHub';
 import { DevicePresentationStore } from '../src/storage/DevicePresentationStore';
 import { DeviceThreadCatalogStore } from '../src/storage/DeviceThreadCatalogStore';
+import { cardNodes } from '../src/binding/AdaptiveDeviceLayout';
 import { UnifiedThreadManager } from '../src/binding/UnifiedThreadManager';
 
 const threads = [{ id: 'default-id', name: 'default', status: 'idle' as const },
@@ -46,6 +47,9 @@ describe('unified device and thread manager', () => {
         { messageId: request.messageId, status: { threads } }));
     }) };
     hub.registerConnection(id, socket as any); sockets.set(id, socket); return socket;
+  }
+  async function sourceCard() {
+    await store.setCardThread('source-card', { openId: 'owner', deviceId: 'a', threadId: 'default-id', epoch: store.getCardThreadEpoch('owner', 'a'), expiresAt: Date.now() + 7200000 });
   }
   const binding = (id = 'a') => store.getBindingLifetime('owner', id, 'card')!;
   const offered = (op: string) => {
@@ -99,10 +103,11 @@ describe('unified device and thread manager', () => {
     for (let n = 0; n < 5; n++) await bindings.bindUser('owner', `extra-${n}`, 'Device');
     const before = store.getUserBinding('owner');
     await manager.open('owner');
-    expect(JSON.stringify(create.mock.calls[0][1])).toContain('offline');
+    expect(JSON.stringify(create.mock.calls[0][1])).toContain('Offline devices (7)');
+    await click('offline');
     const card = [...(manager as any).cards.values()][0] as any;
     expect([...card.offers.values()].filter((o: any) => o.op === 'detail')).toHaveLength(5);
-    await click('overview');
+    await click('offline');
     expect(JSON.stringify(patch.mock.calls.at(-1)[1])).toContain('Page 2 / 2');
     expect(store.getUserBinding('owner')).toEqual(before);
   });
@@ -123,20 +128,20 @@ describe('unified device and thread manager', () => {
   });
 
   it('selects a remote exact thread atomically and keeps aliases/recents tied to their lifetimes', async () => {
-    connect('a'); connect('b');
+    connect('a'); connect('b'); await sourceCard();
     const epoch = store.getCardThreadEpoch('owner', 'a');
     await manager.select(binding('b'), 'project-id');
     expect(store.getUserBinding('owner')?.activeDeviceId).toBe('b');
     expect(store.getDeviceThreadSelection('owner', 'b')).toEqual({ status: 'valid', threadId: 'project-id' });
     await vi.waitFor(() => expect(display.recent('owner')).toHaveLength(1));
-    expect(manager.recent('owner', 'a')).toHaveLength(1);
-    expect(manager.recent('owner', 'a')[0]).toMatchObject({ type: 'primary', disabled: false });
+    expect(manager.recent('owner', 'a', 'source-card')).toHaveLength(1);
+    expect(manager.recent('owner', 'a', 'source-card')[0]).toMatchObject({ type: 'primary', disabled: false });
     await bindings.switchActiveDevice('owner', 'a');
-    expect(manager.recent('owner', 'a')[0].type).toBe('default');
+    expect(manager.recent('owner', 'a', 'source-card')[0].type).toBe('default');
     expect(store.getCardThreadEpoch('owner', 'a')).toBe(epoch);
     await manager.open('owner', 'b'); await click('alias'); await click('alias-save', { device_alias: 'Workstation' });
     expect(display.label('owner', 'b')).toBe('Workstation');
-    const shortcut = manager.recent('owner', 'a')[0].behaviors[0].value;
+    const shortcut = manager.recent('owner', 'a', 'source-card')[0].behaviors[0].value;
     await bindings.unbindDevice('owner', 'b'); await bindings.bindUser('owner', 'b', 'Device');
     await expect(manager.shortcut('owner', shortcut.token)).rejects.toThrow('expired');
   });
@@ -152,13 +157,14 @@ describe('unified device and thread manager', () => {
   });
 
   it('keeps owner-bound manager and shortcut pools separate and bounded', async () => {
+    await sourceCard();
     for (let i = 0; i < 22; i++) await manager.open('owner');
     expect((manager as any).cards.size).toBe(20);
     await display.recordRecent(store.getBindingLifetime('owner', 'b', 'schedule')!, 'project-id');
-    for (let i = 0; i < 55; i++) manager.recent('owner', 'a');
+    for (let i = 0; i < 55; i++) manager.recent('owner', 'a', 'source-card');
     expect((manager as any).shortcuts.size).toBe(50); expect((manager as any).cards.size).toBe(20);
     vi.useFakeTimers(); vi.advanceTimersByTime(3_600_001);
-    manager.recent('owner', 'b'); expect((manager as any).shortcuts.size).toBe(0);
+    manager.recent('owner', 'a', 'source-card'); expect((manager as any).shortcuts.size).toBe(1);
     await manager.open('owner'); expect((manager as any).cards.size).toBe(1);
   });
 
@@ -270,7 +276,7 @@ describe('unified device and thread manager', () => {
     await manager.open('owner', 'b'); await click('alias-clear'); expect(display.label('owner', 'b')).toBe('B');
     await click('manage'); await click('clear'); expect(command).not.toHaveBeenCalled();
     await click('confirm-clear'); expect(command.mock.calls.at(-1)[2]).toBe('/clear');
-    await click('abort'); expect(command.mock.calls.at(-1)[2]).toBe('/abort');
+    await click('manage'); await click('abort'); expect(command.mock.calls.at(-1)[2]).toBe('/abort');
     expect(store.getUserBinding('owner')?.activeDeviceId).toBe('a');
   });
 
@@ -278,7 +284,7 @@ describe('unified device and thread manager', () => {
     const capable = vi.spyOn((manager as any).deps, 'canDelete').mockReturnValue(false);
     connect('b'); await manager.open('owner', 'b'); await vi.waitFor(() => expect(patch).toHaveBeenCalled());
     await click('manage'); expect(JSON.stringify(patch.mock.calls.at(-1))).not.toContain('delete');
-    capable.mockReturnValue(true); await click('manage'); await click('delete');
+    capable.mockReturnValue(true); await click('detail'); await click('manage'); await click('delete');
     capable.mockReturnValue(false); await expect(click('confirm-delete')).rejects.toThrow('explicit');
     expect(command).not.toHaveBeenCalled();
   });
@@ -300,9 +306,11 @@ describe('unified device and thread manager', () => {
     expect(current()).toBe(true);
     expect(manager.callbackCurrent('other', action.cardId, payload)()).toBe(false);
     expect(manager.callbackCurrent('owner', 'forwarded', { action: 'thread_manager_open' })()).toBe(true);
+    await sourceCard();
     await display.recordRecent(store.getBindingLifetime('owner', 'b', 'schedule')!, 'project-id');
-    const remote = manager.recent('owner', 'a')[0].behaviors[0].value;
-    expect(manager.callbackCurrent('owner', 'any-card', remote)()).toBe(true);
+    const remote = manager.recent('owner', 'a', 'source-card')[0].behaviors[0].value;
+    expect(manager.callbackCurrent('owner', 'any-card', remote)()).toBe(false);
+    expect(manager.callbackCurrent('owner', 'source-card', remote)()).toBe(true);
     await bindings.unbindDevice('owner', 'b');
     expect(current()).toBe(false); expect(manager.callbackCurrent('owner', 'any-card', remote)()).toBe(false);
   });
@@ -315,6 +323,294 @@ describe('unified device and thread manager', () => {
     await Promise.resolve(); expect(stopped).toBe(false);
     release('late'); await Promise.all([opening, stopping]);
     expect(patch).not.toHaveBeenCalled(); expect(notify).not.toHaveBeenCalled();
+  });
+
+  async function inventory(id: string, count = 2) {
+    const request = catalog.begin('owner', id, hub.getRegisteredConnection(id)!, () => true)!;
+    await catalog.accept(request, Array.from({ length: count }, (_, i) => ({
+      id: `${id}-thread-${i}`, name: i ? `${id} Project ${i}` : 'default', status: 'idle',
+    })));
+  }
+  function responseOffer(token: string, op: string, device?: string) {
+    const card = (manager as any).responses.get(token);
+    const entry = [...card.offers].find(([, item]: any) => item.op === op && (!device || item.binding?.deviceId === device)) as any;
+    if (!entry) throw new Error(`Missing offered ${op}`);
+    return { token, op: entry[0] };
+  }
+  const sourceElements = () => [{ tag: 'hr', element_id: 'assistant_threads' },
+    { tag: 'markdown', content: 'Reply from: A / default' },
+    { tag: 'button', text: { tag: 'plain_text', content: '+ New' }, behaviors: [{ type: 'callback', value: { action: 'new_thread' } }] }];
+
+  it.each([0, 1, 2, 3, 4, 7])('renders %i online devices adaptively without probing collapsed groups', async count => {
+    for (let i = 0; i < count; i++) {
+      const id = String.fromCharCode(97 + i);
+      if (i >= 2) await bindings.bindUser('owner', id, `Device ${i}`);
+      connect(id, false); await inventory(id, 10);
+    }
+    const before = store.getUserBinding('owner');
+    await manager.open('owner');
+    const card = [...(manager as any).cards.values()][0] as any;
+    const offers = [...card.offers.values()] as any[];
+    expect(offers.filter(o => o.op === 'new')).toHaveLength(count < 3 ? count : 1);
+    expect(offers.filter(o => o.op === 'select')).toHaveLength((count < 3 ? count : 1) * 10);
+    expect(offers.filter(o => o.op === 'expand')).toHaveLength(count < 3 ? 0 : Math.min(count, 5) - 1);
+    const wire = JSON.stringify(create.mock.calls[0][1]);
+    if (count >= 3) expect(wire).not.toContain('b Project');
+    expect(cardNodes(create.mock.calls[0][1])).toBeLessThan(120);
+    for (const [id, socket] of sockets) if (!card.visible.includes(id)) expect(socket.send).not.toHaveBeenCalled();
+    expect(store.getUserBinding('owner')).toEqual(before);
+  });
+
+  it('opens an empty manager without a target or model request', async () => {
+    await manager.open('unbound');
+    expect(JSON.stringify(create.mock.calls[0][1])).toContain('No bound devices');
+    expect(command).not.toHaveBeenCalled();
+  });
+
+  it('expands and collapses exact remote groups and keeps offline navigation separate from selection', async () => {
+    await bindings.bindUser('owner', 'c', 'C');
+    for (const id of ['a', 'b', 'c']) { connect(id); await inventory(id); }
+    await bindings.bindUser('owner', 'offline', 'Offline workstation');
+    const before = store.getUserBinding('owner');
+    await manager.open('owner'); await vi.waitFor(() => expect(patch).toHaveBeenCalled());
+    expect(JSON.stringify(patch.mock.calls.at(-1)[1])).not.toContain('Offline workstation');
+    await click('expand');
+    await vi.waitFor(() => expect(JSON.stringify(patch.mock.calls.at(-1)[1])).toContain('Collapse'));
+    await click('collapse');
+    await click('offline');
+    expect(JSON.stringify(patch.mock.calls.at(-1)[1])).toContain('Offline workstation');
+    await click('overview');
+    expect(store.getUserBinding('owner')).toEqual(before);
+  });
+
+  it('binds adaptive reply offers to the delivered card and selects the exact remote device', async () => {
+    connect('a'); connect('b'); await inventory('b'); await sourceCard();
+    const controls = manager.responseControls('owner', 'a', sourceElements)!;
+    expect(actions(controls.elements).filter(v => v.action === 'thread_manager')).not.toHaveLength(0);
+    const initial = responseOffer(controls.token, 'select', 'b');
+    await expect(manager.action('owner', 'source-card', initial)).rejects.toThrow('expired');
+    await expect(manager.action('owner', undefined as any, initial)).rejects.toThrow('expired');
+    const update = vi.fn(async () => {});
+    manager.bindResponse(controls.token, 'source-card', update);
+    await vi.waitFor(() => expect(update).toHaveBeenCalled());
+    const select = responseOffer(controls.token, 'select', 'b');
+    await expect(manager.action('foreign', 'source-card', select)).rejects.toThrow('expired');
+    await expect(manager.action('owner', 'forwarded', select)).rejects.toThrow('expired');
+    await expect(manager.action('owner', 'source-card', select)).resolves.toContain('Saved target: B');
+    expect(store.getUserBinding('owner')?.activeDeviceId).toBe('b');
+    expect(store.getDeviceThreadSelection('owner', 'b')).toMatchObject({ threadId: 'default-id' });
+    expect(store.getCardThread('source-card')).toMatchObject({ deviceId: 'a', threadId: 'default-id' });
+    expect(JSON.stringify(update.mock.calls.at(-1))).toContain('Reply from: A');
+    await expect(manager.action('owner', 'source-card', select)).rejects.toThrow('expired');
+  });
+
+  it('offers per-device New and coalesces double clicks on the original remote target', async () => {
+    connect('a'); connect('b'); await inventory('a'); await inventory('b'); await sourceCard();
+    const controls = manager.responseControls('owner', 'a', sourceElements)!;
+    const update = vi.fn(async () => {}); manager.bindResponse(controls.token, 'source-card', update);
+    await vi.waitFor(() => expect(update).toHaveBeenCalled());
+    const target = responseOffer(controls.token, 'new', 'b');
+    const [first, second] = await Promise.all([manager.action('owner', 'source-card', target), manager.action('owner', 'source-card', target)]);
+    expect(first).toBe(second); expect(command).toHaveBeenCalledOnce();
+    expect(command.mock.calls[0].slice(0, 3)).toEqual(['owner', 'b', '/thread new']);
+    expect(store.getUserBinding('owner')?.activeDeviceId).toBe('a');
+  });
+
+  it.each(['offline', 'rebind', 'restart', 'expiry'])('rejects remote response actions after %s without reserving intent', async mode => {
+    connect('a'); connect('b'); await inventory('b'); await sourceCard();
+    const controls = manager.responseControls('owner', 'a', sourceElements)!;
+    const update = vi.fn(async () => {}); manager.bindResponse(controls.token, 'source-card', update);
+    await vi.waitFor(() => expect(update).toHaveBeenCalled());
+    const target = responseOffer(controls.token, 'new', 'b');
+    const fence = selections.capture('owner', 'a');
+    if (mode === 'offline') { hub.unregisterConnection('b'); manager.disconnect('b'); }
+    if (mode === 'rebind') { await bindings.unbindDevice('owner', 'b'); await bindings.bindUser('owner', 'b', 'Replacement'); }
+    if (mode === 'restart') await manager.stop();
+    if (mode === 'expiry') vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 3600001);
+    await expect(manager.action('owner', 'source-card', target)).rejects.toThrow();
+    expect(selections.isCurrent(fence)).toBe(true); expect(command).not.toHaveBeenCalled();
+  });
+
+  it('does not wait for remote inventory when preparing a reply and truthfully renders unknown state', async () => {
+    connect('a', false); const b = connect('b', false); await sourceCard();
+    const controls = manager.responseControls('owner', 'a', sourceElements)!;
+    expect(JSON.stringify(controls.elements)).toContain('unknown'); expect(b.send).not.toHaveBeenCalled();
+    const update = vi.fn(async () => {}); manager.bindResponse(controls.token, 'source-card', update);
+    await vi.waitFor(() => expect(b.send).toHaveBeenCalled());
+    manager.disconnect('b');
+    await vi.waitFor(() => expect(update).toHaveBeenCalled());
+    expect(JSON.stringify(update.mock.calls.at(-1))).toContain('unavailable');
+    expect(store.getUserBinding('owner')?.activeDeviceId).toBe('a');
+  });
+
+  it('degrades remote details under node and byte budgets and opens explicit detail when expansion cannot fit', async () => {
+    connect('a'); connect('b'); await inventory('b', 10); await sourceCard();
+    const controls = manager.responseControls('owner', 'a', sourceElements, 18, 3000)!;
+    expect(cardNodes(controls.elements)).toBeLessThanOrEqual(18);
+    expect(Buffer.byteLength(JSON.stringify(controls.elements))).toBeLessThanOrEqual(3000);
+    expect(JSON.stringify(controls.elements)).not.toContain('b Project');
+    expect(JSON.stringify(controls.elements)).toContain('Expand');
+    const update = vi.fn(async () => {}); manager.bindResponse(controls.token, 'source-card', update);
+    await Promise.resolve(); expect(update).not.toHaveBeenCalled();
+    await manager.action('owner', 'source-card', responseOffer(controls.token, 'expand', 'b'));
+    expect(create).toHaveBeenCalled();
+    expect(store.getUserBinding('owner')?.activeDeviceId).toBe('a');
+    expect(JSON.stringify(update.mock.calls)).toContain('assistant_threads');
+  });
+
+  it('serializes response patches and prevents a stale view from overwriting the latest navigation', async () => {
+    connect('a'); connect('b'); await inventory('b'); await sourceCard();
+    await bindings.bindUser('owner', 'offline', 'Offline workstation');
+    const controls = manager.responseControls('owner', 'a', sourceElements)!;
+    const update = vi.fn(async () => {}); manager.bindResponse(controls.token, 'source-card', update);
+    await vi.waitFor(() => expect(update).toHaveBeenCalled());
+    let release!: () => void;
+    update.mockImplementationOnce(() => new Promise<void>(resolve => { release = resolve; }));
+    const first = manager.action('owner', 'source-card', responseOffer(controls.token, 'offline'));
+    await vi.waitFor(() => expect(release).toBeDefined());
+    const second = manager.action('owner', 'source-card', responseOffer(controls.token, 'overview'));
+    const calls = update.mock.calls.length;
+    await Promise.resolve(); expect(update).toHaveBeenCalledTimes(calls);
+    release(); await Promise.all([first, second]);
+    expect(JSON.stringify(update.mock.calls.at(-1))).not.toContain('Offline workstation');
+    expect(store.getUserBinding('owner')?.activeDeviceId).toBe('a');
+  });
+
+  it('retires unconfirmed response patches and never reports a successful selection update', async () => {
+    connect('a'); connect('b'); await sourceCard();
+    const controls = manager.responseControls('owner', 'a', sourceElements)!;
+    const update = vi.fn(async () => {}); manager.bindResponse(controls.token, 'source-card', update);
+    await vi.waitFor(() => expect(update).toHaveBeenCalled());
+    update.mockRejectedValueOnce(new Error('Unconfirmed patch'));
+    await expect(manager.action('owner', 'source-card', responseOffer(controls.token, 'select', 'b'))).rejects.toThrow('The change was already saved.');
+    expect(manager.hasResponse('source-card')).toBe(false);
+    // The durable selection succeeded; the presentation failure must not pretend it was rolled back.
+    expect(store.getUserBinding('owner')?.activeDeviceId).toBe('b');
+  });
+
+  it.each([false, true])('delivers a slow action outcome after its own view update (patch failure: %s)', async failed => {
+    connect('a'); connect('b'); await manager.open('owner', 'b');
+    await vi.waitFor(() => expect(patch).toHaveBeenCalled());
+    let release!: () => void;
+    command.mockImplementationOnce(() => new Promise<void>(resolve => { release = resolve; }));
+    const target = offered('new');
+    const operation = manager.action('owner', target.cardId, target.payload);
+    const current = manager.callbackCurrent('owner', target.cardId, target.payload);
+    await vi.waitFor(() => expect(release).toBeDefined());
+    vi.useFakeTimers();
+    const ack = manager.acknowledge('owner', operation, current);
+    await vi.advanceTimersByTimeAsync(1100); expect(await ack).toContain('pending');
+    if (failed) patch.mockRejectedValueOnce(new Error('Synthetic unconfirmed patch'));
+    release();
+    await vi.waitFor(() => expect(notify).toHaveBeenCalledWith('owner', expect.stringContaining(failed ? 'The command was already sent.' : 'Creating a thread on B')));
+    expect(notify).toHaveBeenCalledOnce();
+    if (!failed) {
+      // A completed New action does not strand the existing manager's navigation.
+      await click('overview');
+      expect(current()).toBe(false);
+    }
+  });
+
+  it.each(['select', 'new', 'confirm-delete'])('coalesces slow %s execution and its delayed outcome', async op => {
+    connect('a'); connect('b'); await manager.open('owner', 'b');
+    await vi.waitFor(() => expect(patch).toHaveBeenCalled());
+    if (op === 'confirm-delete') { await click('manage'); await click('delete'); }
+    const target = offered(op);
+    let release!: () => void;
+    const wait = new Promise<void>(resolve => { release = resolve; });
+    const original = manager.inventory.bind(manager);
+    vi.spyOn(manager, 'inventory').mockImplementation(async (...args) => { await wait; return original(...args); });
+    const current = manager.callbackCurrent('owner', target.cardId, target.payload);
+    const first = manager.action('owner', target.cardId, target.payload);
+    const second = manager.action('owner', target.cardId, target.payload);
+    expect(second).toBe(first);
+    vi.useFakeTimers();
+    const acks = [manager.acknowledge('owner', first, current), manager.acknowledge('owner', second, current)];
+    await vi.advanceTimersByTimeAsync(1100);
+    expect(await Promise.all(acks)).toEqual([expect.stringContaining('pending'), expect.stringContaining('pending')]);
+    release(); await first;
+    await vi.waitFor(() => expect(notify).toHaveBeenCalledOnce());
+    expect(command).toHaveBeenCalledTimes(op === 'select' ? 0 : 1);
+    if (op === 'select') expect(store.getUserBinding('owner')?.activeDeviceId).toBe('b');
+  });
+
+  it.each(['select', 'new', 'alias-save', 'alias-clear', 'abort', 'confirm-clear', 'confirm-delete'])(
+    'reports an already committed or dispatched %s when the following patch fails', async op => {
+      connect('a'); connect('b'); await manager.open('owner', 'b');
+      await vi.waitFor(() => expect(patch).toHaveBeenCalled());
+      if (op === 'alias-save') await click('alias');
+      if (['abort', 'confirm-clear', 'confirm-delete'].includes(op)) {
+        await click('manage');
+        if (op !== 'abort') await click(op === 'confirm-clear' ? 'clear' : 'delete');
+      }
+      patch.mockRejectedValueOnce(new Error('Card update was not confirmed. Retry the control.'));
+      await expect(click(op, { device_alias: 'Desk' })).rejects.toThrow('Do not repeat the action; reopen /thread to verify.');
+      if (op === 'select') expect(store.getUserBinding('owner')?.activeDeviceId).toBe('b');
+      if (op === 'alias-save') expect(display.label('owner', 'b', 'plain')).toBe('Desk');
+      if (['new', 'abort', 'confirm-clear', 'confirm-delete'].includes(op)) expect(command).toHaveBeenCalledOnce();
+    });
+
+  it('omits single-page noise, duplicated offline navigation, and offers for omitted groups', async () => {
+    connect('a'); await sourceCard();
+    const controls = manager.responseControls('owner', 'a', sourceElements)!;
+    expect(JSON.stringify(controls.elements)).not.toContain('Page 1 / 1');
+    const update = vi.fn(async () => {}); manager.bindResponse(controls.token, 'source-card', update);
+    await manager.action('owner', 'source-card', responseOffer(controls.token, 'offline'));
+    const rendered = JSON.stringify(update.mock.calls.at(-1));
+    expect(rendered).toContain('Online devices'); expect(rendered).not.toContain('Offline devices (');
+    connect('b');
+    const small = manager.responseControls('owner', 'a', sourceElements, cardNodes(sourceElements()) + 2, 48000)!;
+    const card = (manager as any).responses.get(small.token);
+    expect([...card.offers.values()].filter((offer: any) => offer.binding?.deviceId === 'b')).toHaveLength(0);
+    expect(JSON.stringify(small.elements)).toContain('All devices & threads');
+  });
+
+  it('does not send a stale pending outcome after another response view supersedes the action', async () => {
+    connect('a'); connect('b'); await sourceCard();
+    const controls = manager.responseControls('owner', 'a', sourceElements)!;
+    const update = vi.fn(async () => {}); manager.bindResponse(controls.token, 'source-card', update);
+    await vi.waitFor(() => expect(update).toHaveBeenCalled());
+    let release!: () => void;
+    command.mockImplementationOnce(() => new Promise<void>(resolve => { release = resolve; }));
+    const target = responseOffer(controls.token, 'new', 'b');
+    const operation = manager.action('owner', 'source-card', target);
+    const current = manager.callbackCurrent('owner', 'source-card', target);
+    await vi.waitFor(() => expect(release).toBeDefined());
+    vi.useFakeTimers(); const ack = manager.acknowledge('owner', operation, current);
+    await vi.advanceTimersByTimeAsync(1100); await ack;
+    await manager.refreshResponse('source-card');
+    release(); await operation; await Promise.resolve();
+    expect(notify).not.toHaveBeenCalled();
+  });
+
+  it('paginates response groups while retaining source controls and separates duplicate labels', async () => {
+    for (const id of ['a', 'b', 'c', 'd', 'e', 'f', 'g']) {
+      await bindings.bindUser('owner', id, 'Workstation'); connect(id); await inventory(id);
+    }
+    await display.allocateBindings(); await sourceCard();
+    const controls = manager.responseControls('owner', 'a', sourceElements)!;
+    const update = vi.fn(async () => {}); manager.bindResponse(controls.token, 'source-card', update);
+    await Promise.resolve(); expect(update).not.toHaveBeenCalled();
+    expect(JSON.stringify(controls.elements)).toContain(display.get('owner', 'd')!.suffix);
+    expect(JSON.stringify(controls.elements)).toContain(display.get('owner', 'c')!.suffix);
+    await manager.action('owner', 'source-card', responseOffer(controls.token, 'overview'));
+    const page = JSON.stringify(update.mock.calls.at(-1));
+    expect(page).toContain('Page 2 / 2'); expect(page).toContain('Reply from: A');
+    expect(page).toContain(display.get('owner', 'f')!.suffix);
+    expect(page).not.toContain(display.get('owner', 'c')!.suffix);
+    expect(store.getUserBinding('owner')?.activeDeviceId).toBe('a');
+  });
+
+  it('rechecks legacy remote shortcut source ownership after a delayed inventory', async () => {
+    connect('a'); const socket = connect('b', false); await sourceCard();
+    await display.recordRecent(store.getBindingLifetime('owner', 'b', 'schedule')!, 'project-id');
+    const token = manager.recent('owner', 'a', 'source-card')[0].behaviors[0].value.token;
+    const work = manager.shortcut('owner', token, 'source-card').catch(error => error);
+    await vi.waitFor(() => expect(socket.send).toHaveBeenCalled());
+    await bindings.invalidateDeviceCards('a');
+    await manager.response('b', socket as any, { messageId: JSON.parse(socket.send.mock.calls.at(-1)[0]).messageId, status: { threads } });
+    expect(await work).toBeInstanceOf(Error);
+    expect(store.getUserBinding('owner')?.activeDeviceId).toBe('a');
   });
 
 });

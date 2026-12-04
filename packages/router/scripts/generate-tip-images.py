@@ -456,18 +456,43 @@ def schedule_scene(c):
 
 
 def reply_scene(c):
+    """Three online devices keep the immutable response source expanded."""
     c.rect(64, 228, 936, 726, 'white', '#d9dce1', 12)
-    c.text(101, 260, 'Send next to: Workstation / B', 31, BLUE, True)
-    c.rect(105, 372, 830, 101, '#f3f4f5', radius=10)
-    c.rect(108, 384, 5, 76, '#9199a3')
-    c.text(138, 401, 'Reply from: Laptop / A', 28)
-    for y, action, target, number in [(545, 'replyA', 'toA', 1), (772, 'newB', 'toB', 2)]:
-        c.text(123, y, UI[action], 32, bold=True)
-        c.parts.append(f'<path d="M420,{y + 25} h181 m-14,-13 l14,13 -14,13" fill="none" stroke="{BLUE}" stroke-width="4"/>')
-        c.rect(653, y - 15, 258, 83, '#e1ebff', radius=10)
-        c.text(674, y, 'Laptop / A' if target == 'toA' else 'Workstation / B', 25, BLUE, True)
-        c.highlight(653, y - 15, 258, 83, number)
-    c.line(98, 677, 962)
+    c.text(98, 252, '3 online · Reply from: Laptop / A', 28, BLUE, True)
+    c.text(98, 310, 'Reply to this result → Laptop / A', 24)
+    c.text(98, 354, 'New top-level message → Workstation / B', 24)
+    c.line(98, 410, 962)
+    c.text(98, 432, 'Laptop · online', 24, bold=True)
+    c.button(98, 478, 'default')
+    c.button(265, 478, 'A')
+    c.button(355, 478, '+ New')
+    c.highlight(92, 425, 840, 110, 1)
+    c.text(98, 566, 'Workstation · online', 23, bold=True)
+    c.button(605, 560, 'Expand')
+    c.text(98, 652, 'Studio · online', 23, bold=True)
+    c.button(605, 646, 'Expand')
+    c.highlight(596, 554, 180, 147, 2)
+    c.button(98, 754, 'Offline devices (1)')
+    c.button(98, 840, 'All devices & threads')
+
+
+def adaptive_thread_scene(c):
+    """Two online devices expose separate thread and creation controls."""
+    top = c.user('/thread')
+    c.rect(64, top, 936, 954 - top, 'white', '#d9dce1', 12)
+    y = top + 26
+    c.text(98, y, 'Devices & threads · 2 online', 26, BLUE, True)
+    c.text(98, y + 47, 'Send next to: Laptop / website', 22)
+    for offset, name, selected in [(114, 'Laptop', True), (316, 'Workstation', False)]:
+        c.text(98, y + offset, name + ' · online · complete', 23, bold=True)
+        c.button(98, y + offset + 44, 'website' if selected else 'default', selected=selected)
+        c.button(300, y + offset + 44, '+ New')
+        c.button(98, y + offset + 106, 'Threads & device')
+    c.highlight(92, y + 108, 840, 166, 1)
+    c.highlight(92, y + 354, 840, 62, 2)
+    c.button(98, y + 520, 'Offline devices (1)')
+    c.button(440, y + 520, 'Refresh')
+    c.text(98, y + 584, 'Named thread: /thread new website → reply /cd', 18, '#646a73')
 
 
 def device_scene(c):
@@ -539,20 +564,12 @@ def focused_settings(c, fixture, kind):
 
 def operation_scene(c, kind):
     """Redraw documented task-card interactions with public synthetic examples."""
-    request = c.tip['example'].split('\n')[0]
-    y = c.task(c.user(request), thread_name='website' if kind == 'named-project-thread' else 'demo')
     if kind == 'named-project-thread':
-        c.text(98, y, 'Laptop / website created.', 25, bold=True)
-        c.block(98, y + 55, 'Reply to this card to send the first command to the new thread.', 835, 22)
-        c.highlight(94, y - 5, 836, 115, 1)
-        c.rect(104, y + 180, 850, 90, '#e1ebff', radius=10)
-        c.text(128, y + 190, 'Reply to: website', 17, '#646a73')
-        c.text(128, y + 220, '/cd', 25, BLUE, True)
-        c.highlight(104, y + 180, 850, 90, 2)
-        c.text(98, y + 325, 'website · /workspace/demo · Codex', 21, '#646a73')
-        c.button(98, y + 395, '+ New')
-        c.button(355, y + 395, 'All devices & threads')
-    elif kind == 'tool-row-details':
+        adaptive_thread_scene(c)
+        return
+    request = c.tip['example'].split('\n')[0]
+    y = c.task(c.user(request), thread_name='demo')
+    if kind == 'tool-row-details':
         y = c.tool(y, 'Bash · Run project tests')
         c.highlight(94, y - 47, 860, 43, 1)
         c.rect(98, y + 16, 854, 342, '#f8f9fb', '#e0e3e8', 8)

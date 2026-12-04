@@ -1,3 +1,4 @@
+import { cardNodes } from '../binding/AdaptiveDeviceLayout';
 import { UnifiedThreadManager, managerOpener } from '../binding/UnifiedThreadManager';
 import { cardSourceLabel, deviceSourceElement, escapeCardSource, type CardDeviceLabel } from '../utils/CardSource';
 import { prepareScheduledResult } from '../utils/ScheduledResultCard';
@@ -141,7 +142,7 @@ export class FeishuLongConnHandler {
   // Feishu Card 2.0 limits (from official docs)
   // Count nested tagged nodes and retain a 20-node safety buffer.
   private readonly CARD_ELEMENT_LIMIT = 180;
-  private readonly CARD_DATA_SIZE_LIMIT = 3000000; // Max 3MB (3,000,000 chars) for data field
+  private readonly CARD_DATA_SIZE_LIMIT = 3000000; // Max 3MB in UTF-8 bytes for the serialized data field
   private readonly CARD_SIZE_BUFFER = 100000; // Safety buffer: use 2.9MB instead of 3MB
   private readonly THREAD_BUTTONS_PER_ROW = 3;
   // Track message chains: messageId -> [messageId1, messageId2, ...]
@@ -187,6 +188,7 @@ export class FeishuLongConnHandler {
     });
     this.devicePicker = new DevicePicker({
       bindings: this.bindingManager,
+      label: (owner, device) => this.deviceLabel?.(owner, device),
       connection: deviceId => this.connectionHub?.getOnlineConnection(deviceId),
       create: async (owner, elements) => {
         const result = await this.client.im.message.create({ params: { receive_id_type: 'open_id' },
@@ -519,8 +521,10 @@ export class FeishuLongConnHandler {
       await this.replyToMessage(messageId, RETIRED_MACHINE_COMMAND_MESSAGE);
       return;
     }
-    if (useActiveThread && this.threadManager && ['/thread', '/thread list'].includes(content.trim())) {
-      await this.threadManager.open(openId); return;
+    if (useActiveThread && this.threadManager && ['/thread', '/thread list'].includes(content.trim().toLowerCase().replace(/\s+/g, ' '))) {
+      try { await this.threadManager.open(openId); }
+      catch { await this.replyToMessage(messageId, 'Could not open thread controls. Retry /thread.'); }
+      return;
     }
     const parts = content.trim().split(/\s+/);
     const command = parts[0].toLowerCase();
@@ -795,12 +799,15 @@ export class FeishuLongConnHandler {
 
       const subcommand = args[0]?.toLowerCase();
       if (subcommand === 'alias' || subcommand === 'alias-clear') {
-        if (!args[1] || !this.onAliasCommand || subcommand === 'alias' && args.length < 3) throw new Error('Use /device alias <stable-selector> <alias> or /device alias-clear <stable-selector>.');
-        // Preserve the original label so whitespace tokenization cannot hide forbidden controls.
-        const alias = rawContent?.match(/^\s*\/device\s+alias\s+\S+ ([\s\S]*)$/i)?.[1] ?? args.slice(2).join(' ');
-        if (rawContent && /[\p{Cc}\p{Cs}\p{Cf}\p{Zl}\p{Zp}]/u.test(rawContent)) throw new Error('Device aliases cannot contain control or direction characters.');
-        await this.onAliasCommand(openId, args[1], subcommand === 'alias-clear' ? null : alias);
-        await this.replyToMessage(messageId, 'Device alias saved.'); return;
+        try {
+          if (!args[1] || !this.onAliasCommand || subcommand === 'alias' && args.length < 3) throw new Error('Use /device alias <stable-selector> <alias> or /device alias-clear <stable-selector>.');
+          // Preserve the original label so whitespace tokenization cannot hide forbidden controls.
+          const alias = rawContent?.match(/^\s*\/device\s+alias\s+\S+ ([\s\S]*)$/i)?.[1] ?? args.slice(2).join(' ');
+          if (rawContent && /[\p{Cc}\p{Cs}\p{Cf}\p{Zl}\p{Zp}]/u.test(rawContent)) throw new Error('Device aliases cannot contain control or direction characters.');
+          await this.onAliasCommand(openId, args[1], subcommand === 'alias-clear' ? null : alias);
+          await this.replyToMessage(messageId, subcommand === 'alias-clear' ? 'Device alias cleared.' : 'Device alias saved.');
+        } catch (error) { await this.replyToMessage(messageId, error instanceof Error ? error.message : 'Device alias was not saved. Check the selector and label.'); }
+        return;
       }
 
       switch (subcommand) {
@@ -1511,12 +1518,43 @@ Examples:
     return chunks;
   }
 
+  private cardNodeLimit(reserveFiles = false): number { return this.CARD_ELEMENT_LIMIT - (reserveFiles ? 40 : 0); }
+  private cardByteLimit(reserveFiles = false): number { return reserveFiles ? 2_850_000 : this.CARD_DATA_SIZE_LIMIT - this.CARD_SIZE_BUFFER; }
+  /** Include the body wrapper and current worker decoration, not UTF-16 string length. */
+  private cardByteLength(elements: any[]): number {
+    const body = JSON.stringify({ schema: '2.0', body: { elements } });
+    return Buffer.byteLength(this.workerContexts?.decorate(body) ?? body);
+  }
+  private elementBytes(element: any): number { return this.cardByteLength([element]) - this.cardByteLength([]); }
+
+  /** Split oversized Markdown without dropping text, splitting surrogate pairs, or retrying an empty prefix. */
+  private splitLargeMarkdown(elements: any[], maxBytes: number): any[] {
+    return elements.flatMap(element => {
+      if (element.tag !== 'markdown' || typeof element.content !== 'string' || this.elementBytes(element) <= maxBytes) return [element];
+      const parts: any[] = [];
+      let remaining = element.content;
+      while (remaining.length) {
+        let low = 0, high = remaining.length + 1;
+        while (low + 1 < high) {
+          const middle = Math.floor((low + high) / 2);
+          if (this.elementBytes({ ...element, content: remaining.slice(0, middle) }) <= maxBytes) low = middle;
+          else high = middle;
+        }
+        if (low < remaining.length && /[\uD800-\uDBFF]/.test(remaining[low - 1])) low--;
+        if (!low) throw new Error('Card metadata leaves no room for output text.');
+        parts.push({ ...element, content: remaining.slice(0, low) });
+        remaining = remaining.slice(low);
+      }
+      return parts;
+    });
+  }
+
   /**
    * Split Card 2.0 elements into chunks based on Feishu limits
    *
    * Card packing budgets:
    * 1. Element count: Max 200 tagged nodes per card (we use 180 for safety)
-   * 2. Data size: Max 3,000,000 characters in the data field (JSON.stringify result)
+   * 2. Data size: Max 3,000,000 UTF-8 bytes in the serialized data field
    * 3. Tables: A conservative budget including tables embedded in Markdown
    *
    * This function splits elements into chunks that satisfy these limits,
@@ -1531,21 +1569,20 @@ Examples:
    * @returns Array of element chunks, each satisfying Feishu's limits
    */
   private splitElementsIntoChunks(elements: any[], continuationHeaderElements: any[] = [], trailingElements: any[] = [], activityTail?: any, keepCompletionWithBody = false, reserveFiles = false): any[][] {
-    // If empty or very small, return as-is
-    if (elements.length === 0) {
-      return [activityTail ? [activityTail] : elements];
-    }
-
     elements = prepareTableElements(elements);
     // Check if we need to split at all
-    const needsSplitting = this.checkIfElementsNeedSplitting(activityTail ? [...elements, activityTail] : elements)
-      || elements.reduce((sum, e) => sum + this.countTaggedNodes(e, true), 0) > this.CARD_ELEMENT_LIMIT - (reserveFiles ? 40 : 0);
+    const needsSplitting = this.checkIfElementsNeedSplitting(activityTail ? [...elements, activityTail] : elements, reserveFiles);
     console.log(`[FeishuHandler] Elements check: count=${elements.length}, needsSplitting=${needsSplitting}`);
 
     if (!needsSplitting) {
       return [activityTail ? [...elements, activityTail] : elements];
     }
 
+    // Account for the repeated header once per page, including the first page.
+    // Keeping it outside the packed body avoids a header-only card for large Markdown.
+    const hasInitialHeader = continuationHeaderElements.length > 0
+      && continuationHeaderElements.every((header, index) => elements[index] === header);
+    if (hasInitialHeader) elements = elements.slice(continuationHeaderElements.length);
     const chunks: any[][] = [];
     let currentChunk: any[] = [];
     let currentChunkSize = 0;
@@ -1554,13 +1591,16 @@ Examples:
     const headerTables = countCardTables(continuationHeaderElements);
 
     // Reserve space for continuation indicators and the repeated card header.
-    const continuationHeaderSize = JSON.stringify(continuationHeaderElements).length;
     const continuationHeaderTaggedNodes = continuationHeaderElements.reduce(
       (total, element) => total + this.countTaggedNodes(element, true),
       0,
     );
     // Reserve the bounded tail while packing so it never displaces content onto an activity-only page.
-    const continuationIndicatorSize = 200 + continuationHeaderSize + (activityTail ? JSON.stringify(activityTail).length : 0);
+    const continuationIndicatorSize = this.cardByteLength([...continuationHeaderElements,
+      { tag: 'markdown', content: '\n\n_➡️ Continued in next message..._' },
+      { tag: 'markdown', content: '_⬅️ Continued from previous message..._\n\n' },
+      ...(activityTail ? [activityTail] : [])]);
+    elements = this.splitLargeMarkdown(elements, this.cardByteLimit(reserveFiles) - continuationIndicatorSize - 1);
     const continuationIndicatorCount = 2 + continuationHeaderTaggedNodes + (activityTail ? this.countTaggedNodes(activityTail, true) : 0);
 
     // Keep the completion block with the final body item when they fit on a
@@ -1571,16 +1611,16 @@ Examples:
       ? elements[finalBodyStart].element_id.slice(0, -'details'.length) : undefined;
     if (workerTail && ['header', 'body', 'meta', 'details'].every((suffix, index) =>
       elements[finalBodyStart - 3 + index]?.element_id === `${workerTail}${suffix}`)) finalBodyStart -= 3;
-    const finalGroup = finalBodyStart >= continuationHeaderElements.length
+    const finalGroup = finalBodyStart >= (hasInitialHeader ? 0 : continuationHeaderElements.length)
       ? elements.slice(finalBodyStart) : [];
     const keepFinalBody = finalGroup.length > trailingElements.length
-      && finalGroup.reduce((sum, item) => sum + this.countTaggedNodes(item, true), 0) + continuationIndicatorCount <= (this.CARD_ELEMENT_LIMIT - (reserveFiles ? 40 : 0))
-      && finalGroup.reduce((sum, item) => sum + JSON.stringify(item).length, 0) + continuationIndicatorSize <= this.CARD_DATA_SIZE_LIMIT - this.CARD_SIZE_BUFFER - (reserveFiles ? 32_768 : 0)
+      && finalGroup.reduce((sum, item) => sum + this.countTaggedNodes(item, true), 0) + continuationIndicatorCount <= (this.cardNodeLimit(reserveFiles))
+      && finalGroup.reduce((sum, item) => sum + this.elementBytes(item) + 1, 0) + continuationIndicatorSize <= this.cardByteLimit(reserveFiles)
       && countCardTables(finalGroup) + headerTables <= CARD_TABLE_LIMIT;
 
     for (let i = 0; i < elements.length; i++) {
       const element = elements[i];
-      const elementSize = JSON.stringify(element).length;
+      const elementSize = this.elementBytes(element) + 1;
       const elementTaggedNodes = this.countTaggedNodes(element, true);
       const elementTables = countCardTables(element);
 
@@ -1593,17 +1633,17 @@ Examples:
       // The switch controls caption and all button rows also travel together.
       const group = keepFinalBody && i === finalBodyStart ? finalGroup
         : isWorkerGroup ? workerGroup : element === trailingElements[0] ? trailingElements : [element];
-      const groupSize = group.reduce((sum, item) => sum + JSON.stringify(item).length, 0);
+      const groupSize = group.reduce((sum, item) => sum + this.elementBytes(item) + 1, 0);
       const groupTaggedNodes = group.reduce((sum, item) => sum + this.countTaggedNodes(item, true), 0);
       const groupTables = countCardTables(group);
 
       // Check if adding this element would exceed limits
       // Reserve space for continuation indicators
       const wouldExceedElementLimit =
-        currentChunkTaggedNodes + groupTaggedNodes > ((this.CARD_ELEMENT_LIMIT - (reserveFiles ? 40 : 0)) - continuationIndicatorCount);
+        currentChunkTaggedNodes + groupTaggedNodes > ((this.cardNodeLimit(reserveFiles)) - continuationIndicatorCount);
       const wouldExceedSizeLimit =
         currentChunkSize + groupSize + continuationIndicatorSize >
-        (this.CARD_DATA_SIZE_LIMIT - this.CARD_SIZE_BUFFER - (reserveFiles ? 32_768 : 0));
+        (this.cardByteLimit(reserveFiles));
       const wouldExceedTableLimit = currentChunkTables + groupTables + headerTables > CARD_TABLE_LIMIT;
 
       if (currentChunk.length > 0 && (wouldExceedElementLimit || wouldExceedSizeLimit || wouldExceedTableLimit)) {
@@ -1656,7 +1696,12 @@ Examples:
       }
     }
 
+    if (!chunks.length) chunks.push([]);
+    if (hasInitialHeader) chunks[0].unshift(...continuationHeaderElements);
     if (activityTail) chunks[chunks.length - 1].push(activityTail);
+    if (chunks.some(chunk => this.checkIfElementsNeedSplitting(chunk, reserveFiles))) {
+      throw new Error('An indivisible card element exceeds the delivery budget.');
+    }
     return chunks;
   }
 
@@ -1710,7 +1755,7 @@ Examples:
    * @param elements Array of elements to check
    * @returns true if splitting is needed
    */
-  private checkIfElementsNeedSplitting(elements: any[]): boolean {
+  private checkIfElementsNeedSplitting(elements: any[], reserveFiles = false): boolean {
     // Safety check: ensure elements is an array
     if (!Array.isArray(elements)) {
       console.error('[FeishuHandler] checkIfElementsNeedSplitting received non-array:', typeof elements);
@@ -1722,21 +1767,17 @@ Examples:
 
     console.log(`[FeishuHandler] Element count check: top-level=${elements.length}, total tagged nodes=${totalTaggedNodes}, limit=${this.CARD_ELEMENT_LIMIT}`);
 
-    if (totalTaggedNodes > this.CARD_ELEMENT_LIMIT) {
+    if (totalTaggedNodes > this.cardNodeLimit(reserveFiles)) {
       console.log(`[FeishuHandler] Total tagged nodes (${totalTaggedNodes}) exceeds limit (${this.CARD_ELEMENT_LIMIT})`);
       return true;
     }
     if (countCardTables(elements) > CARD_TABLE_LIMIT) return true;
 
     // Check data size limit
-    const cardData = {
-      schema: '2.0',
-      body: { elements },
-    };
-    const jsonSize = JSON.stringify(cardData).length;
-    const sizeLimit = this.CARD_DATA_SIZE_LIMIT - this.CARD_SIZE_BUFFER;
+    const jsonSize = this.cardByteLength(elements);
+    const sizeLimit = this.cardByteLimit(reserveFiles);
 
-    console.log(`[FeishuHandler] Card preflight size: ${jsonSize} UTF-16 units, limit: ${sizeLimit} units`);
+    console.log(`[FeishuHandler] Card preflight size: ${jsonSize} UTF-8 bytes, limit: ${sizeLimit} bytes`);
 
     // Use buffer for safety (2.9MB instead of 3MB)
     if (jsonSize > sizeLimit) {
@@ -1788,6 +1829,7 @@ Examples:
   private async sendCardRequest(content: string, send: (body: string) => Promise<any>, onTextFallback?: () => void, allowFallback = true, context: CardDiagnosticContext = { operation: 'update' }): Promise<any> {
     const checkedSend = async (body: string) => {
       const decorated = this.workerContexts?.decorate(body) ?? body;
+      if (Buffer.byteLength(decorated) > this.cardByteLimit()) throw new Error('Card payload exceeds the UTF-8 delivery budget.');
       const result = await this.cardDiagnostics.deliver(context, decorated, () => send(decorated));
       if (result?.code) throw result;
       return result;
@@ -2193,17 +2235,30 @@ Examples:
       const replyLabel = replyThreadName
         ? [source ? this.sourceLabel(source.openId, source.deviceId) : undefined, replyThreadName, replyWorkspace].filter((value): value is string => typeof value === 'string' && !!value).map(value => escapeCardSource(value)).join(' · ')
         : undefined;
-      let remote = source ? this.threadManager?.recent(source.openId, source.deviceId) ?? [] : [];
-      if (!bare && threads && threads.length >= 1) {
-        threadSwitchElements = this.createThreadSwitchElements(threads, activeThreadId, replyLabel, remote);
-        const budget = this.inlineFiles?.hasRoot(messageId) ? 140 : 180;
-        if (remote.length && this.countTaggedNodes([...finalElements, ...threadSwitchElements], true) > budget) {
-          remote = [];
-          threadSwitchElements = this.createThreadSwitchElements(threads, activeThreadId, replyLabel, remote);
+      let adaptive: { token: string; elements: any[] } | undefined;
+      if (!bare && threads?.length) {
+        const sourceElements = () => {
+          let selectedId = activeThreadId;
+          if (source) {
+            const binding = this.store.getUserBinding(source.openId);
+            const selected = this.bindingManager.getThreadSelection(source.openId, source.deviceId);
+            selectedId = binding?.activeDeviceId === source.deviceId
+              ? selected.status === 'valid' ? selected.threadId : selected.status === 'none' ? threads.find(t => t.name === 'default')?.id : undefined
+              : undefined;
+          }
+          return this.createThreadSwitchElements(threads, selectedId, replyLabel, [], !source || !this.threadManager);
+        };
+        if (source && this.threadManager) {
+          const minimum = cardNodes(sourceElements()) + 14;
+          const budget = this.cardNodeLimit(!!this.inlineFiles?.hasRoot(messageId));
+          adaptive = this.threadManager.responseControls(source.openId, source.deviceId, sourceElements,
+            Math.max(minimum, Math.min(100, budget - cardNodes(finalElements))),
+            Math.max(Buffer.byteLength(JSON.stringify(sourceElements())) + 2000,
+              Math.min(48000, 2_800_000 - Buffer.byteLength(JSON.stringify(finalElements)))));
         }
+        threadSwitchElements = adaptive?.elements ?? sourceElements();
         finalElements.push(...threadSwitchElements);
       }
-
       if (!bare && !threadSwitchElements.length && this.threadManager) {
         threadSwitchElements = [{ tag: 'hr', element_id: THREAD_CONTROLS_ID }, managerOpener()];
         finalElements.push(...threadSwitchElements);
@@ -2250,10 +2305,15 @@ Examples:
           this.threadSwitchCardState.set(lastCardId, {
             baseElements: this.plainTextCards.get(messageId)?.has(lastChunkIndex) ? plainTextCard(baseElements) : baseElements,
             threads,
-            activeThreadId, sourceDeviceId: source?.deviceId, remote,
+            activeThreadId, sourceDeviceId: source?.deviceId,
             replyLabel,
             createdAt: Date.now(),
           });
+          if (adaptive) this.threadManager!.bindResponse(adaptive.token, lastCardId, controls =>
+            this.patchAdaptiveControls(lastCardId, messageId, controls), {
+              nodes: this.cardNodeLimit(!!this.inlineFiles?.hasRoot(messageId)) - this.countTaggedNodes(baseElements, true),
+              bytes: this.cardByteLimit(!!this.inlineFiles?.hasRoot(messageId)) - this.cardByteLength(baseElements) - 1,
+            });
         }
       }
 
@@ -2274,7 +2334,7 @@ Examples:
    * Create Feishu Card 2.0 elements for thread switching buttons.
    * Button rows remain directly visible and retain their switching callbacks.
    */
-  private createThreadSwitchElements(threads: ThreadSummary[], activeThreadId?: string, replyLabel?: string, remote: any[] = []): any[] {
+  private createThreadSwitchElements(threads: ThreadSummary[], activeThreadId?: string, replyLabel?: string, remote: any[] = [], opener = true): any[] {
     const orderedThreads = this.orderThreadsForDisplay(threads).slice(0, 10);
     const threadColumns = orderedThreads.map((t) => ({
       tag: 'column',
@@ -2319,7 +2379,7 @@ Examples:
     return [
       { tag: 'hr', ...(this.inlineFiles || this.threadManager ? { element_id: THREAD_CONTROLS_ID } : {}) },
       ...(replyLabel ? [{ tag: 'markdown', content: `📍 **Reply from:** ${replyLabel}` }] : []),
-      ...rows, ...remote, ...(this.threadManager ? [managerOpener()] : []),
+      ...rows, ...remote, ...(this.threadManager && opener ? [managerOpener()] : []),
     ];
   }
 
@@ -2428,7 +2488,26 @@ Examples:
    * Refresh thread switch buttons on a card after the active thread changes.
    * Re-patches the card with updated button states (new active thread highlighted).
    */
+  private async patchAdaptiveControls(cardId: string, rootId: string, controls: any[]): Promise<void> {
+    await this.withMessageLock(rootId, async () => {
+      const state = this.threadSwitchCardState.get(cardId);
+      if (!state) throw new Error('This reply view expired. Reopen /thread.');
+      const elements = [...state.baseElements, ...controls];
+      const reserveFiles = !!this.inlineFiles?.hasRoot(rootId);
+      if (this.countTaggedNodes(elements, true) > this.cardNodeLimit(reserveFiles)
+        || this.cardByteLength(elements) > this.cardByteLimit(reserveFiles)) throw new Error('Open /thread for more device controls.');
+      const content = JSON.stringify({ schema: '2.0', body: { elements: limitCardTables(elements) } });
+      await this.sendCardRequest(content, async body => {
+        const result = await this.patchAssistantCard(cardId, rootId, body);
+        if (result?.code !== 0) throw new Error('Reply controls update was not confirmed. Reopen /thread.');
+        this.workerContexts?.remember(cardId, rootId, body);
+        return result;
+      }, undefined, true, { operation: 'controls', cardId, rootId });
+    });
+  }
+
   async refreshThreadSwitchButtons(cardMessageId: string, deviceId: string, newActiveThreadId?: string): Promise<void> {
+    if (this.threadManager?.hasResponse(cardMessageId)) return this.threadManager.refreshResponse(cardMessageId);
     if (newActiveThreadId === undefined) { newActiveThreadId = deviceId; deviceId = this.store.getCardThread?.(cardMessageId)?.deviceId ?? ''; }
     const rootId = this.workerContexts?.rootFor(cardMessageId) ?? this.inlineFiles?.rootFor(cardMessageId) ?? cardMessageId;
     await this.withMessageLock(rootId, async () => {
@@ -2487,10 +2566,11 @@ Examples:
     }
     if (this.threadManager && ['thread_manager_open', 'thread_manager', 'thread_remote'].includes(parsed.action)) {
       const payload = parsed as any;
+      const current = this.threadManager.callbackCurrent(openId, data.context?.open_message_id, payload);
       const operation = parsed.action === 'thread_manager_open' ? this.threadManager.open(openId).then(() => 'Device manager opened.')
-        : parsed.action === 'thread_remote' ? this.threadManager.shortcut(openId, payload.token)
+        : parsed.action === 'thread_remote' ? this.threadManager.shortcut(openId, payload.token, data.context?.open_message_id)
         : this.threadManager.action(openId, data.context?.open_message_id, payload, data.action.form_value);
-      try { return { toast: { type: 'info', content: await this.threadManager.acknowledge(openId, operation, this.threadManager.callbackCurrent(openId, data.context?.open_message_id, payload)) } }; }
+      try { return { toast: { type: 'info', content: await this.threadManager.acknowledge(openId, operation, current) } }; }
       catch (error) { return { toast: { type: 'error', content: error instanceof Error ? error.message : 'Reopen /thread.' } }; }
     }
     if (parsed.action === 'command_menu') {
