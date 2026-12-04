@@ -13,6 +13,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 - Corrected deployment, protocol, security, backend-switching, and release instructions; marked superseded plans and test reports as historical.
 
+## [1.6.315] - 2026-12-04
+
+### Added
+- Open a dedicated Card 2.0 device picker with `/device` or `/device list`, including when the selected device is offline. Show disambiguated names, connection status, five-device pages, Refresh and explicit Switch buttons; update the original card after a confirmed switch.
+- Bind device-picker callbacks to the owner, delivered card, revision and offered device epoch. Guard queued switches against disconnection and binding changes, retain existing epoch invalidation, and renew only the successful picker's own snapshots. Bound callback acknowledgements and report unconfirmed outcomes honestly.
+- Preserve legacy typed device commands and `/skills`, with the existing text list as card-delivery fallback. No CLI upgrade, alias metadata, thread-manager integration or storage migration is required.
+
 ## [1.6.314] - 2026-12-04
 
 ### Fixed

@@ -267,9 +267,16 @@ export class JsonStore {
     });
   }
 
-  async setUserBinding(openId: string, binding: UserBinding): Promise<void> {
+  async setUserBinding(openId: string, binding: UserBinding, admission?: {
+    beforeWrite(): void;
+    committed(epochs: ReadonlyMap<string, string>): void;
+  }): Promise<void> {
     const copy: UserBinding = { ...binding, devices: binding.devices.map(device => ({ ...device })) };
-    await this.scheduleSave(current => {
+    let savedEpochs: Map<string, string> | undefined;
+    // Interactive admission uses the same FIFO without the background debounce.
+    const save = admission ? this.commitQueued.bind(this) : this.scheduleSave.bind(this);
+    await save(current => {
+      admission?.beforeWrite();
       const deviceToUserMap = { ...current.deviceToUserMap };
       for (const device of copy.devices) deviceToUserMap[device.deviceId] = openId;
       const previous = current.userBindings[openId];
@@ -278,8 +285,12 @@ export class JsonStore {
         if (previous.activeDeviceId) invalidate.add(previous.activeDeviceId);
         if (copy.activeDeviceId) invalidate.add(copy.activeDeviceId);
       }
-      return this.withCardThreads({ ...current, userBindings: { ...current.userBindings, [openId]: copy }, deviceToUserMap }, invalidate);
+      const draft = this.withCardThreads({ ...current, userBindings: { ...current.userBindings, [openId]: copy }, deviceToUserMap }, invalidate);
+      // Capture this exact write's epochs, not epochs from a later queued mutation.
+      if (admission) savedEpochs = new Map(copy.devices.map(device => [device.deviceId, draft.cardThreads!.generations[device.deviceId].epoch]));
+      return draft;
     });
+    if (savedEpochs) admission!.committed(savedEpochs);
   }
 
   getUserBinding(openId: string): UserBinding | null {

@@ -93,6 +93,39 @@ describe('Router durable selected-thread integration', () => {
     return socket;
   }
 
+  it('switches a legacy online device from the dedicated picker and invalidates old thread cards under main semantics', async () => {
+    const context = await createRouter();
+    await context.bindings.bindUser('user-a', 'device-a', 'Laptop');
+    await context.bindings.bindUser('user-a', 'device-b', 'Workstation');
+    await register(context, 'old-thread-card');
+    await startLegacy(context.server, 'device-b');
+    const create = vi.spyOn(context.feishu.client.im.message, 'create').mockResolvedValue({ code: 0, data: { message_id: 'picker' } });
+    const patch = vi.spyOn(context.feishu.client.im.message, 'patch').mockResolvedValue({ code: 0 });
+    const intent = vi.spyOn(context.feishu, 'onDeviceSwitchIntent');
+    await context.feishu.handleCommand('user-a', 'incoming-picker', '/device');
+    const original = JSON.parse((create.mock.calls[0][0] as any).data.content);
+    expect(original.schema).toBe('2.0'); expect(original.header.title.content).toContain('Device settings');
+    expect(JSON.stringify(original)).toContain('Offline');
+    const findSwitch = (elements: any[]): any => elements.flatMap(e => e.columns?.flatMap((c: any) => c.elements) ?? [])
+      .find(e => e.text?.content === 'Switch' && !e.disabled).behaviors[0].value;
+    const action = findSwitch(original.body.elements);
+    expect(await context.feishu.handleCardAction({ operator: { open_id: 'user-a' }, context: { open_message_id: 'picker' },
+      action: { value: action } })).toMatchObject({ toast: { type: 'success' } });
+    expect(intent).toHaveBeenCalledWith('user-a', 'device-b');
+    expect(context.store.getUserBinding('user-a').activeDeviceId).toBe('device-b');
+    expect(context.store.getCardThread('old-thread-card')).toBeUndefined();
+    expect(JSON.stringify(patch.mock.calls.at(-1))).toContain('✓ Workstation');
+    await startLegacy(context.server, 'device-a');
+    const body = JSON.parse((patch.mock.calls.at(-1)[0] as any).data.content).body.elements;
+    const refresh = body.find((e: any) => e.text?.content === 'Refresh').behaviors[0].value;
+    await context.feishu.handleCardAction({ operator: { open_id: 'user-a' }, context: { open_message_id: 'picker' }, action: { value: refresh } });
+    const back = findSwitch(JSON.parse((patch.mock.calls.at(-1)[0] as any).data.content).body.elements);
+    expect(await context.feishu.handleCardAction({ operator: { open_id: 'user-a' }, context: { open_message_id: 'picker' },
+      action: { value: back } })).toMatchObject({ toast: { type: 'success' } });
+    expect(context.store.getUserBinding('user-a').activeDeviceId).toBe('device-a');
+    expect(context.store.getCardThread('old-thread-card')).toBeUndefined();
+  });
+
   async function select(context: any, cardId: string, deviceId: string, threadId: string, openId = 'user-a') {
     await register(context, cardId, threadId, deviceId, openId);
     await (context.server as any).selections.select(openId, deviceId, threadId, threadId);

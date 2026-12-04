@@ -2886,3 +2886,11 @@ actual OIDC authorization still requires a configured GitHub Actions run.
 ## 更新日志
 
 详细版本记录和用户可见变更请查看 [CHANGELOG.md](CHANGELOG.md)。
+
+## Interactive device picker
+
+Send `/device` or `/device list` to open a Device settings card on desktop or mobile Feishu. The card shows the selected device, existing names, stable ID suffixes, full ID details and online/offline status. Click **Switch** beside an online device; the original card updates its selected mark. The current device and offline devices cannot be selected from the card. Use **Refresh**, **Next** and **Previous** to browse five devices per page. A disconnected selected device does not prevent opening the list.
+
+Only the authenticated owner can use an offered target. Controls expire after one hour or a Router restart; changed ownership, revocation or a switch outside that card requires reopening `/device`. A successful switch allows switching back on the same card. A target disconnect before admission keeps the card available for Refresh; repeated clicks while processing only ask you to wait. Interactive switches save immediately without the background debounce. Slow operations acknowledge pending work; an unconfirmed write or card update requires checking a fresh `/device` card before retrying. Card creation failure retains the text list.
+
+Existing `/device <index|id>`, `/device switch`, `/device unbind` and `/skills` commands keep their behavior, including typed selection of offline devices. This Router-only picker requires no CLI upgrade, changes no authentication or storage schema, and adds no aliases or thread manager. Switching retains the existing card-epoch invalidation rules; it does not migrate tasks or sessions.

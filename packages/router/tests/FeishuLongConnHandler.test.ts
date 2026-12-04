@@ -174,6 +174,7 @@ describe('FeishuLongConnHandler', () => {
     };
 
     mockConnectionHub = {
+      getOnlineConnection: vi.fn(),
       getAuthenticatedRoute: vi.fn().mockReturnValue({ openId: 'owner', registrationId: 'authenticated-fixture' }),
       isDeviceOnline: vi.fn(),
       supportsQueueStarted: vi.fn().mockReturnValue(false),
@@ -2977,6 +2978,28 @@ describe('FeishuLongConnHandler', () => {
   });
 
   describe('handleDeviceCommand', () => {
+    it.each([{ args: [] }, { args: ['list'] }])('opens a Card 2.0 device picker without requiring the active device online (%j)', async ({ args }) => {
+      mockBindingManager.getUserBinding.mockResolvedValue({ activeDeviceId: 'd1', devices: [
+        { deviceId: 'd1', deviceName: 'Laptop', boundAt: 1 }, { deviceId: 'd2', deviceName: 'Workstation', boundAt: 2 },
+      ] });
+      mockConnectionHub.getOnlineConnection.mockImplementation(id => id === 'd2' ? {} : undefined);
+      mockClient.im.message.create.mockResolvedValue({ code: 0, data: { message_id: 'device-picker' } });
+      const fallback = vi.spyOn(handler as any, 'handleDeviceList');
+      await (handler as any).handleDeviceCommand('owner', 'event', args);
+      const card = JSON.parse(mockClient.im.message.create.mock.calls[0][0].data.content);
+      expect(card).toMatchObject({ schema: '2.0', header: { template: 'blue', title: { content: '📱 Device settings' } } });
+      expect(JSON.stringify(card)).toContain('Switch'); expect(JSON.stringify(card)).toContain('Offline');
+      expect(fallback).not.toHaveBeenCalled(); expect(mockConnectionHub.sendToDevice).not.toHaveBeenCalled();
+    });
+
+    it.each([undefined, { code: 1 }, { code: 0 }, { data: { message_id: 'unknown' } }])('falls back to the legacy list on an unconfirmed card receipt (%j)', async receipt => {
+      mockBindingManager.getUserBinding.mockResolvedValue({ devices: [{ deviceId: 'd1', deviceName: 'Laptop', boundAt: 1 }] });
+      mockClient.im.message.create.mockResolvedValue(receipt);
+      const reply = vi.spyOn(handler as any, 'replyToMessage').mockResolvedValue(undefined);
+      await (handler as any).handleDeviceCommand('owner', 'event', []);
+      expect(reply).toHaveBeenCalledWith('event', expect.stringContaining('Quick switch: /device'));
+    });
+
     it('should handle list subcommand', async () => {
       const binding = { devices: [{ deviceId: 'd1', deviceName: 'D1' }] };
       mockBindingManager.getUserBinding.mockResolvedValue(binding);

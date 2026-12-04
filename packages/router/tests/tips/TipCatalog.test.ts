@@ -153,6 +153,7 @@ describe('reviewed illustrated tip catalog', () => {
 
   it('illustrates each new workflow with its actual operation controls', () => {
     const markers: Record<string, string[]> = {
+      'device-selection': ['/device', 'Device settings', 'Selected', 'Switch', 'Offline', 'Refresh'],
       'directory-browser': ['Use this directory', 'Parent', 'website'],
       'named-project-thread': ['/thread new website', '/cd', '+ New'],
       'tool-row-details': ['Input', 'Result', 'npm test'],
@@ -234,8 +235,10 @@ describe('reviewed illustrated tip catalog', () => {
     expect(find('file-needs-instruction').detail).toMatch(/\u4e0d\u4f1a\u81ea\u52a8\u542f\u52a8\u4efb\u52a1\u6216\u590d\u5236\u5230\u9879\u76ee\u76ee\u5f55.*\u89e3\u6790\u6709\u8303\u56f4\u9650\u5236/);
     expect(find('image-with-question').action).toContain('\u540c\u4e00\u6761\u98de\u4e66\u5bcc\u6587\u672c\u6d88\u606f');
     expect(find('image-with-question').detail).toMatch(/DSH.*\u8fde\u63a5\u80fd\u529b\u548c\u6240\u9009\u6a21\u578b/);
-    expect(find('device-selection').example).toBe('/device\n/device <index>');
-    expect(find('device-selection').detail).toMatch(/\u4e0d\u4f1a.*\u4efb\u52a1\u3001\u9879\u76ee\u6587\u4ef6\u6216\u4f1a\u8bdd\u5386\u53f2\u8fc1\u79fb/);
+    expect(find('device-selection').example).toContain('/device');
+    expect(find('device-selection').example).toContain('Switch');
+    expect(find('device-selection').detail).toContain('Refresh');
+    expect(find('device-selection').detail).toContain('\u6587\u5b57\u5e8f\u53f7\u5207\u6362');
     expect(find('clear-thread-context').action).toMatch(/\u9000\u51fa\u5df2\u786e\u8ba4.*\/clear.*\/new/);
     expect(find('clear-thread-context').detail).toMatch(/\u5168\u90e8\u540e\u7aef\u548c\u6258\u7ba1\u52a9\u624b.*CLI \u5b9a\u65f6\u4efb\u52a1/);
     expect(find('clear-thread-context').detail).toMatch(/\u5f52\u6863\u5386\u53f2\u3001\u767b\u5f55\u548c\u8bbe\u7f6e\u4fdd\u7559.*\u5176\u4ed6\u7ebf\u7a0b\u4e0d\u53d7\u5f71\u54cd/);

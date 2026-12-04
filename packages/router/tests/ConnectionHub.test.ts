@@ -26,6 +26,19 @@ describe('ConnectionHub', () => {
   });
   afterEach(() => { vi.useRealTimers(); });
 
+  it('captures only the current open socket for Router-owned device controls', () => {
+    expect(hub.getOnlineConnection('device')).toBeUndefined();
+    hub.registerConnection('device', mockWs);
+    expect(hub.getOnlineConnection('device')).toBe(mockWs);
+    const replacement = { ...mockWs };
+    hub.registerConnection('device', replacement);
+    expect(hub.getOnlineConnection('device')).toBe(replacement);
+    replacement.readyState = WebSocket.CLOSED;
+    expect(hub.getOnlineConnection('device')).toBeUndefined();
+    hub.unregisterConnection('device');
+    expect(hub.getOnlineConnection('device')).toBeUndefined();
+  });
+
   it('drops the authenticated route on socket reuse, replacement, and disconnect', () => {
     hub.registerConnection('device', mockWs);
     hub.setAuthenticatedRoute('device', mockWs, 'owner', 'first');

@@ -24,6 +24,7 @@ import type { SelectionFence } from '../binding/ThreadSelectionManager';
 import type { WorkerContextCards } from './WorkerContextCards';
 import type { SettingsCards } from './SettingsCards';
 import { CommandMenu, commandMenuHeader } from './CommandMenu';
+import { DevicePicker, devicePickerHeader } from './DevicePicker';
 import { isRetiredMachineCommand, RETIRED_MACHINE_COMMAND_MESSAGE } from './RetiredCommands';
 import { CARD_TABLE_LIMIT, countCardTables, isCardMarkdownParseError, isCardTableLimitError, limitCardTables, plainTextCard, prepareTableElements } from '../utils/CardTables';
 
@@ -73,6 +74,7 @@ function formatUtcDateTime(timestamp: number): string {
  * Uses Feishu SDK's WSClient for WebSocket long connection
  */
 export class FeishuLongConnHandler {
+  private readonly devicePicker: DevicePicker;
   private readonly cardDiagnostics = new CardDeliveryDiagnostics();
   bindDiagnosticTask(cardId: string, taskId: string): void { this.cardDiagnostics.bind(cardId, taskId); }
   workerContexts?: WorkerContextCards;
@@ -133,6 +135,25 @@ export class FeishuLongConnHandler {
       appType: lark.AppType.SelfBuild,
       domain: lark.Domain.Feishu,
       logger: safeSdkLogger(),
+    });
+    this.devicePicker = new DevicePicker({
+      bindings: this.bindingManager,
+      connection: deviceId => this.connectionHub?.getOnlineConnection(deviceId),
+      create: async (owner, elements) => {
+        const result = await this.client.im.message.create({ params: { receive_id_type: 'open_id' },
+          data: { receive_id: owner, msg_type: 'interactive', uuid: uuidv4(),
+            content: JSON.stringify({ schema: '2.0', header: devicePickerHeader, body: { elements } }) } });
+        const id = result?.data?.message_id;
+        return result?.code === 0 && typeof id === 'string' && id.trim() ? id : null;
+      },
+      patch: async (cardId, elements) => {
+        const result = await this.client.im.message.patch({ path: { message_id: cardId },
+          data: { content: JSON.stringify({ schema: '2.0', header: devicePickerHeader, body: { elements } }) } });
+        return result?.code === 0;
+      },
+      notify: (owner, text) => this.sendMessage(owner, text),
+      beginSwitch: (owner, device) => { this.onDeviceSwitchIntent?.(owner, device); },
+      switched: async (owner, oldDevice, device) => { await this.onDeviceSwitch?.(owner, oldDevice ?? undefined, device); },
     });
   }
 
@@ -676,6 +697,8 @@ export class FeishuLongConnHandler {
    */
   private async handleDeviceCommand(openId: string, messageId: string, args: string[]): Promise<void> {
     try {
+      if ((args.length === 0 || args.length === 1 && args[0].toLowerCase() === 'list')
+        && await this.devicePicker.open(openId)) return;
       const binding = await this.bindingManager.getUserBinding(openId);
       if (!binding) {
         await this.replyToMessage(
@@ -2342,6 +2365,9 @@ Examples:
 
     if (!parsed || typeof parsed !== 'object') return;
     this.recordUserActivity(openId);
+    if (parsed.action === 'device_picker') {
+      return this.devicePicker.callback(openId, data.context?.open_message_id, parsed);
+    }
     if (parsed.action === 'command_menu') {
       const click = this.clickCommandMenu(openId, data.context?.open_message_id, parsed, data.action.form_value)
         .then(content => ({ type: 'info', content }), error => ({
@@ -2680,6 +2706,7 @@ Examples:
    */
   async stop(): Promise<void> {
     this.cardDiagnostics.close();
+    await this.devicePicker.stop();
     try {
       console.log('Stopping Feishu WebSocket connection...');
 

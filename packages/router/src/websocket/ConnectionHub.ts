@@ -92,6 +92,12 @@ export class ConnectionHub {
     return this.connections.get(deviceId) === ws;
   }
 
+  /** Capture a live socket for a Router-owned control without changing authentication. */
+  getOnlineConnection(deviceId: string): WebSocket | undefined {
+    const connection = this.connections.get(deviceId);
+    return connection?.readyState === WebSocket.OPEN ? connection : undefined;
+  }
+
   unregisterConnection(deviceId: string, ws?: WebSocket): boolean {
     if (ws && !this.isCurrentConnection(deviceId, ws)) return false;
     this.connections.delete(deviceId);

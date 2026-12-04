@@ -232,16 +232,27 @@ export class BindingManager {
     });
   }
 
-  async switchActiveDevice(openId: string, deviceId: string, expectedEpoch?: string, onAdmitted?: () => void): Promise<boolean> {
+  async switchActiveDevice(openId: string, deviceId: string, expectedEpoch?: string, onAdmitted?: () => void,
+    admission?: { current(): boolean; committed(epochs: ReadonlyMap<string, string>): void }): Promise<boolean> {
     return this.mutate(async () => {
+      if (admission && !admission.current()) return false;
       if (expectedEpoch !== undefined && (!expectedEpoch || this.getCardThreadEpoch(openId, deviceId) !== expectedEpoch)) return false;
       const binding = this.store.getUserBinding(openId);
       if (!binding?.devices.some(device => device.deviceId === deviceId)) return false;
-      onAdmitted?.();
+      if (!admission) onAdmitted?.();
       binding.devices = binding.devices.map(device => ({ ...device, isActive: device.deviceId === deviceId }));
       binding.activeDeviceId = deviceId;
       binding.updatedAt = Date.now();
-      await this.store.setUserBinding(openId, binding);
+      if (admission) await this.store.setUserBinding(openId, binding, {
+        beforeWrite: () => {
+          if (!admission.current() || this.getCardThreadEpoch(openId, deviceId) !== expectedEpoch) {
+            throw new Error('Device selection expired before admission. Reopen /device.');
+          }
+          onAdmitted?.();
+        },
+        committed: epochs => admission.committed(epochs),
+      });
+      else await this.store.setUserBinding(openId, binding);
       return true;
     });
   }
