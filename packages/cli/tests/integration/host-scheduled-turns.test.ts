@@ -260,7 +260,7 @@ async function fixture(root: string, backend: Backend, executorFactory?: Executo
       const service = initialization.mock.instances.at(-1);
       if (service) await service['deliveryTail'];
     }
-    async function receipt(index: number, scheduleId: string, output: string, cardExpired = false) {
+    async function receipt(index: number, scheduleId: string, output: string) {
       const starts = () => feishu.sendStreamingStart.mock.calls.filter(([, intro]) => intro?.includes('Scheduled task result'));
       await vi.waitFor(() => expect(starts()).toHaveLength(index + 1), wait);
       const [owner, intro, name, cwd, id, initialElements] = starts()[index];
@@ -282,8 +282,7 @@ async function fixture(root: string, backend: Backend, executorFactory?: Executo
       expect([recipient, directory, replyThread]).toEqual([openId, root, thread.id]);
       expect(JSON.stringify(elements)).toContain(output);
       const cardThread = await feishu.setOnResolveThread.mock.calls[0][0](`card-${id}`, openId);
-      if (cardExpired) expect(cardThread).toBeUndefined();
-      else expect(cardThread).toMatchObject({ threadId: thread.id, deviceId });
+      expect(cardThread).toMatchObject({ threadId: thread.id, deviceId });
       return id!;
     }
     function expectTurn(index: number, due: number) {
@@ -333,9 +332,20 @@ async function fixture(root: string, backend: Backend, executorFactory?: Executo
         const binding = store.getUserBinding(openId)!;
         const devices = [...binding.devices, { ...binding.devices[0], deviceId: 'second-device', isActive: false }];
         const firstEpoch = store.getCardThreadEpoch(openId, deviceId);
+        const scheduleEpoch = store.getCardThreadEpoch(openId, deviceId, 'schedule');
+        const firstRevision = store.getSelectionRevision(openId);
         await store.setUserBinding(openId, { ...binding, activeDeviceId: 'second-device', devices });
+        expect(store.getUserBinding(openId)?.activeDeviceId).toBe('second-device');
+        const switchedRevision = store.getSelectionRevision(openId);
+        expect(switchedRevision).toBeGreaterThan(firstRevision);
+        expect(store.getCardThreadEpoch(openId, deviceId)).toBe(firstEpoch);
+        expect(store.getCardThreadEpoch(openId, deviceId, 'schedule')).toBe(scheduleEpoch);
         await store.setUserBinding(openId, { ...binding, devices });
-        expect(store.getCardThreadEpoch(openId, deviceId)).not.toBe(firstEpoch);
+        expect(store.getUserBinding(openId)?.activeDeviceId).toBe(deviceId);
+        // An ABA selection invalidates picker intent without revoking reply or schedule ownership.
+        expect(store.getSelectionRevision(openId)).toBeGreaterThan(switchedRevision);
+        expect(store.getCardThreadEpoch(openId, deviceId)).toBe(firstEpoch);
+        expect(store.getCardThreadEpoch(openId, deviceId, 'schedule')).toBe(scheduleEpoch);
       },
       droppedAcks, resultAttempts, dropScheduleAcks: (drop: boolean) => { loseScheduleAcks = drop; },
       rebind: async () => { await store.deleteUserBinding(openId); await bind(otherOwner); },
@@ -702,11 +712,14 @@ describe('Host-timed scheduled turns over the local Router', () => {
       await advanceTo(hour + minute);
       await vi.waitFor(() => expect(h.droppedAcks.size).toBe(1), wait);
       const [resultId] = h.droppedAcks;
+      const originalRoute = h.cardRoute(`card-${resultId}`);
+      expect(originalRoute).toMatchObject({ openId, deviceId, threadId: h.thread.id });
       expect((await h.catalog()).pending).toMatchObject([{ id: resultId, scheduleId }]);
       h.dropScheduleAcks(false);
       await h.switchDevices();
       await h.restart();
-      expect(await h.receipt(0, scheduleId, 'Provider reply 1', true)).toBe(resultId);
+      expect(await h.receipt(0, scheduleId, 'Provider reply 1')).toBe(resultId);
+      expect(h.cardRoute(`card-${resultId}`)).toEqual(originalRoute);
       await vi.waitFor(async () => expect((await h.catalog()).pending).toEqual([]), wait);
       expect(h.resultAttempts).toEqual([resultId, resultId]);
       expect(h.turns).toHaveLength(1);
