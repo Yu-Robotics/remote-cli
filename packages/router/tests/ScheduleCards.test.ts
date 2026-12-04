@@ -11,7 +11,8 @@ function fixture(count = 1, rule = '* * * * * (UTC)', prepare?: (menu: ScheduleM
     entries: Array.from({ length: count }, (_, index) => ({ value: `choice-${index}`, id: `schedule-${index}`, backend: 'claude',
       state: 'active', rule, prompt: '<at id="all">**synthetic**</at>', canCancel: true })) };
   prepare?.(menu);
-  const transport = { ownsDevice: vi.fn(async () => true), captureOwnership: () => () => true,
+  const transport = { deviceLabel: (_owner: string, device: string) => `Source ${device}`,
+    ownsDevice: vi.fn(async () => true), captureOwnership: () => () => true,
     available: vi.fn(() => true), send: vi.fn(async () => true), update: vi.fn(async () => {}) };
   const cards = new ScheduleCards(transport);
   const present = cards.present({ openId: 'owner', deviceId: 'device', expectedThreadId: 'original-thread', menu })!;
@@ -30,6 +31,15 @@ function fixture(count = 1, rule = '* * * * * (UTC)', prepare?: (menu: ScheduleM
 afterEach(() => { vi.useRealTimers(); });
 
 describe('ScheduleCards', () => {
+  it('keeps its original device attribution when the schedule status is refreshed', async () => {
+    const f = fixture();
+    expect(JSON.stringify(f.latest())).toContain('Device: Source device');
+    await f.click('refresh');
+    await f.settle();
+    await f.result();
+    expect(JSON.stringify(f.latest())).toContain('Device: Source device');
+    f.cards.destroy();
+  });
   it('accepts eight known backends with expanded support and three on legacy connections', () => {
     const f = fixture();
     for (const backend of ['claude', 'agy', 'dsh', 'codex', 'opencode', 'kimi', 'zcode', 'pi']) {

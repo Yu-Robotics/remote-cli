@@ -1,3 +1,4 @@
+import { executionKey } from '../src/utils/ExecutionKey';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import fs from 'fs/promises';
 import os from 'os';
@@ -258,7 +259,7 @@ describe('automatic file enrollment over the existing connection', () => {
       expect((await callback(renewed, 'owner', 'approval-card'))?.toast.content).toContain('approved');
       await waitFor(m => m.type === 'output_registered');
       await vi.waitFor(() => expect(panel().elements.some((e: any) => e.behaviors?.[0]?.value.action === 'output_file')).toBe(true));
-      const migrated = inline.ownerFor(owner.messageId);
+      const migrated = inline.ownerFor(owner.deviceId, owner.messageId);
       expect(migrated).toMatchObject({ messageId: owner.messageId, deviceId: 'device', threadId: 'original-thread', generation: 3 });
       expect(migrated.epoch).not.toBe(owner.epoch);
       expect(await inline.allows(migrated, 'original-card')).toBe(true);
@@ -274,12 +275,43 @@ describe('automatic file enrollment over the existing connection', () => {
     } finally { await Promise.allSettled(work); await files?.destroy(); }
   });
 
+  it('retains separate approval parents for same-ID executions on two devices', async () => {
+    await start();
+    const internal = server as any;
+    await internal.bindingManager.bindUser('owner', 'sibling-device', 'Synthetic sibling');
+    const explicit = vi.spyOn(internal.automaticFileEnrollment, 'requestExplicit').mockResolvedValue('Approval requested');
+    vi.spyOn(internal.automaticFileEnrollment, 'canRecover').mockReturnValue(true);
+    vi.spyOn(internal.feishuLongConnHandler, 'patchInlineOutputCard').mockResolvedValue(undefined);
+    const inline = internal.inlineFileCards;
+    const parents = [];
+    for (const deviceId of ['device', 'sibling-device']) {
+      const owner = { messageId: 'same-request', rootId: `card-${deviceId}`, openId: 'owner', deviceId,
+        threadId: 'thread', generation: 3, epoch: internal.selections.capture('owner', deviceId).epoch };
+      parents.push(owner);
+      internal.pendingOutputDevices.add(deviceId); internal.attachmentHintStatus.set(deviceId, 'approval');
+      await inline.admit(owner);
+      inline.remember(owner.rootId, owner.rootId, JSON.stringify({ schema: '2.0', body: { elements: [{ tag: 'markdown', content: 'Answer' }] } }));
+      await inline.bind(owner.rootId, owner.rootId);
+      await inline.hints(deviceId, { messageId: owner.messageId, threadId: owner.threadId, generation: 3, names: ['report.csv'] }, 'approval');
+      const parent = inline.parents.get(executionKey(deviceId, owner.messageId));
+      expect(await inline.requestApproval('owner', owner.rootId, { id: parent.token, generation: 3 })).toBe('Approval requested');
+    }
+    expect(internal.approvalOutputParents.size).toBe(2);
+    for (const owner of parents) {
+      expect(internal.approvalOutputParents.get(executionKey(owner.deviceId, owner.messageId))).toEqual(owner);
+      expect(explicit).toHaveBeenCalledWith(owner.deviceId, owner.openId, owner.epoch);
+    }
+    expect(internal.preparedOutputParents.size).toBe(0);
+  });
+
   it('retains preparation across session replacement while refreshing the original card', async () => {
     await start();
     const internal = server as any;
     const owner = { messageId: 'original-reply', rootId: 'original-card', openId: 'owner', deviceId: 'device',
       threadId: 'original-thread', generation: 3, epoch: internal.selections.capture('owner', 'device').epoch };
-    internal.preparedOutputParents.set(owner.messageId, owner);
+    internal.preparedOutputParents.set(executionKey(owner.deviceId, owner.messageId), owner);
+    const sibling = { ...owner, deviceId: 'sibling-device', rootId: 'sibling-card', epoch: 'sibling-epoch' };
+    internal.preparedOutputParents.set(executionKey(sibling.deviceId, sibling.messageId), sibling);
     internal.pendingOutputDevices.add('device');
     internal.outputSessions.set('device', { id: 'old-session', openId: 'owner' });
     internal.readyOutputSessions.set('device', 'old-session');
@@ -294,13 +326,16 @@ describe('automatic file enrollment over the existing connection', () => {
     internal.readyOutputSessions.delete('device');
     release.resolve(); await first;
     expect(send).not.toHaveBeenCalled();
-    expect(internal.preparedOutputParents.get(owner.messageId)).toEqual(owner);
+    expect(internal.preparedOutputParents.get(executionKey(owner.deviceId, owner.messageId))).toEqual(owner);
     internal.readyOutputSessions.set('device', 'new-session');
     await internal.drainPendingOutputs('device');
     expect(send).toHaveBeenCalledOnce();
     expect(send).toHaveBeenCalledWith('device', { type: 'prepare_pending_output', messageId: owner.messageId,
       openId: owner.openId, threadId: owner.threadId, generation: 3 });
-    expect(internal.preparedOutputParents.has(owner.messageId)).toBe(false);
+    expect(internal.preparedOutputParents.has(executionKey(owner.deviceId, owner.messageId))).toBe(false);
+    expect(internal.preparedOutputParents.get(executionKey(sibling.deviceId, sibling.messageId))).toEqual(sibling);
+    expect(internal.inlineFileCards.refresh).toHaveBeenCalledWith(owner.deviceId, owner.messageId);
+    expect(internal.inlineFileCards.refresh).not.toHaveBeenCalledWith(sibling.deviceId, sibling.messageId);
   });
 
   it.each([true, false])('never prompts an already manually approved device with auto enrollment %s', async autoEnroll => {

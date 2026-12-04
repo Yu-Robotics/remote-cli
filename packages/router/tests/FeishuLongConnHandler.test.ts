@@ -26,6 +26,25 @@ describe('FeishuLongConnHandler', () => {
   let mockConnectionHub: any;
   let mockClient: any;
 
+  it('rejects failed or unconfirmed interactive patches and retains their header', async () => {
+    const header = { title: { tag: 'plain_text', content: 'Devices & threads' } };
+    for (const response of [{ code: 123 }, {}]) {
+      mockClient.im.message.patch.mockResolvedValueOnce(response);
+      await expect(handler.updateApprovalCard('manager', [], header)).rejects.toThrow('not confirmed');
+    }
+    mockClient.im.message.patch.mockResolvedValueOnce({ code: 0 });
+    await expect(handler.updateApprovalCard('manager', [], header)).resolves.toBeUndefined();
+    expect(JSON.parse(mockClient.im.message.patch.mock.calls.at(-1)[0].data.content).header).toEqual(header);
+  });
+
+  it('reports manager creation failure as an error toast instead of success', async () => {
+    handler.threadManager = { open: vi.fn().mockRejectedValue(new Error('Could not open device controls. Retry /thread.')),
+      acknowledge: (_owner: string, operation: Promise<string>) => operation, callbackCurrent: () => () => true } as any;
+    const result = await handler.handleCardAction({ operator: { open_id: 'owner' },
+      action: { value: { action: 'thread_manager_open' } } });
+    expect(result).toEqual({ toast: { type: 'error', content: 'Could not open device controls. Retry /thread.' } });
+  });
+
   it('preserves a full fenced schedule instruction through ordinary cards and text fallback', async () => {
     const prefix = 'Synthetic \u4efb\u52a1 \ud83d\ude80\r\n  spaces  \r\n````example\n![image](https://example.com/image.png)\n| a | b |\n| --- | --- |\n<details><summary>Literal</summary>Body</details>\n````\n';
     const prompt = prefix + 'x'.repeat(16384 - Buffer.byteLength(prefix + '\nEnd', 'utf8')) + '\nEnd';
@@ -212,7 +231,7 @@ describe('FeishuLongConnHandler', () => {
     }));
 
     const queueRoute = { openId: 'ou_123', deviceId: 'device-1', threadId: 't1', queueId: 'q-1',
-      epoch: 'original-generation', expiresAt: Date.now() + 60_000 };
+      epoch: 'binding', expiresAt: Date.now() + 60_000 };
     handler = new FeishuLongConnHandler({
       appId: 'test_app_id',
       appSecret: 'test_app_secret',
@@ -381,6 +400,48 @@ describe('FeishuLongConnHandler', () => {
     expect(console.info).toHaveBeenCalledWith('[DeliveryDiagnostics]', expect.objectContaining({ operation: 'finalize', status: 'success' }));
   });
 
+  it('drops remote shortcuts first and retains manager/source controls within reserved file-card limits', async () => {
+    const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'manager-card-budget-')));
+    const inline = new InlineFileCards(path.join(root, 'journal'), { owns: async () => true, rows: () => [], patch: async () => {} });
+    handler.inlineFiles = inline;
+    handler.threadManager = { recent: () => ['one', 'two'].map(token => ({ tag: 'button', text: { tag: 'plain_text', content: token },
+      behaviors: [{ type: 'callback', value: { action: 'thread_remote', token } }] })) } as any;
+    let number = 0;
+    const delivered = new Map<string, any[]>();
+    mockClient.im.message.create.mockImplementation(async ({ data }) => {
+      const id = `card-${++number}`; delivered.set(id, JSON.parse(data.content).body.elements); return { code: 0, data: { message_id: id } };
+    });
+    mockClient.im.message.patch.mockImplementation(async ({ path, data }) => {
+      delivered.set(path.message_id, JSON.parse(data.content).body.elements); return { code: 0 };
+    });
+    mockBindingManager.getActiveDevice.mockResolvedValue({ deviceId: 'other-device' });
+    handler.setOnResolveActiveThread(async () => ({ threadId: 'same-id', threadName: 'Other thread' }));
+    try {
+      const card = await handler.sendStreamingStart('owner', 'Working', undefined, undefined, 'request', undefined, 'source-device');
+      await inline.admit({ rootId: card!, messageId: 'request', openId: 'owner', deviceId: 'source-device', epoch: 'binding', threadId: 'same-id' });
+      const body = Array.from({ length: 130 }, (_, i) => ({ tag: 'markdown', content: `Body ${i}` }));
+      const threads = Array.from({ length: 10 }, (_, i) => ({ id: i ? `thread-${i}` : 'same-id', name: i ? `Thread ${i}` : 'default', status: 'idle' as const }));
+      expect(await handler.finalizeStreamingMessage(card!, body, undefined, 'owner', undefined, 'Original', threads, 'same-id')).toBe(true);
+      const pages = [...delivered.values()];
+      for (const page of pages) expect((handler as any).countTaggedNodes(page, true)).toBeLessThanOrEqual(140);
+      const wire = JSON.stringify(pages);
+      expect(wire).toContain('thread_manager_open'); expect(wire).not.toContain('thread_remote');
+      expect(wire).toContain('assistant_threads'); expect(wire).not.toContain('✓');
+      for (let i = 0; i < 130; i++) expect(pages.flat().filter(e => e.content === `Body ${i}`)).toHaveLength(1);
+    } finally { await inline.destroy(); await fs.rm(root, { recursive: true, force: true }); }
+  });
+
+  it('escapes thread and directory markup and keeps immutable device labels on patches', async () => {
+    handler.deviceLabel = () => 'Laptop <demo>';
+    mockClient.im.message.create.mockResolvedValue({ code: 0, data: { message_id: 'escaped-card' } });
+    mockClient.im.message.patch.mockResolvedValue({ code: 0 });
+    await handler.sendStreamingStart('owner', 'Working', '**thread**', '<at id=all>directory</at>', 'request', undefined, 'device');
+    await handler.updateStreamingMessage('escaped-card', [{ tag: 'markdown', content: 'Output' }], 'owner');
+    const wire = JSON.stringify(mockClient.im.message.patch.mock.calls);
+    expect(wire).toContain('Laptop &lt;demo&gt;'); expect(wire).not.toContain('<at id=all>');
+    expect(wire).not.toContain('****thread****');
+  });
+
   describe('sendMessage', () => {
     it('captures a queued file destination before waiting for the previous upload', async () => {
       let activeDevice = 'device-a';
@@ -411,7 +472,7 @@ describe('FeishuLongConnHandler', () => {
     it('rejects a queued file invalidated by a later device-switch intent', async () => {
       let revision = 0;
       let release!: () => void;
-      const capture = vi.fn((openId: string, deviceId: string) => ({ openId, deviceId, revision, epoch: 'synthetic-epoch' }));
+      const capture = vi.fn((openId: string, deviceId: string) => ({ openId, deviceId, revision, epoch: 'binding' }));
       handler.setOnCaptureSelection(capture);
       handler.setOnValidateSelection(fence => fence.revision === revision);
       handler.setOnResolveActiveThread(async () => ({ threadId: 'thread-a', threadName: 'A' }));
@@ -440,6 +501,7 @@ describe('FeishuLongConnHandler', () => {
       handler.onFileMessage = vi.fn(() => new Promise(resolve => { complete = () => { ready = true; resolve(); }; }));
       handler.onResolveFile = () => ready ? { id: 'a'.repeat(64), deviceId: 'original', threadId: 'thread-1' } : undefined;
       mockBindingManager.getActiveDevice.mockResolvedValue({ deviceId: 'original' });
+      mockBindingManager.getUserDevices.mockResolvedValue([{ deviceId: 'original' }]);
       const event = (type: string, id: string, content: object, parent_id?: string) => ({ sender: { sender_id: { open_id: 'owner' } }, message: { message_type: type, message_id: id, content: JSON.stringify(content), parent_id } });
       const file = (handler as any).handleMessageEvent(event('file', 'file_message', { file_key: 'file_key', file_name: 'report.pdf' }));
       await vi.waitFor(() => expect(handler.onFileMessage).toHaveBeenCalled());
@@ -451,6 +513,7 @@ describe('FeishuLongConnHandler', () => {
     });
     it('does not let failed admission feedback poison subsequent files or abort commands', async () => {
       mockBindingManager.getActiveDevice.mockResolvedValue({ deviceId: 'device' });
+      mockBindingManager.getUserDevices.mockResolvedValue([{ deviceId: 'device' }]);
       const reply = vi.spyOn(handler as any, 'replyToMessage').mockRejectedValue(new Error('Feishu unavailable'));
       handler.onFileMessage = vi.fn().mockRejectedValueOnce(new Error('quota')).mockResolvedValue(undefined);
       const event = (id: string) => ({ sender: { sender_id: { open_id: 'owner' } }, message: { message_type: 'file', message_id: id, content: JSON.stringify({ file_key: 'key', file_name: 'data.txt' }) } });
@@ -901,7 +964,7 @@ describe('FeishuLongConnHandler', () => {
         expect(await handler.finalizeStreamingMessage(owner.rootId, [{ tag: 'markdown', content: 'Final answer' }], undefined, 'owner', undefined, 'default', threads, 'thread')).toBe(true);
         expect(latest()).not.toContain('output_files_inline'); ready = true;
         if (status === 'disabled') await inline.hints('device', { messageId: 'request', threadId: 'thread', generation: 1, names: ['report.csv'] }, 'disabled');
-        else await inline.refresh('request');
+        else await inline.refresh('device', 'request');
         let panel = visibleFiles(latest(), status === 'ready' ? 16 : 1);
         if (status === 'ready') {
           const next = panel.elements.find((e: any) => e.text?.content === 'Next'); await inline.page('owner', owner.rootId, next.behaviors[0].value);
@@ -924,7 +987,7 @@ describe('FeishuLongConnHandler', () => {
         for (const element of legacy.body.elements) if (['assistant_footer', 'assistant_threads'].includes(element.element_id)) delete element.element_id;
         saved.parents[0].base = JSON.stringify(legacy); await fs.writeFile(journal, JSON.stringify(saved));
         const beforeRecovery = mockClient.im.message.patch.mock.calls.length;
-        inline = make(); handler.inlineFiles = inline; await inline.refresh('request');
+        inline = make(); handler.inlineFiles = inline; await inline.refresh('device', 'request');
         expect(mockClient.im.message.patch.mock.calls.length).toBeGreaterThan(beforeRecovery);
         panel = visibleFiles(latest(), status === 'ready' ? 16 : 1);
         expect(latest()).toContain('Refreshed answer'); expect(mockClient.im.message.create).toHaveBeenCalledTimes(1);
@@ -970,7 +1033,7 @@ describe('FeishuLongConnHandler', () => {
         const all = creates.concat(mockClient.im.message.patch.mock.calls).map(([v]: any) => v.data.content).join('');
         for (let i = 0; i < 230; i++) expect(all).toContain(`Body ${i}`);
         expect(creates.every(([v]: any) => !v.data.content.includes('File ready'))).toBe(true);
-        const before = creates.length; await inline.refresh('request'); expect(mockClient.im.message.create).toHaveBeenCalledTimes(before);
+        const before = creates.length; await inline.refresh('device', 'request'); expect(mockClient.im.message.create).toHaveBeenCalledTimes(before);
       } finally { await inline.destroy(); home.mockRestore(); await fs.rm(root, { recursive: true, force: true }); }
     });
     it('binds the actual final body page when a previously longer stream leaves surplus cards', async () => {
@@ -1840,6 +1903,7 @@ describe('FeishuLongConnHandler', () => {
   describe('finalizeStreamingMessage with chunking', () => {
     beforeEach(() => {
       mockBindingManager.getActiveDevice.mockResolvedValue({ deviceId: 'device' });
+      mockBindingManager.getUserDevices.mockResolvedValue([{ deviceId: 'device' }]);
     });
     const getRows = (elements: any[]) => elements.filter(element => element.tag === 'column_set'
       && element.columns?.some(column => ['switch_thread', 'new_thread'].includes(column.elements?.[0]?.behaviors?.[0]?.value?.action)));
@@ -1893,6 +1957,7 @@ describe('FeishuLongConnHandler', () => {
       expect(refreshed).toContainEqual({ tag: 'markdown', content: '📍 **Reply from:** default · project' });
       mockBindingManager.getUserBinding.mockResolvedValue({ openId: 'owner', devices: [{ deviceId: 'device' }] });
       mockBindingManager.getActiveDevice.mockResolvedValue({ deviceId: 'device' });
+      mockBindingManager.getUserDevices.mockResolvedValue([{ deviceId: 'device' }]);
       mockConnectionHub.isDeviceOnline.mockReturnValue(true);
       mockConnectionHub.sendToDevice.mockResolvedValue(true);
       mockClient.im.message.create.mockResolvedValue({ data: { message_id: 'next-card' } });
@@ -1950,10 +2015,10 @@ describe('FeishuLongConnHandler', () => {
       const finalBody = [...(handler as any).createResponseHeaderElements('thread-1', '/workspace/project'),
         ...body, { tag: 'markdown', content: '✅ Completed' }, ...controls];
       expect((handler as any).countTaggedNodes(finalBody)).toBe(total);
-      expect((handler as any).countTaggedNodes(finalBody, true)).toBe(total + 1);
-      expect((handler as any).checkIfElementsNeedSplitting(finalBody)).toBe(total + 1 > 180);
+      expect((handler as any).countTaggedNodes(finalBody, true)).toBe(total + 2);
+      expect((handler as any).checkIfElementsNeedSplitting(finalBody)).toBe(total + 2 > 180);
       expect(await handler.finalizeStreamingMessage('root', body, undefined, 'owner', '/workspace/project', 'thread-1', threads, 't0')).toBe(true);
-      expect(mockClient.im.message.create.mock.calls.length).toBe(total === 179 ? 0 : 1);
+      expect(mockClient.im.message.create.mock.calls.length).toBe(1);
       const allElements = [...delivered.values()].flat();
       expect(getButtons(allElements)).toHaveLength(11);
       expect(getButtons(allElements).at(-1).disabled).toBe(true);
@@ -2870,7 +2935,7 @@ describe('FeishuLongConnHandler', () => {
     it('should route /device command', async () => {
       const spy = vi.spyOn(handler as any, 'handleDeviceCommand').mockResolvedValue(undefined);
       await (handler as any).handleCommand('ou_123', 'msg_1', '/device list');
-      expect(spy).toHaveBeenCalledWith('ou_123', 'msg_1', ['list']);
+      expect(spy).toHaveBeenCalledWith('ou_123', 'msg_1', ['list'], '/device list');
     });
 
     it('should route /help command', async () => {
@@ -3074,6 +3139,17 @@ describe('FeishuLongConnHandler', () => {
   });
 
   describe('handleDeviceSwitch', () => {
+    it('keeps punctuation in device labels unescaped in plain-text replies', async () => {
+      const binding = { devices: [{ deviceId: 'd1', deviceName: 'my-box.local' }] };
+      mockBindingManager.getUserBinding.mockResolvedValue(binding);
+      mockBindingManager.switchActiveDevice.mockResolvedValue(true);
+      mockBindingManager.getActiveDevice.mockResolvedValue(binding.devices[0]);
+      const replySpy = vi.spyOn(handler as any, 'replyToMessage').mockResolvedValue(undefined);
+      await (handler as any).handleDeviceSwitch('owner', 'message', 'd1');
+      expect(replySpy).toHaveBeenCalledWith('message', expect.stringContaining('my-box.local'));
+      expect(replySpy.mock.calls.at(-1)![1]).not.toContain('my\\-box');
+    });
+
     it('should switch active device by ID', async () => {
       const binding = { devices: [{ deviceId: 'd1', deviceName: 'D1' }] };
       mockBindingManager.getUserBinding.mockResolvedValue(binding);
@@ -3216,7 +3292,7 @@ describe('FeishuLongConnHandler', () => {
       expect(await trigger('other', 'menu')).toMatchObject({ toast: { type: 'error' } });
       expect(await trigger('owner', 'copy')).toMatchObject({ toast: { type: 'error' } });
       expect(await trigger('owner', 'menu')).toMatchObject({ toast: { type: 'info' } });
-      expect(pass).toHaveBeenCalledWith('owner', 'menu', '/model', '/model', 'project', 'Project', 'desktop', false, fence, true);
+      expect(pass).toHaveBeenCalledWith('owner', 'menu', '/model', '/model', 'project', 'Project', 'desktop', false, fence, true, undefined, expect.any(Function), false, 'selected');
       handler.setOnValidateSelection(() => false);
       expect(await trigger('owner', 'menu', 1)).toMatchObject({ toast: { type: 'error' } });
       expect(pass).toHaveBeenCalledTimes(1);
@@ -3506,7 +3582,7 @@ describe('FeishuLongConnHandler', () => {
       const result = await handler.handleCardAction(data);
 
       expect(onCardSwitchThread).toHaveBeenCalledWith('ou_123', 'card_1', 't1', 'T1');
-      expect(refreshSpy).toHaveBeenCalledWith('card_1', 't1');
+      expect(refreshSpy).toHaveBeenCalledWith('card_1', '', 't1');
       expect(result).toEqual({ toast: expect.objectContaining({ content: 'Switched to: T1' }) });
     });
 
@@ -3585,6 +3661,7 @@ describe('FeishuLongConnHandler', () => {
     it('should send a queue action once and update the original card', async () => {
       mockBindingManager.getUserBinding.mockResolvedValue({});
       mockBindingManager.getActiveDevice.mockResolvedValue({ deviceId: 'device-1' });
+      mockBindingManager.getUserDevices.mockResolvedValue([{ deviceId: 'device-1' }]);
       mockConnectionHub.isDeviceOnline.mockReturnValue(true);
       mockConnectionHub.sendToDevice.mockResolvedValue(true);
       mockClient.im.message.create.mockResolvedValue({ data: { message_id: 'queued-card' } });
@@ -3605,12 +3682,13 @@ describe('FeishuLongConnHandler', () => {
       });
       const receipt = JSON.parse(mockClient.im.message.patch.mock.calls[0][0].data.content);
       expect(JSON.stringify(receipt)).not.toContain('queue_confirm');
-      expect(receipt.body.elements[0].content).toContain('/queue continue');
+      expect(JSON.stringify(receipt)).toContain('/queue continue');
     });
 
     it('defers card creation for a capable CLI until execution starts', async () => {
       mockBindingManager.getUserBinding.mockResolvedValue({});
       mockBindingManager.getActiveDevice.mockResolvedValue({ deviceId: 'device-1' });
+      mockBindingManager.getUserDevices.mockResolvedValue([{ deviceId: 'device-1' }]);
       mockConnectionHub.isDeviceOnline.mockReturnValue(true);
       mockConnectionHub.supportsQueueStarted.mockReturnValue(true);
       mockConnectionHub.sendToDevice.mockResolvedValue(true);
@@ -3628,16 +3706,17 @@ describe('FeishuLongConnHandler', () => {
       }));
       await handler.markQueueCardStarted('card-1');
       const card = JSON.parse(mockClient.im.message.patch.mock.calls.at(-1)[0].data.content);
-      expect(card.body.elements[0].content).toContain('Running');
-      expect(card.body.elements[0].content).toContain('new execution card');
+      expect(JSON.stringify(card)).toContain('Running');
+      expect(JSON.stringify(card)).toContain('new execution card');
     });
 
     it('fences a queue card created across an ownership change before dispatch', async () => {
       mockBindingManager.getUserBinding.mockResolvedValue({});
       mockBindingManager.getActiveDevice.mockResolvedValue({ deviceId: 'device-1' });
+      mockBindingManager.getUserDevices.mockResolvedValue([{ deviceId: 'device-1' }]);
       mockConnectionHub.isDeviceOnline.mockReturnValue(true);
       mockConnectionHub.supportsQueueStarted.mockReturnValue(false);
-      const fence = { openId: 'ou_123', deviceId: 'device-1', revision: 1, epoch: 'original-generation' };
+      const fence = { openId: 'ou_123', deviceId: 'device-1', revision: 1, epoch: 'binding' };
       handler.setOnCaptureSelection(() => fence);
       let current = true;
       handler.setOnValidateSelection(() => current);
@@ -3653,7 +3732,7 @@ describe('FeishuLongConnHandler', () => {
       const action = handler.sendQueueActionFromCardAction('ou_123', 'confirm', 'q-1', 't1', 'card-1');
       const rejected = expect(action).rejects.toThrow('device changed');
       await started;
-      current = false;
+      current = false; mockBindingManager.getCardThreadEpoch.mockReturnValue('rebound');
       release('late-card');
       await rejected;
       expect(onStart).toHaveBeenCalledWith(expect.any(String), 'ou_123', 'late-card', 'device-1', 't1', false,
@@ -3664,6 +3743,7 @@ describe('FeishuLongConnHandler', () => {
     it('keeps a fast start from being overwritten by the confirmation receipt', async () => {
       mockBindingManager.getUserBinding.mockResolvedValue({});
       mockBindingManager.getActiveDevice.mockResolvedValue({ deviceId: 'device-1' });
+      mockBindingManager.getUserDevices.mockResolvedValue([{ deviceId: 'device-1' }]);
       mockConnectionHub.isDeviceOnline.mockReturnValue(true);
       mockConnectionHub.supportsQueueStarted.mockReturnValue(true);
       mockClient.im.message.patch.mockResolvedValue({});
@@ -3683,6 +3763,7 @@ describe('FeishuLongConnHandler', () => {
     it('allows queue confirmation retry after durable card registration fails', async () => {
       mockBindingManager.getUserBinding.mockResolvedValue({});
       mockBindingManager.getActiveDevice.mockResolvedValue({ deviceId: 'device-1' });
+      mockBindingManager.getUserDevices.mockResolvedValue([{ deviceId: 'device-1' }]);
       mockConnectionHub.isDeviceOnline.mockReturnValue(true);
       mockConnectionHub.sendToDevice.mockResolvedValue(true);
       mockClient.im.message.create.mockResolvedValue({ data: { message_id: 'queued-card' } });
@@ -3701,6 +3782,7 @@ describe('FeishuLongConnHandler', () => {
     it('preserves confirmation buttons and allows retry after a send failure', async () => {
       mockBindingManager.getUserBinding.mockResolvedValue({});
       mockBindingManager.getActiveDevice.mockResolvedValue({ deviceId: 'device-1' });
+      mockBindingManager.getUserDevices.mockResolvedValue([{ deviceId: 'device-1' }]);
       mockConnectionHub.isDeviceOnline.mockReturnValue(true);
       mockConnectionHub.supportsQueueStarted.mockReturnValue(true);
       mockConnectionHub.sendToDevice.mockResolvedValueOnce(false).mockResolvedValueOnce(true);

@@ -1,3 +1,4 @@
+import { executionKey } from '../src/utils/ExecutionKey';
 import { beforeEach, afterEach, describe, it, expect, vi } from 'vitest';
 import fs from 'fs/promises';
 import os from 'os';
@@ -10,7 +11,7 @@ import { JsonStore } from '../src/storage/JsonStore';
 
 // Only the remote Feishu service is replaced: HTTP, WS, enrollment and storage are real.
 vi.mock('../src/feishu/FeishuLongConnHandler', () => ({ FeishuLongConnHandler: vi.fn(() => ({
-  setConnectionHub() {}, setOnStartStreaming() {}, setOnCaptureSelection() {}, setOnValidateSelection() {}, setOnResolveThread() {}, setOnResolveActiveThread() {}, bindDiagnosticTask() {}, sendStreamingStart: vi.fn(async () => 'recovery-parent'),
+  setCardSource() {}, setConnectionHub() {}, setOnStartStreaming() {}, setOnCaptureSelection() {}, setOnValidateSelection() {}, setOnResolveThread() {}, setOnResolveActiveThread() {}, bindDiagnosticTask() {}, sendStreamingStart: vi.fn(async () => 'recovery-parent'),
   patchInlineOutputCard: vi.fn(async () => {}), uploadOutputFile: vi.fn(async () => 'synthetic-file-key'), sendOutputFile: vi.fn(async () => 'synthetic-file-message'), createOutputCard: vi.fn(async () => 'unexpected-standalone'), finalizeStreamingMessage: vi.fn(async () => true),
   start: async () => {}, stop: async () => {}, sendMessage: vi.fn(),
 })) }));
@@ -65,10 +66,10 @@ describe('authenticated file registration on real WebSockets', () => {
     expect(confirmation.data.capabilities.outputFilesV1).not.toBe(true);
     expect((server as any).attachmentHintStatus.get('device')).toBe(status);
     const epoch = (server as any).selections.capture('owner', 'device').epoch;
-    (server as any).streamingMessages.set('hint-request', { feishuMessageId: 'actual-parent', openId: 'owner', deviceId: 'device', threadId: 'thread', selectionFence: { epoch }, elements: [], currentTextContent: '', delegationProgress: new Map(), toolCalls: new Map() });
+    (server as any).streamingMessages.set(executionKey('device', 'hint-request'), { messageId: 'hint-request', feishuMessageId: 'actual-parent', openId: 'owner', deviceId: 'device', threadId: 'thread', selectionFence: { epoch }, elements: [], currentTextContent: '', delegationProgress: new Map(), toolCalls: new Map() });
     client.ws.send(JSON.stringify({ type: 'response', messageId: 'hint-request', openId: 'owner', success: true, threadId: 'thread', attachmentHints: { generation: 2, names: ['report.csv'] } }));
     const inline = (server as any).inlineFileCards;
-    await vi.waitFor(() => expect(inline.parents.get('hint-request')?.names).toEqual(['report.csv']), { timeout: 5000 });
+    await vi.waitFor(() => expect(inline.parents.get(executionKey('device', 'hint-request'))?.names).toEqual(['report.csv']), { timeout: 5000 });
     inline.remember('actual-parent', 'actual-parent', JSON.stringify({ schema: '2.0', body: { elements: [{ tag: 'markdown', content: 'Assistant reply' }] } }));
     await inline.bind('actual-parent', 'actual-parent');
     const content = (server as any).feishuLongConnHandler.patchInlineOutputCard.mock.calls.at(-1)[1];
@@ -86,7 +87,7 @@ describe('authenticated file registration on real WebSockets', () => {
     client.send(proof(pair.privateKey, (await client.next('device_challenge')).data.nonce), 'device', true);
     const confirmation = await client.next('binding_confirm'); expect(confirmation.data.capabilities.outputFilesV1).toBe(true);
     const fence = (server as any).selections.capture('owner', 'device');
-    (server as any).streamingMessages.set('inline-request', { feishuMessageId: 'actual-parent', openId: 'owner', deviceId: 'device', threadId: 'thread', selectionFence: fence, elements: [], currentTextContent: '', delegationProgress: new Map(), toolCalls: new Map() });
+    (server as any).streamingMessages.set(executionKey('device', 'inline-request'), { messageId: 'inline-request', feishuMessageId: 'actual-parent', openId: 'owner', deviceId: 'device', threadId: 'thread', selectionFence: fence, elements: [], currentTextContent: '', delegationProgress: new Map(), toolCalls: new Map() });
     const bytes = Buffer.from('column,value\n1,2\n');
     for (let i = 1; i <= 16; i++) client.ws.send(JSON.stringify({ type: 'output_offer', reference: { id: i.toString(16).padStart(64, '0'), sha256: createHash('sha256').update(bytes).digest('hex'), messageId: 'inline-request', threadId: 'thread', taskId: 'inline-request', generation: 2, name: `report-${i}.csv`, size: bytes.length, source: 'workspace', expiresAt: Date.now() + 60_000 } }));
     await vi.waitFor(() => expect(client.messages.filter(m => m.type === 'output_registered')).toHaveLength(16), { timeout: 5000 });
@@ -122,7 +123,7 @@ describe('authenticated file registration on real WebSockets', () => {
     original.send(proof(pair.privateKey, (await original.next('device_challenge')).data.nonce), 'device', true, true, true);
     await original.next('binding_confirm');
     const fence = (server as any).selections.capture('owner', 'device');
-    (server as any).streamingMessages.set('orphan-request', { feishuMessageId: 'original-parent', openId: 'owner', deviceId: 'device', threadId: 'thread', selectionFence: fence, elements: [], currentTextContent: '', delegationProgress: new Map(), toolCalls: new Map() });
+    (server as any).streamingMessages.set(executionKey('device', 'orphan-request'), { messageId: 'orphan-request', feishuMessageId: 'original-parent', openId: 'owner', deviceId: 'device', threadId: 'thread', selectionFence: fence, elements: [], currentTextContent: '', delegationProgress: new Map(), toolCalls: new Map() });
     original.ws.send(JSON.stringify({ type: 'output_offer', reference: { id: 'a'.repeat(64), sha256: 'b'.repeat(64), messageId: 'orphan-request', threadId: 'thread', taskId: 'orphan-request', generation: 2, name: 'owned-report.csv', size: 12, source: 'workspace', expiresAt: Date.now() + 60_000 } }));
     await original.next('output_registered'); await server.stop();
     if (mismatch !== 'same-source-pending') await fs.rm(path.join(root, 'inline-file-cards'), { recursive: true, force: true });
@@ -154,8 +155,10 @@ describe('authenticated file registration on real WebSockets', () => {
       expect(await handler.onOutputFileAction(openId, 'recovery-parent', { id: 'a'.repeat(64), op: 'get' })).toContain('accepted');
     } else {
       expect(JSON.stringify(handler.patchInlineOutputCard.mock.calls)).not.toContain('owned-report.csv');
-      expect(receipt.success).toBe(mismatch === 'same-source-orphan');
-      expect(handler.sendStreamingStart).toHaveBeenCalledTimes(mismatch === 'same-source-orphan' ? 1 : 0);
+      const independent = ['other-owner', 'sibling-device', 'same-source-orphan'].includes(mismatch);
+      expect(receipt.success).toBe(independent);
+      expect(handler.sendStreamingStart).toHaveBeenCalledTimes(independent ? 1 : 0);
+      expect(await handler.onOutputFileAction(openId, 'recovery-parent', { id: 'a'.repeat(64), op: 'get' })).toContain('unavailable');
     }
     expect((server as any).outputTransfers.state.references).toHaveLength(1);
     expect(handler.sendOutputFile).not.toHaveBeenCalled();

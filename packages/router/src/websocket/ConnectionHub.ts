@@ -1,10 +1,41 @@
+import { randomUUID } from 'crypto';
 import { WebSocket } from 'ws';
+
+export interface RegisteredConnection {
+  deviceId: string;
+  socket: WebSocket;
+  generation: number;
+  instance: string;
+}
 
 /**
  * WebSocket Connection Hub
  * Manages all device WebSocket connections, responsible for message routing and connection management
  */
 export class ConnectionHub {
+  private readonly instance = randomUUID();
+  private generation = 0;
+  private readonly registered = new Map<string, RegisteredConnection>();
+
+  /** Registration identity includes legacy peers; callers must check current binding ownership. */
+  getRegisteredConnection(deviceId: string): RegisteredConnection | undefined {
+    const route = this.registered.get(deviceId);
+    return route && this.isRegisteredConnectionCurrent(route) ? { ...route } : undefined;
+  }
+
+  isRegisteredConnectionCurrent(route: RegisteredConnection): boolean {
+    const current = this.registered.get(route.deviceId);
+    return current?.instance === route.instance && current.generation === route.generation
+      && current.socket === route.socket && this.connections.get(route.deviceId) === route.socket
+      && route.socket.readyState === WebSocket.OPEN;
+  }
+
+  /** Pair registered transport identity with a live owner lookup, without granting key authentication. */
+  isBoundConnectionCurrent(route: RegisteredConnection, openId: string,
+    owner: (deviceId: string) => string | null | undefined): boolean {
+    return this.isRegisteredConnectionCurrent(route) && owner(route.deviceId) === openId;
+  }
+
   // Store deviceId -> WebSocket mapping
   private connections: Map<string, WebSocket>;
   // Store deviceId -> last active time mapping
@@ -60,7 +91,11 @@ export class ConnectionHub {
     this.fileSessions.delete(deviceId);
     const oldWs = this.connections.get(deviceId);
     // Replace the mapping first so the old socket cannot unregister its replacement.
+    for (const [id, route] of this.registered) {
+      if (route.socket === ws && id !== deviceId) this.unregisterConnection(id, ws);
+    }
     this.connections.set(deviceId, ws);
+    this.registered.set(deviceId, { deviceId, socket: ws, generation: ++this.generation, instance: this.instance });
     if (oldWs && oldWs !== ws) {
       try {
         oldWs.close();
@@ -101,6 +136,7 @@ export class ConnectionHub {
   unregisterConnection(deviceId: string, ws?: WebSocket): boolean {
     if (ws && !this.isCurrentConnection(deviceId, ws)) return false;
     this.connections.delete(deviceId);
+    this.registered.delete(deviceId);
     this.fileSessions.delete(deviceId);
     this.lastActiveMap.delete(deviceId);
     this.queueStartedDevices.delete(deviceId);
@@ -253,6 +289,8 @@ export class ConnectionHub {
     }
 
     this.connections.clear();
+    this.registered.clear();
+    this.fileSessions.clear();
     this.lastActiveMap.clear();
     this.queueStartedDevices.clear();
   }

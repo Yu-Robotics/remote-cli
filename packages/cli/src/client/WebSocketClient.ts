@@ -1,3 +1,4 @@
+import os from 'os';
 import { nativeBindings } from '../native/NativeBindings';
 import { taskEvent } from './TaskDiagnostics';
 import WebSocket from 'ws';
@@ -348,6 +349,8 @@ export class WebSocketClient {
     if (this.ws && this.connected) {
       let outputFiles = false;
       let pendingOutputs = false;
+      let hostname: string | undefined;
+      try { hostname = os.hostname(); } catch { /* Optional display metadata must not prevent registration. */ }
       try { pendingOutputs = typeof nativeBindings().readChunk === 'function' && typeof nativeBindings().openOutputChild === 'function'; } catch { /* No native helper means no delayed reads. */ }
       if (this.identity) { try { outputFiles = typeof nativeBindings().readChunk === 'function' && typeof nativeBindings().openOutputChild === 'function'; } catch { /* Unsupported helpers cannot authorize output reads. */ } }
       this.ws.send(JSON.stringify({
@@ -356,11 +359,13 @@ export class WebSocketClient {
         timestamp: Date.now(),
         data: {
           deviceId: this.deviceId,
+          ...(hostname ? { hostname } : {}),
           protocolVersion: PROTOCOL_VERSION,
           ...(signature ? { deviceSignature: signature } : {}),
           capabilities: {
             ...(this.automaticFileEnrollment ? { automaticFileEnrollmentV1: true } : {}),
             queueStarted: true,
+            explicitThreadAdmissionV1: true,
             outputAttachmentHintsV1: true,
             ...(pendingOutputs && this.automaticFileEnrollment ? { pendingOutputFilesV1: true } : {}),
             taskRecovery: true,

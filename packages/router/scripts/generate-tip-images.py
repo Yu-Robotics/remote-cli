@@ -6,6 +6,7 @@ screen is redrawn as SVG; supplied screenshots and real account data are not inp
 Pillow and system librsvg/Cairo are required in addition to installed dev packages.
 """
 
+import argparse
 import ctypes
 import ctypes.util
 import hashlib
@@ -92,7 +93,7 @@ for(const [key,extra] of [['weeklyReminder',{}],['bankedReminder',
  // Reminder rendering uses only injected in-memory transports; persistence is forbidden.
  const receipts=new Proxy({}, {get(){throw Error('Reminder artwork must not access receipt storage');}});
  const now=Date.UTC(2026,0,1);
- const cards=new MaintenanceCards(receipts, {owner:async()=> 'demo-owner',send:async()=>true,
+ const cards=new MaintenanceCards(receipts, {owner:async()=> 'demo-owner',send:async()=>true,deviceLabel:()=> 'demo-laptop',
   update:async()=>{throw Error('Reminder artwork must not update a real card');},now:()=>now,
   create:async(_owner,elements,header)=>{result[key]=clean({header,body:{elements}});return 'demo-reminder-card';}});
  await cards.receiveReminder({reminder:{reminderId:randomUUID(),generation:randomUUID(),
@@ -456,15 +457,15 @@ def schedule_scene(c):
 
 def reply_scene(c):
     c.rect(64, 228, 936, 726, 'white', '#d9dce1', 12)
-    c.text(101, 260, UI['threadSelected'], 33, BLUE, True)
+    c.text(101, 260, 'Send next to: Workstation / B', 31, BLUE, True)
     c.rect(105, 372, 830, 101, '#f3f4f5', radius=10)
     c.rect(108, 384, 5, 76, '#9199a3')
-    c.text(138, 401, UI['resultA'], 28)
+    c.text(138, 401, 'Reply from: Laptop / A', 28)
     for y, action, target, number in [(545, 'replyA', 'toA', 1), (772, 'newB', 'toB', 2)]:
         c.text(123, y, UI[action], 32, bold=True)
         c.parts.append(f'<path d="M420,{y + 25} h181 m-14,-13 l14,13 -14,13" fill="none" stroke="{BLUE}" stroke-width="4"/>')
         c.rect(653, y - 15, 258, 83, '#e1ebff', radius=10)
-        c.text(715, y, UI[target], 31, BLUE, True)
+        c.text(674, y, 'Laptop / A' if target == 'toA' else 'Workstation / B', 25, BLUE, True)
         c.highlight(653, y - 15, 258, 83, number)
     c.line(98, 677, 962)
 
@@ -541,7 +542,7 @@ def operation_scene(c, kind):
     request = c.tip['example'].split('\n')[0]
     y = c.task(c.user(request), thread_name='website' if kind == 'named-project-thread' else 'demo')
     if kind == 'named-project-thread':
-        c.text(98, y, 'Thread "website" created.', 25, bold=True)
+        c.text(98, y, 'Laptop / website created.', 25, bold=True)
         c.block(98, y + 55, 'Reply to this card to send the first command to the new thread.', 835, 22)
         c.highlight(94, y - 5, 836, 115, 1)
         c.rect(104, y + 180, 850, 90, '#e1ebff', radius=10)
@@ -550,6 +551,7 @@ def operation_scene(c, kind):
         c.highlight(104, y + 180, 850, 90, 2)
         c.text(98, y + 325, 'website · /workspace/demo · Codex', 21, '#646a73')
         c.button(98, y + 395, '+ New')
+        c.button(355, y + 395, 'All devices & threads')
     elif kind == 'tool-row-details':
         y = c.tool(y, 'Bash · Run project tests')
         c.highlight(94, y - 47, 860, 43, 1)
@@ -702,8 +704,13 @@ def gallery(catalog, portable=False):
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--ids', nargs='+', help='Regenerate only these existing topics; preserve other reviewed assets.')
+    args = parser.parse_args()
     catalog = json.loads((SOURCE / 'catalog.zh-CN.json').read_text())
     assert len(catalog) == 30, 'Expected the approved 30-topic catalog'
+    selected = set(args.ids or [tip['id'] for tip in catalog])
+    assert selected <= {tip['id'] for tip in catalog}, 'Unknown topic ID'
     fixtures = settings_fixtures()
     svg_directory = DOCS / 'svg'
     svg_directory.mkdir(parents=True, exist_ok=True)
@@ -713,7 +720,7 @@ def main():
     for number, tip in enumerate(catalog, 1):
         svg = svg_directory / f'{tip["id"]}.svg'
         png = assets / tip['image']
-        content = render_svg(tip, number, fixtures)
+        content = render_svg(tip, number, fixtures) if tip['id'] in selected else svg.read_text()
         unchanged = svg.is_file() and svg.read_text() == content
         if not unchanged:
             svg.write_text(content)
@@ -724,12 +731,12 @@ def main():
         assert digest not in hashes, 'Duplicate illustration'
         hashes.add(digest)
         print(f'{number:02} {tip["id"]}: {png.stat().st_size} bytes', flush=True)
-    # Remove only obsolete generated PNGs/SVGs, never other source files.
+    # A targeted refresh must not remove unrelated generated files.
     expected_png = {tip['image'] for tip in catalog}
     expected_svg = {f'{tip["id"]}.svg' for tip in catalog}
     for directory, suffix, expected in [(assets, '*.png', expected_png), (svg_directory, '*.svg', expected_svg)]:
         for file in directory.glob(suffix):
-            if file.name not in expected:
+            if not args.ids and file.name not in expected:
                 file.unlink()
     (ROOT / 'docs/tips-preview.html').write_text(gallery(catalog))
     rows = (len(catalog) + 2) // 3

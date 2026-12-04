@@ -1,4 +1,5 @@
 import { randomUUID } from 'crypto';
+import { deviceSourceText, type CardDeviceLabel } from '../utils/CardSource';
 import type {
   SettingsActionMessage,
   SettingsBackend,
@@ -24,6 +25,7 @@ import type {
  */
 
 export interface SettingsTransport {
+  deviceLabel?: CardDeviceLabel;
   ownsDevice(openId: string, deviceId: string): Promise<boolean>;
   /** True only while the device's current connection negotiated settingsCards. */
   available(deviceId: string, kind?: SettingsKind): boolean;
@@ -639,7 +641,8 @@ export class SettingsCards {
     // with controls detached from their bound chunk.
     if (!this.withinBudget(state, elements)) {
       return [
-        { tag: 'markdown', content: `**Settings** · ${escapeMarkdown(state.menu.threadName)}` },
+        { tag: 'markdown', content: `**Settings** · ${escapeMarkdown(state.menu.threadName)}\n`
+          + deviceSourceText(state.openId, state.deviceId, this.transport.deviceLabel) },
         this.note('This menu is too large to render safely as a card. Use the text command instead.'),
       ];
     }
@@ -648,7 +651,8 @@ export class SettingsCards {
 
   private renderTerminal(state: MenuState): any[] {
     return [
-      { tag: 'markdown', content: `**Settings** · ${escapeMarkdown(state.menu.threadName)}` },
+      { tag: 'markdown', content: `**Settings** · ${escapeMarkdown(state.menu.threadName)}\n`
+        + deviceSourceText(state.openId, state.deviceId, this.transport.deviceLabel) },
       this.note(escapeMarkdown(state.terminal ?? 'Closed.')),
     ];
   }
@@ -656,7 +660,7 @@ export class SettingsCards {
   private renderInteractive(state: MenuState, page: ChoicePage): any[] {
     if (state.menu.kind === 'directory') return this.renderDirectory(state, page);
     const menu = state.menu;
-    const lines: string[] = [];
+    const lines: string[] = [deviceSourceText(state.openId, state.deviceId, this.transport.deviceLabel)];
     const pending = state.pending;
     const blocked = Boolean(pending) || menu.busy;
 
@@ -664,7 +668,7 @@ export class SettingsCards {
       const current = this.backendLabel(state, menu.targetBackend);
       lines.push(`**Backend** · ${escapeMarkdown(menu.threadName)}`);
       lines.push(`Current: **${escapeMarkdown(current)}**${menu.followsGlobal === false ? ' (thread override)' : ' (global)'}`);
-      if (state.draftScope === 'all') lines.push('⚠️ Switching all threads clears per-thread backend overrides and queued messages. Native conversations are kept.');
+      if (state.draftScope === 'all') lines.push('⚠️ Switching all threads on this device clears per-thread backend overrides and queued messages. Native conversations are kept.');
     } else if (menu.kind === 'delegation') {
       lines.push(`**Agent delegation** · ${escapeMarkdown(menu.threadName)}`);
       lines.push(`Current thread only · Main backend: **${escapeMarkdown(this.backendLabel(state, menu.coordinatorBackend))}**`);
@@ -702,7 +706,8 @@ export class SettingsCards {
     const directory = state.menu.directory!;
     const pending = Boolean(state.pending);
     const elements: any[] = [
-      { tag: 'markdown', content: `**Working directory** · ${escapeMarkdown(state.menu.threadName)}\nCurrent: ${escapeMarkdown(directory.currentPath)}` },
+      { tag: 'markdown', content: `**Working directory** · ${escapeMarkdown(state.menu.threadName)}\n`
+        + `${deviceSourceText(state.openId, state.deviceId, this.transport.deviceLabel)}\nCurrent: ${escapeMarkdown(directory.currentPath)}` },
       ...this.section('**1 · Browse directories**', `Browsing: ${escapeMarkdown(directory.browsingPath)}`, []),
     ];
     if (state.notice) elements.push(this.note(escapeMarkdown(state.notice)));

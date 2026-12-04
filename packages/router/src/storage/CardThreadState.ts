@@ -47,7 +47,8 @@ export function reconcileCardThreads(raw: unknown, bindings: Record<string, User
     if (candidates.length !== 1 || deviceOwners[deviceId] !== openId) continue;
     const previous = valid && Object.hasOwn(raw.generations, deviceId) ? raw.generations[deviceId] : undefined;
     generations[deviceId] = previous?.openId === openId && !invalidate.has(deviceId)
-      ? { openId, epoch: previous.epoch } : { openId, epoch: randomUUID() };
+      ? { ...previous, openId, epoch: previous.epoch }
+      : { ...(previous?.openId === openId ? previous : {}), openId, epoch: randomUUID() };
     if (previous?.openId === openId) {
       const scheduleEpoch = previous.scheduleEpoch === undefined ? previous.epoch
         : epoch(previous.scheduleEpoch) ? previous.scheduleEpoch : randomUUID();
@@ -67,11 +68,9 @@ export function reconcileCardThreads(raw: unknown, bindings: Record<string, User
       if (!owner || owner.openId !== entry.openId || owner.epoch !== entry.epoch || count >= MAX_DEVICE_CARD_THREADS) continue;
       if (total >= MAX_CARD_THREADS) break;
       total++;
-      cards[id] = Object.keys(entry).length === (entry.queueId === undefined ? 5 : 6) ? entry : {
-        threadId: entry.threadId, deviceId: entry.deviceId, openId: entry.openId, epoch: entry.epoch,
-        expiresAt: entry.expiresAt, ...(entry.queueId === undefined ? {} : { queueId: entry.queueId }) };
+      cards[id] = { ...entry };
       counts.set(entry.deviceId, count + 1);
     }
   }
-  return { version: 1, generations, cards };
+  return { ...(valid ? raw : {}), version: 1, generations, cards };
 }

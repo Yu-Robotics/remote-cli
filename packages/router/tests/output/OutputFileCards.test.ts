@@ -16,6 +16,18 @@ const transfer = (state: JobState, received = 0, ref = reference, now = expiresA
 afterEach(() => vi.unstubAllEnvs());
 
 describe('output file Card 2 presentation', () => {
+  it('retains device attribution on entry, progress and discovery notices without changing callback authority', () => {
+    const source = { openId: 'owner-a', deviceId: 'device-a', deviceLabel: () => 'Desk <A>' };
+    const entry = parse(outputFileEntryCard(reference, source));
+    const progress = parse(outputFileTransferCard({ state: 'receiving', received: 10, refId: reference.id, revision: 1 },
+      reference, expiresAt - 1000, source));
+    const discovery = parse(outputFileDiscoveryCard(1, false, source));
+    for (const card of [entry, progress, discovery]) {
+      expect(texts(card)).toContain('Device: Desk <A>');
+      expect(card.body.elements.find((element: any) => element.text?.content === 'Device: Desk <A>')?.text.tag).toBe('plain_text');
+    }
+    expect(button(entry).behaviors[0].value).toEqual({ action: 'output_file', id: reference.id, op: 'get' });
+  });
   it.each([[0, '0 B'], [1, '1 B'], [210, '210 B'], [1023, '1023 B'], [1024, '1 KiB'],
     [1536, '1.5 KiB'], [1024 * 1024, '1 MiB'], [20 * 1024 * 1024, '20 MiB'],
     [-1, '0 B'], [NaN, '0 B'], [Infinity, '0 B']])('formats %s bytes as %s', (bytes, expected) => {

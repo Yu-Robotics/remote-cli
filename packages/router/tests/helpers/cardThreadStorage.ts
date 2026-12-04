@@ -6,6 +6,8 @@ export function cardThreadStorage() {
   const cards = new Map<string, CardThreadAssociation>();
   return {
     cards,
+    getUserByDeviceId: vi.fn(() => null),
+    getBindingLifetime: vi.fn(() => undefined),
     getCardThreadEpoch: vi.fn(() => '00000000-0000-4000-8000-000000000001'),
     getCardThread: vi.fn((id: string) => {
       const card = cards.get(id);

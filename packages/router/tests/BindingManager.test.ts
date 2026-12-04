@@ -168,7 +168,7 @@ describe('BindingManager', () => {
 
       const binding = await bindingManager.getUserBinding(openId);
       expect(binding?.devices.length).toBe(1); // Still only 1 device
-      expect(binding?.devices[0].deviceName).toBe('Device-1-Updated'); // Name updated
+      expect(binding?.devices[0].deviceName).toBe('Device-1'); // Preserve meaningful names on re-enrollment.
     });
 
     it('should reject binding device that is already bound to another user', async () => {

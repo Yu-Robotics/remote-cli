@@ -209,7 +209,7 @@ describe('Schedule card protocol integration', () => {
     expect(replies(unbound).at(-1).data).not.toHaveProperty('scheduleBinding');
     expect(replies(unbound).at(-1).data.capabilities).not.toHaveProperty('scheduleResultsV1');
     await bindings.bindUser('owner', 'device-1', 'Fixture');
-    feishu.onDeviceBound('device-1');
+    await feishu.onDeviceBound('device-1');
     expect(unbound.close).toHaveBeenCalledOnce();
     const epoch = bindings.getCardThreadEpoch('owner', 'device-1');
     const original = connect(); await register(original, offered);

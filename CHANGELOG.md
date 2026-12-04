@@ -13,6 +13,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 - Corrected deployment, protocol, security, backend-switching, and release instructions; marked superseded plans and test reports as historical.
 
+## [1.6.316] - 2026-12-05
+
+### Added
+- Open the Router-owned device/thread manager with `/thread`, `/thread list`, or `All devices & threads`. Browse offline devices, refresh bounded inventories, select an exact remote thread atomically, and edit device aliases without changing native sessions.
+- Preserve original device/thread routes across selection changes for replies, queued messages, permissions, files, settings, schedules and worker controls. Existing authorized v1 source-card controls retain their seven-day ownership lifetime; manager and recent-route tokens expire after one hour.
+- Label replies and proactive cards with their source device. Independently deliver scheduled results from multiple devices to the same chat, including colliding native message/occurrence IDs, without changing selection. Account reminders remain separate device observations, with receipt time and non-additive balance guidance.
+
+### Compatibility
+- Retain version-1 binding, card and output-cache schemas, unchanged schedule epochs, and admitted credentialless peers. Optional authenticated hostname enrichment and display/catalog sidecars require no re-enrollment. Old clients keep basic navigation; destructive manager deletion requires explicit-thread admission support.
+- Before downgrading across duplicate cross-device output IDs, stop the Router and retain its derived `output-files/state.json` and `inline-file-cards/parents.json` caches outside their active paths. Do not restore stale binding backups or delete source files. Reopen ephemeral manager controls after restart.
+
 ## [1.6.315] - 2026-12-04
 
 ### Added

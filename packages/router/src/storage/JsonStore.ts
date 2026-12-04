@@ -1,3 +1,5 @@
+import { isDeviceLabel } from '../binding/DeviceLabels';
+import type { BindingLifetime, DeviceMetadataAuthority } from './DeviceMetadata';
 import { IngressLimitError, INGRESS_LIMITS } from '../security/IngressAdmission';
 import { BindingCode, DeviceBinding, UserBinding, LegacyUserBinding } from '../types';
 import fs from 'fs/promises';
@@ -44,7 +46,8 @@ function isDictionary<T>(value: unknown, entry: (value: unknown) => value is T):
 function isBindingCode(value: unknown): value is BindingCode {
   return isRecord(value) && isIdentifier(value.code) && isIdentifier(value.deviceId)
     && isTimestamp(value.createdAt) && isTimestamp(value.expiresAt)
-    && (!Object.hasOwn(value, 'devicePublicKey') || isIdentifier(value.devicePublicKey));
+    && (!Object.hasOwn(value, 'devicePublicKey') || isIdentifier(value.devicePublicKey))
+    && (!Object.hasOwn(value, 'deviceName') || isDeviceLabel(value.deviceName));
 }
 
 function isLegacyBinding(value: unknown): value is LegacyUserBinding {
@@ -279,14 +282,7 @@ export class JsonStore {
       admission?.beforeWrite();
       const deviceToUserMap = { ...current.deviceToUserMap };
       for (const device of copy.devices) deviceToUserMap[device.deviceId] = openId;
-      const previous = current.userBindings[openId];
-      const invalidate = new Set<string>();
-      if (previous && previous.activeDeviceId !== copy.activeDeviceId) {
-        if (previous.activeDeviceId) invalidate.add(previous.activeDeviceId);
-        if (copy.activeDeviceId) invalidate.add(copy.activeDeviceId);
-      }
-      const draft = this.withCardThreads({ ...current, userBindings: { ...current.userBindings, [openId]: copy }, deviceToUserMap }, invalidate);
-      // Capture this exact write's epochs, not epochs from a later queued mutation.
+      const draft = this.withCardThreads({ ...current, userBindings: { ...current.userBindings, [openId]: copy }, deviceToUserMap });
       if (admission) savedEpochs = new Map(copy.devices.map(device => [device.deviceId, draft.cardThreads!.generations[device.deviceId].epoch]));
       return draft;
     });
@@ -311,7 +307,7 @@ export class JsonStore {
 
   /** Prompt, FIFO preference mutation against the latest committed binding state. */
   async setDeviceThreadSelection(openId: string, deviceId: string, threadId: string | null,
-    options: { expectedThreadId?: string; requireActive?: boolean; guard?: () => boolean; onCommitAdmitted?: () => void } = {}): Promise<boolean> {
+    options: { expectedThreadId?: string; requireActive?: boolean; activate?: boolean; guard?: () => boolean; onCommitAdmitted?: () => void } = {}): Promise<boolean> {
     if (threadId !== null && (typeof threadId !== 'string' || threadId.length === 0 || threadId.length > 200)) {
       throw new Error('Invalid selected thread ID.');
     }
@@ -323,22 +319,23 @@ export class JsonStore {
       }
       const binding = current.userBindings[openId];
       const device = binding?.devices.find(item => item.deviceId === deviceId);
-      if (!binding || !device) throw new Error('Device is no longer bound to this user.');
+      if (!binding || !device || current.deviceToUserMap[deviceId] !== openId) throw new Error('Device is no longer bound to this user.');
       if ((options.requireActive && binding.activeDeviceId !== deviceId)
         || (options.expectedThreadId !== undefined && device.selectedThreadId !== options.expectedThreadId)) {
         matches = false;
         return undefined;
       }
-      if (device.selectedThreadId === threadId
-        || (threadId === null && !Object.hasOwn(device, 'selectedThreadId'))) return undefined;
-      const devices = binding.devices.map(item => {
+      if ((!options.activate || binding.activeDeviceId === deviceId) && (device.selectedThreadId === threadId
+        || (threadId === null && !Object.hasOwn(device, 'selectedThreadId')))) return undefined;
+      const devices = binding.devices.map(original => {
+        const item = options.activate ? { ...original, isActive: original.deviceId === deviceId } : original;
         if (item.deviceId !== deviceId) return { ...item };
         if (threadId !== null) return { ...item, selectedThreadId: threadId };
         const { selectedThreadId: _removed, ...withoutSelection } = item;
         return withoutSelection;
       });
       const draft = { ...current, userBindings: { ...current.userBindings,
-        [openId]: { ...binding, devices, updatedAt: Date.now() } } };
+        [openId]: { ...binding, devices, ...(options.activate ? { activeDeviceId: deviceId } : {}), updatedAt: Date.now() } } };
       // All guards ran inside the FIFO. No await separates admission from writeSnapshot.
       // From here cancellation cannot undo the eventual rename/fsync; consumers must
       // await durability or acknowledge an uncertain outcome instead of claiming cancellation.
@@ -347,6 +344,44 @@ export class JsonStore {
     });
     return matches;
   }
+
+  /** Atomic device-only preference change; selected threads and ownership epochs survive. */
+  async setActiveDevice(openId: string, deviceId: string, guard = () => true, onCommitAdmitted?: () => void,
+    onCommitted?: (epochs: ReadonlyMap<string, string>) => void): Promise<boolean> {
+    let committed = false;
+    let savedEpochs: Map<string, string> | undefined;
+    await this.commitQueued(current => {
+      if (!guard()) return;
+      const binding = current.userBindings[openId];
+      if (!binding?.devices.some(device => device.deviceId === deviceId) || current.deviceToUserMap[deviceId] !== openId) return;
+      committed = true;
+      if (onCommitted) savedEpochs = new Map(binding.devices.map(device => [device.deviceId, current.cardThreads!.generations[device.deviceId].epoch]));
+      if (binding.activeDeviceId === deviceId) return;
+      onCommitAdmitted?.();
+      return { ...current, userBindings: { ...current.userBindings, [openId]: { ...binding,
+        activeDeviceId: deviceId, updatedAt: Date.now(),
+        devices: binding.devices.map(device => ({ ...device, isActive: device.deviceId === deviceId })) } } };
+    });
+    if (savedEpochs) onCommitted!(savedEpochs);
+    return committed;
+  }
+
+  /** Sidecars must check this live authority on every read and before replacement. */
+  getBindingLifetime(openId: string, deviceId: string, scope: 'card' | 'schedule'): BindingLifetime | undefined {
+    this.assertReconciled();
+    const device = this.data.userBindings[openId]?.devices.find(item => item.deviceId === deviceId);
+    const epoch = this.getCardThreadEpoch(openId, deviceId, scope);
+    if (!device || !epoch || this.data.deviceToUserMap[deviceId] !== openId) return;
+    const owners = Object.values(this.data.userBindings).filter(binding => binding.devices.some(item => item.deviceId === deviceId));
+    if (owners.length !== 1) return;
+    return { openId, deviceId, epoch, boundAt: device.boundAt, deviceName: device.deviceName };
+  }
+
+  readonly metadataAuthority: DeviceMetadataAuthority = {
+    lifetime: (owner, device, scope) => this.getBindingLifetime(owner, device, scope),
+    bindings: openId => (openId === undefined ? this.listBoundUserIds() : [openId]).flatMap(owner => (this.getUserBinding(owner)?.devices ?? [])
+      .flatMap(device => { const lifetime = this.getBindingLifetime(owner, device.deviceId, 'schedule'); return lifetime ? [lifetime] : []; })),
+  };
 
   listBoundUserIds(): string[] {
     this.assertReconciled();
@@ -375,7 +410,7 @@ export class JsonStore {
   /** Remove both ownership representations and select any replacement active device in one snapshot. */
   async unbindDevice(openId: string, deviceId: string): Promise<boolean> {
     let removed = false;
-    await this.scheduleSave(current => {
+    await this.commitQueued(current => {
       const binding = current.userBindings[openId];
       const deviceIndex = binding?.devices.findIndex(device => device.deviceId === deviceId) ?? -1;
       if (!binding || deviceIndex < 0) return undefined;
@@ -399,7 +434,7 @@ export class JsonStore {
   }
 
   async deleteUserBinding(openId: string): Promise<void> {
-    await this.scheduleSave(current => {
+    await this.commitQueued(current => {
       const binding = current.userBindings[openId];
       if (!binding) return undefined;
       const deviceToUserMap = { ...current.deviceToUserMap };

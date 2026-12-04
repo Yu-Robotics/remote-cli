@@ -10,12 +10,14 @@ const request = (): ApprovalRequestMessage => ({ type: 'approval_request', messa
 describe('ApprovalCards', () => {
   let cards: ApprovalCards;
   let transport: {
+    deviceLabel: (owner: string, device: string) => string;
     ownsDevice: ReturnType<typeof vi.fn>; sendToDevice: ReturnType<typeof vi.fn>;
     create: ReturnType<typeof vi.fn>; update: ReturnType<typeof vi.fn>; registerReplyRoute: ReturnType<typeof vi.fn>;
   };
   beforeEach(() => {
     vi.useFakeTimers();
-    transport = { ownsDevice: vi.fn().mockResolvedValue(true), sendToDevice: vi.fn().mockResolvedValue(true),
+    transport = { deviceLabel: (_owner, device) => `Source ${device}`,
+      ownsDevice: vi.fn().mockResolvedValue(true), sendToDevice: vi.fn().mockResolvedValue(true),
       create: vi.fn().mockResolvedValue('card-1'), update: vi.fn().mockResolvedValue(undefined), registerReplyRoute: vi.fn() };
     cards = new ApprovalCards(transport);
   });
@@ -27,6 +29,7 @@ describe('ApprovalCards', () => {
     const header = transport.create.mock.calls[0][2];
     expect(header).toMatchObject({ template: 'blue', title: { content: '🔐 Permission request' } });
     expect(JSON.stringify(elements)).toContain('🧵 **thread-2**');
+    expect(JSON.stringify(elements)).toContain('Device: Source original-device');
     expect(JSON.stringify(elements)).toContain('📂 `/project`');
     expect(JSON.stringify(elements)).toContain('📝 **File**');
     const rows = elements.filter((element: any) => element.tag === 'column_set');
@@ -48,6 +51,7 @@ describe('ApprovalCards', () => {
     expect(JSON.stringify(transport.update.mock.calls)).not.toContain('Approved and directory');
     await cards.resolve({ type: 'approval_resolved', messageId: 'approval-1', openId: 'owner', threadId: 'thread-2', status: 'remembered', timestamp: 2 }, 'original-device');
     const finalUpdate = transport.update.mock.calls.at(-1)!;
+    expect(JSON.stringify(finalUpdate[1])).toContain('Device: Source original-device');
     expect(finalUpdate[2]).toMatchObject({ template: 'green', title: { content: '✅ Approved and directory access remembered' } });
     expect(finalUpdate[1].some((element: any) => element.tag === 'column_set')).toBe(false);
     await expect(cards.click('owner', 'approval-1', 'card-1', 'approve')).rejects.toThrow('expired');

@@ -1,5 +1,6 @@
 import MarkdownIt from 'markdown-it';
 import type { FeishuCardElement } from './ToolFormatter';
+import { deviceSourceText, type CardDeviceSource } from './CardSource';
 
 const markdownSyntax = new MarkdownIt({ html: true });
 const HEADING = 'scheduled_result_heading';
@@ -25,8 +26,9 @@ function pieces(text: string): string[] {
   return result;
 }
 
-export function scheduledResultIntro(backend: string, preview: string): FeishuCardElement[] {
-  return [{ ...markdown('**Scheduled task result**'), element_id: HEADING }, { tag: 'hr', element_id: 'scheduled_result_separator' },
+export function scheduledResultIntro(backend: string, preview: string, source?: CardDeviceSource): FeishuCardElement[] {
+  const attribution = source ? `\n${deviceSourceText(source.openId, source.deviceId, source.deviceLabel)}` : '';
+  return [{ ...markdown(`**Scheduled task result**${attribution}`), element_id: HEADING }, { tag: 'hr', element_id: 'scheduled_result_separator' },
     panel('Task details · preview', `Backend: ${backend}\n\n${preview}`, TASK)];
 }
 

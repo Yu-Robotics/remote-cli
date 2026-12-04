@@ -6,6 +6,15 @@ import { plainTextCard } from '../src/utils/CardTables';
 const text = (elements: any[]): string => elements.map(e => e.content ?? text(e.elements ?? [])).join('');
 
 describe('scheduled result presentation', () => {
+  it('retains the original device in a result heading without giving it selection controls', () => {
+    const intro = scheduledResultIntro('codex', 'Synthetic task', {
+      openId: 'owner-a', deviceId: 'device-a', deviceLabel: () => 'Desk <A>',
+    });
+    const result = prepareScheduledResult([...intro, { tag: 'markdown', content: 'Actual result' }]);
+    expect(result[0].content).toContain('Device: Desk &lt;A&gt;');
+    expect(result[0].element_id).toBe('scheduled_result_heading');
+    expect(JSON.stringify(result)).not.toContain('switch_thread');
+  });
   it('puts the complete result before a collapsed, explicitly labelled task preview', () => {
     const preview = 'Synthetic task '.repeat(16);
     const result = prepareScheduledResult([...scheduledResultIntro('codex', preview), { tag: 'markdown', content: 'Actual result' }]);

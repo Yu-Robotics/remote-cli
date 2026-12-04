@@ -1,3 +1,4 @@
+import { executionKey } from '../../src/utils/ExecutionKey';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import fs from 'fs/promises';
 import os from 'os';
@@ -34,6 +35,49 @@ beforeEach(async () => {
 afterEach(async () => { vi.useRealTimers(); await cards.destroy(); vi.restoreAllMocks(); await fs.rm(root, { recursive: true, force: true }); });
 
 describe('Get file approval recovery', () => {
+  it('isolates same-ID parents, hints, refreshes and approval migration across restart', async () => {
+    const other = { ...owner, deviceId: 'other-device', epoch: 'other-epoch', rootId: 'other-root' };
+    await bind();
+    await cards.admit(other);
+    cards.remember('other-card', other.rootId, body('Other assistant'));
+    await cards.bind(other.rootId, 'other-card');
+    await cards.hints(owner.deviceId, { messageId: owner.messageId, threadId: owner.threadId, generation: 3, names: ['first.csv'] }, 'approval');
+    await cards.hints(other.deviceId, { messageId: other.messageId, threadId: other.threadId, generation: 4, names: ['second.csv'] }, 'approval');
+    expect(await cards.migrateApproval({ ...other, generation: 4 }, 'approved-other')).toBe(true);
+    expect(cards.ownerFor(owner.deviceId, owner.messageId)).toMatchObject({ ...owner, generation: 3 });
+    expect(cards.ownerFor(other.deviceId, other.messageId)).toMatchObject({ ...other, epoch: 'approved-other', generation: 4 });
+    expect(await cards.allows({ ...owner, generation: 3 }, 'other-card')).toBe(false);
+    const saved = JSON.parse(await fs.readFile(path.join(root, 'journal', 'parents.json'), 'utf8'));
+    expect(saved.version).toBe(1);
+    expect(saved.parents.map((p: any) => p.messageId)).toEqual([owner.messageId, owner.messageId]);
+    expect(new Set(saved.parents.map((p: any) => p.messageId)).size).toBeLessThan(saved.parents.length);
+    await cards.destroy(); cards = make(); await cards.initialize();
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    patch.mockClear();
+    patch.mockImplementation(async cardId => { if (cardId === 'final-card') await gate; });
+    const pending = cards.hints(owner.deviceId, { messageId: owner.messageId, threadId: owner.threadId, generation: 3, names: ['new-first.csv'] }, 'disabled');
+    try {
+      await vi.waitFor(() => expect(patch).toHaveBeenCalledWith('final-card', expect.any(String)));
+      await cards.refresh(other.deviceId, other.messageId);
+      expect(patch).toHaveBeenCalledWith('other-card', expect.stringContaining('second.csv'));
+      expect(patch.mock.calls.find(call => call[0] === 'other-card')![1]).not.toContain('first.csv');
+    } finally { release(); await pending; }
+  });
+
+  it('loads pre-feature version-1 parents and preserves old-reader identity fields', async () => {
+    await cards.initialize();
+    const file = path.join(root, 'journal', 'parents.json');
+    const legacy = { version: 1, parents: [{ ...owner, token: 'a'.repeat(64), expiresAt: Date.now() + 86_400_000,
+      names: [], status: 'unavailable', page: 0, cardId: 'legacy-card', base: body() }] };
+    await fs.writeFile(file, JSON.stringify(legacy));
+    expect(legacy.version).toBe(1);
+    expect(legacy.parents[0]).toMatchObject(owner);
+    expect(new Set(legacy.parents.map((p: any) => p.messageId)).size).toBe(legacy.parents.length);
+    await cards.destroy(); cards = make(); await cards.initialize();
+    expect(cards.ownerFor(owner.deviceId, owner.messageId)).toEqual(owner);
+  });
+
   it('uses exactly one secondary Get file and dispatches only the original owner/card/generation', async () => {
     await cards.destroy(); const requestApproval = vi.fn(async () => 'Approval card sent');
     let status = 'approval' as any;
@@ -49,7 +93,7 @@ describe('Get file approval recovery', () => {
     expect(await cards.requestApproval(owner.openId, 'final-card', action)).toContain('sent');
     expect(requestApproval).toHaveBeenCalledWith(expect.objectContaining({ ...owner, generation: 3 }));
     owned = false; await cards.requestApproval(owner.openId, 'final-card', action); expect(requestApproval).toHaveBeenCalledOnce();
-    owned = true; status = 'disabled'; await cards.refresh(owner.messageId);
+    owned = true; status = 'disabled'; await cards.refresh(owner.deviceId, owner.messageId);
     expect(panel().elements.find((e: any) => e.tag === 'button').disabled).toBe(true);
     await cards.requestApproval(owner.openId, 'final-card', action); expect(requestApproval).toHaveBeenCalledOnce();
   });
@@ -60,7 +104,7 @@ describe('Get file approval recovery', () => {
     await bind(); await cards.hints(owner.deviceId, { messageId: owner.messageId, threadId: owner.threadId, generation: 3, names: ['report.csv'] }, status);
     const button = panel().elements.find((e: any) => e.tag === 'button');
     expect(button.disabled).toBe(true); expect(button.behaviors).toBeUndefined();
-    await cards.requestApproval(owner.openId, 'final-card', { id: (cards as any).parents.get(owner.messageId).token, generation: 3 });
+    await cards.requestApproval(owner.openId, 'final-card', { id: (cards as any).parents.get(executionKey(owner.deviceId, owner.messageId)).token, generation: 3 });
     expect(requestApproval).not.toHaveBeenCalled();
   });
   it('budgets a clickable approval row and both navigation buttons on a 168-node base', async () => {
@@ -84,7 +128,7 @@ describe('Get file approval recovery', () => {
     expect(await cards.migrateApproval({ ...owner, openId: 'other', generation: 3 }, epoch)).toBe(false);
     expect(await cards.migrateApproval({ ...owner, generation: 4 }, epoch)).toBe(false);
     expect(await cards.migrateApproval({ ...owner, generation: 3 }, epoch)).toBe(true);
-    rows = [{ ...row(), epoch, name: 'report.csv' }]; await cards.refresh(owner.messageId);
+    rows = [{ ...row(), epoch, name: 'report.csv' }]; await cards.refresh(owner.deviceId, owner.messageId);
     const button = panel().elements.find((e: any) => e.tag === 'button');
     expect(button).toMatchObject({ type: 'primary', disabled: false, text: { content: 'Get file' } });
     expect(button.behaviors[0].value).toEqual({ action: 'output_file', id: row().id, op: 'get' });
@@ -259,13 +303,13 @@ describe('owned assistant body composition', () => {
       if (next) await cards.page(owner.openId, 'final-card', next.behaviors[0].value);
     }
     expect(seen.size).toBe(16);
-    await cards.destroy(); cards = make(); rows = rows.map(r => ({ ...r, status: 'Receiving' })); await cards.refresh(owner.messageId);
+    await cards.destroy(); cards = make(); rows = rows.map(r => ({ ...r, status: 'Receiving' })); await cards.refresh(owner.deviceId, owner.messageId);
     expect(panel().expanded).toBe(true); expect(JSON.stringify(panel())).toContain('Receiving');
     expect(last().body.elements.filter((e: any) => e.element_id !== 'output_files_inline')).toEqual([answer, ...controls]);
     expect(last().body.elements[1].element_id).toBe('output_files_inline');
   });
   it('holds early offers until the complete actual final card body is known', async () => {
-    rows = [row()]; await cards.admit(owner); await cards.refresh(owner.messageId); expect(patch).not.toHaveBeenCalled();
+    rows = [row()]; await cards.admit(owner); await cards.refresh(owner.deviceId, owner.messageId); expect(patch).not.toHaveBeenCalled();
     await cards.bind(owner.rootId, owner.messageId); expect(patch).not.toHaveBeenCalled();
     cards.remember('continuation', owner.rootId, body('Full long-reply tail'));
     await cards.bind(owner.rootId, 'continuation');
@@ -283,12 +327,12 @@ describe('owned assistant body composition', () => {
     let updating: Promise<void> | undefined;
     try {
       await vi.waitFor(() => expect(sent).toHaveLength(1));
-      rows = [{ ...row(), status: 'Receiving', op: 'get' }]; updating = cards.refresh(owner.messageId);
+      rows = [{ ...row(), status: 'Receiving', op: 'get' }]; updating = cards.refresh(owner.deviceId, owner.messageId);
       release(); await Promise.all([writing, updating]);
       expect(last().body.elements.slice(0, -1)).toEqual(JSON.parse(body('New final text')).body.elements);
       expect(JSON.stringify(panel())).toContain('Receiving');
       expect(last().body.elements.filter((e: any) => e.element_id === 'output_files_inline')).toHaveLength(1);
-      const count = patch.mock.calls.length; await cards.refresh(owner.messageId); expect(patch).toHaveBeenCalledTimes(count);
+      const count = patch.mock.calls.length; await cards.refresh(owner.deviceId, owner.messageId); expect(patch).toHaveBeenCalledTimes(count);
     } finally { release(); await Promise.allSettled([writing, updating]); }
   });
   it('preserves unrelated writes without decorating or replacing a foreign body', async () => {
@@ -308,7 +352,10 @@ describe('owned assistant body composition', () => {
   });
   it.each(['owner', 'device', 'thread', 'epoch', 'root'])('refuses a rebound %s identity', async field => {
     await bind(); const other = { ...owner, [field === 'owner' ? 'openId' : field === 'device' ? 'deviceId' : field === 'thread' ? 'threadId' : field === 'epoch' ? 'epoch' : 'rootId']: 'foreign' };
-    await expect(cards.admit(other)).rejects.toThrow('identity changed');
+    if (field === 'device') {
+      await cards.admit(other);
+      expect(await cards.identityStatus(other)).toBe('unknown'); // The existing root cannot be stolen.
+    } else await expect(cards.admit(other)).rejects.toThrow('identity changed');
     expect(await cards.allows({ ...owner, openId: 'foreign', generation: 3 }, 'final-card')).toBe(false);
   });
   it.each(['messageId', 'openId', 'deviceId', 'epoch', 'threadId', 'generation'] as const)('joins reference metadata and callbacks against the parent %s', async field => {
@@ -347,7 +394,7 @@ describe('owned assistant body composition', () => {
     expect(await cards.allows({ ...owner, generation: 4 }, 'final-card')).toBe(false);
     expect(await cards.page('foreign', 'final-card', { id: 'a'.repeat(64), page: 1 })).toContain('unavailable');
     owned = false; expect(await cards.allows({ ...owner, generation: 3 }, 'final-card')).toBe(false);
-    const count = patch.mock.calls.length; await cards.refresh(owner.messageId); expect(patch).toHaveBeenCalledTimes(count);
+    const count = patch.mock.calls.length; await cards.refresh(owner.deviceId, owner.messageId); expect(patch).toHaveBeenCalledTimes(count);
     owned = true; vi.useFakeTimers({ toFake: ['Date'] }); vi.setSystemTime(Date.now() + 86_400_001);
     expect(await cards.allows({ ...owner, generation: 3 }, 'final-card')).toBe(false);
   });
@@ -373,7 +420,7 @@ describe('owned assistant body composition', () => {
     expect(patch).toHaveBeenCalledTimes(count);
   });
   it('recovers the complete parent body after restart for late offers without creating new cards', async () => {
-    await bind(); await cards.destroy(); cards = make(); rows = [row()]; await cards.refresh(owner.messageId);
+    await bind(); await cards.destroy(); cards = make(); rows = [row()]; await cards.refresh(owner.deviceId, owner.messageId);
     expect(last().body.elements.slice(0, -1)).toEqual(JSON.parse(body()).body.elements);
     expect(await cards.allows({ ...owner, generation: 3 }, 'final-card')).toBe(true);
     expect(patch.mock.calls.every(call => call[0] === 'final-card')).toBe(true);
@@ -387,11 +434,11 @@ describe('owned assistant body composition', () => {
   });
   it('bounds uncertain PATCH retries durably and never creates another parent', async () => {
     await bind(); rows = [row()]; patch.mockRejectedValue(new Error('synthetic response lost'));
-    for (let i = 0; i < 6; i++) await cards.refresh(owner.messageId).catch(() => {});
+    for (let i = 0; i < 6; i++) await cards.refresh(owner.deviceId, owner.messageId).catch(() => {});
     expect(patch).toHaveBeenCalledTimes(3);
-    await cards.destroy(); cards = make(); await cards.refresh(owner.messageId); expect(patch).toHaveBeenCalledTimes(3);
+    await cards.destroy(); cards = make(); await cards.refresh(owner.deviceId, owner.messageId); expect(patch).toHaveBeenCalledTimes(3);
     rows = [{ ...row(), status: 'Delivered', op: undefined }]; patch.mockResolvedValue(undefined);
-    await cards.refresh(owner.messageId); expect(patch).toHaveBeenCalledTimes(4);
+    await cards.refresh(owner.deviceId, owner.messageId); expect(patch).toHaveBeenCalledTimes(4);
   });
   it('does not treat a missing SDK receipt as a saved complete body', async () => {
     await cards.admit(owner);
@@ -402,7 +449,7 @@ describe('owned assistant body composition', () => {
   it('holds journal replacement without modifying a foreign sentinel', async () => {
     await bind(); const directory = path.join(root, 'journal'); await fs.rename(directory, `${directory}-retained`); await fs.mkdir(directory);
     await fs.writeFile(path.join(directory, 'parents.json'), 'foreign sentinel'); rows = [row()];
-    await expect(cards.refresh(owner.messageId)).rejects.toThrow(); expect(patch).not.toHaveBeenCalled();
+    await expect(cards.refresh(owner.deviceId, owner.messageId)).rejects.toThrow(); expect(patch).not.toHaveBeenCalled();
     expect(await cards.allows({ ...owner, generation: 3 }, 'final-card')).toBe(false);
     expect(await fs.readFile(path.join(directory, 'parents.json'), 'utf8')).toBe('foreign sentinel');
   });
@@ -412,7 +459,7 @@ describe('owned assistant body composition', () => {
     rows = [row()]; await cards.admit(owner); cards.remember('final-card', owner.rootId, body()); await cards.bind(owner.rootId, 'final-card');
     expect(await cards.allows({ ...owner, generation: 3 }, 'final-card')).toBe(true);
     expect((cards as any).parents.size).toBe(100);
-    expect((cards as any).parents.has('empty-0')).toBe(false);
+    expect((cards as any).parents.has(executionKey(owner.deviceId, 'empty-0'))).toBe(false);
   });
   it('holds malformed or replaced journals and rejects new work after teardown', async () => {
     await bind(); await cards.destroy();

@@ -1,4 +1,5 @@
 import type { ApprovalAction, ApprovalRequestMessage, ApprovalResolvedMessage, ApprovalStatus } from '../types';
+import { deviceSourceText, type CardDeviceLabel } from '../utils/CardSource';
 
 interface CardState {
   request: ApprovalRequestMessage;
@@ -13,6 +14,7 @@ interface CardState {
 }
 
 interface ApprovalCardTransport {
+  deviceLabel?: CardDeviceLabel;
   ownsDevice(openId: string, deviceId: string): Promise<boolean>;
   sendToDevice(deviceId: string, message: object): Promise<boolean>;
   create(openId: string, elements: any[], header?: Record<string, unknown>): Promise<string | null>;
@@ -176,7 +178,8 @@ export class ApprovalCards {
     // the description itself contains a fence.
     const descriptionBlock = description.includes('```') ? escape(description) : '```\n' + description + '\n```';
     const elements: any[] = [
-      { tag: 'markdown', content: `🧵 **${escape(request.threadName)}**  ·  📂 \`${escape(request.cwd)}\`` },
+      { tag: 'markdown', content: `🧵 **${escape(request.threadName)}**  ·  📂 \`${escape(request.cwd)}\`\n`
+        + deviceSourceText(request.openId, entry.deviceId, this.transport.deviceLabel) },
       { tag: 'hr' },
       { tag: 'markdown', content: `${kindIcon} **${kindLabel}**\n${descriptionBlock}` },
     ];

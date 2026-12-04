@@ -1,5 +1,6 @@
 import type { OutputReference } from './Protocol';
 import type { JobState, OutputJob } from './OutputTransfers';
+import { cardSourceLabel, type CardDeviceSource } from '../utils/CardSource';
 
 type HeaderColor = 'blue' | 'green' | 'red' | 'orange' | 'grey';
 type Action = { action: 'output_file'; id: string; op: 'get' }
@@ -50,9 +51,11 @@ export function formatOutputExpiry(value: number): string {
 
 const plain = (content: string): Element => ({ tag: 'div', text: { tag: 'plain_text', content } });
 const note = (content: string): Element => ({ tag: 'markdown', text_size: 'notation', content });
-function details(reference: OutputReference): Element[] {
+function details(reference: OutputReference, source?: CardDeviceSource): Element[] {
   // Filenames are untrusted. Only controlled size/source/time text goes into Markdown.
-  return [plain(reference.name), note(`${formatOutputFileSize(reference.size)} · ${sources[reference.source]}\nExpires ${formatOutputExpiry(reference.expiresAt)}`)];
+  return [plain(reference.name),
+    ...(source ? [plain(`Device: ${cardSourceLabel(source.openId, source.deviceId, source.deviceLabel)}`)] : []),
+    note(`${formatOutputFileSize(reference.size)} · ${sources[reference.source]}\nExpires ${formatOutputExpiry(reference.expiresAt)}`)];
 }
 function card(title: string, color: HeaderColor, elements: Element[], action?: Action): string {
   if (action) elements.push({ tag: 'button', type: 'primary',
@@ -62,18 +65,18 @@ function card(title: string, color: HeaderColor, elements: Element[], action?: A
   return JSON.stringify(result);
 }
 
-export function outputFileEntryCard(reference: OutputReference): string {
-  const elements = details(reference);
+export function outputFileEntryCard(reference: OutputReference, source?: CardDeviceSource): string {
+  const elements = details(reference, source);
   if (reference.discoveryIncomplete) elements.push(plain('Discovery limits were reached; this file list is not exhaustive.'));
   return card('File ready', 'blue', elements, { action: 'output_file', id: reference.id, op: 'get' });
 }
 
 /** The caller supplies time; rendering never changes expiry, state or retry admission. */
 export function outputFileTransferCard(job: Pick<OutputJob, 'state' | 'received' | 'refId' | 'revision'>,
-  reference: OutputReference, now: number): string {
+  reference: OutputReference, now: number, source?: CardDeviceSource): string {
   const stage = stages[job.state];
   const retry = job.state === 'failed' && reference.expiresAt > now;
-  const elements = [...details(reference), plain(job.state === 'failed' && !retry
+  const elements = [...details(reference, source), plain(job.state === 'failed' && !retry
     ? 'The transfer failed and this file has expired. Ask for a new file link.' : stage.detail)];
   if (job.state === 'receiving') {
     const total = Number.isFinite(reference.size) ? Math.max(0, reference.size) : 0;
@@ -85,8 +88,8 @@ export function outputFileTransferCard(job: Pick<OutputJob, 'state' | 'received'
     ? { action: 'output_file', id: job.refId, op: 'retry', rev: job.revision } : undefined);
 }
 
-export function outputFileDiscoveryCard(unavailable: number, omitted: boolean): string {
-  const elements: Element[] = [];
+export function outputFileDiscoveryCard(unavailable: number, omitted: boolean, source?: CardDeviceSource): string {
+  const elements: Element[] = source ? [plain(`Device: ${cardSourceLabel(source.openId, source.deviceId, source.deviceLabel)}`)] : [];
   if (unavailable > 0) elements.push(plain(`${unavailable} linked ${unavailable === 1 ? 'file could' : 'files could'} not be exported.`));
   if (omitted) elements.push(plain('Discovery limits were reached; this file list is not exhaustive.'));
   elements.push(note('Only verified files have a Get file button.'));

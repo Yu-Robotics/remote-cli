@@ -1,3 +1,4 @@
+import { executionKey } from '../../src/utils/ExecutionKey';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import fs from 'fs/promises';
 import os from 'os';
@@ -32,7 +33,7 @@ beforeEach(async () => {
   deps = {
     session: () => ({ id: 'session', openId: 'owner' }), owns: async () => owned,
     create: vi.fn(async () => 'unexpected-standalone'), patch: vi.fn(async () => {}),
-    inline: messageId => cards.refresh(messageId), parentAllowed: (...args) => cards.allows(...args),
+    inline: (deviceId, messageId) => cards.refresh(deviceId, messageId), parentAllowed: (...args) => cards.allows(...args),
     send: (_device, frame: any) => {
       if (frame.type === 'output_registered') client.handle(frame);
       if (frame.type === 'output_grant') pending.push((async () => {
@@ -106,7 +107,7 @@ describe('manual retrieval from the original execution card', () => {
     vi.setSystemTime(admitted + 25 * 60 * 60_000);
     expect(fixedExpiry).toBeGreaterThan(Date.now());
     expect(await transfers.click('owner', 'final-parent', { id: reference.id, op: 'get' })).toContain('accepted');
-    expect((cards as any).parents.get('request').expiresAt).toBe(fixedExpiry);
+    expect((cards as any).parents.get(executionKey('device', 'request')).expiresAt).toBe(fixedExpiry);
     await settle(); vi.setSystemTime(fixedExpiry + 1);
     expect(await transfers.click('owner', 'final-parent', { id: reference.id, op: 'get' })).toContain('unavailable');
     expect(reference.expiresAt).toBe(fixedExpiry);

@@ -1,3 +1,5 @@
+import { UnifiedThreadManager, managerOpener } from '../binding/UnifiedThreadManager';
+import { cardSourceLabel, deviceSourceElement, escapeCardSource, type CardDeviceLabel } from '../utils/CardSource';
 import { prepareScheduledResult } from '../utils/ScheduledResultCard';
 import type { ScheduleCards } from './ScheduleCards';
 import type { InlineFileCards } from '../output/InlineFileCards';
@@ -75,6 +77,53 @@ function formatUtcDateTime(timestamp: number): string {
  */
 export class FeishuLongConnHandler {
   private readonly devicePicker: DevicePicker;
+  threadManager?: UnifiedThreadManager;
+  deviceLabel?: CardDeviceLabel;
+  onAliasCommand?: (owner: string, selector: string, alias: string | null) => Promise<void>;
+  onAfterUnbind?: () => Promise<void>;
+  private readonly cardSources = new Map<string, { openId: string; deviceId: string }>();
+  setCardSource(card: string, openId: string, deviceId: string): void {
+    if (!this.cardSources.has(card)) this.cardSources.set(card, { openId, deviceId });
+    while (this.cardSources.size > 10000) this.cardSources.delete(this.cardSources.keys().next().value!);
+  }
+  private cardSource(card: string): { openId: string; deviceId: string } | undefined {
+    return this.cardSources.get(card) ?? this.store.getCardThread?.(card);
+  }
+  private sourceControlCurrent(owner: string, cardId: string): () => boolean {
+    try {
+      const source = this.store.getCardThread(cardId);
+      return () => {
+        try { return !!source && source.openId === owner && source.expiresAt > Date.now()
+          && this.store.getCardThread(cardId)?.epoch === source.epoch
+          && this.bindingManager.getCardThreadEpoch(owner, source.deviceId) === source.epoch; }
+        catch { return false; }
+      };
+    } catch { return () => false; }
+  }
+  private sourceLabel(owner: string, device: string): string { return cardSourceLabel(owner, device, this.deviceLabel); }
+  private dispatchCurrent(mode: 'selected' | 'origin' | 'selection-intent', owner: string, device: string, fence?: SelectionFence): () => boolean {
+    const epoch = fence?.epoch ?? this.bindingManager.getCardThreadEpoch(owner, device);
+    const connection = this.connectionHub?.getRegisteredConnection?.(device);
+    return () => this.bindingManager.getCardThreadEpoch(owner, device) === epoch && !!epoch
+      && (!connection || this.connectionHub?.isBoundConnectionCurrent(connection, owner, id => this.store.getUserByDeviceId(id)) === true)
+      && (mode === 'origin' || !fence || !this.onValidateSelection || this.onValidateSelection(fence));
+  }
+  async openScopedCommandMenu(owner: string, device: string, thread: ThreadSummary): Promise<void> {
+    await this.openCommandMenu(owner, undefined, thread.id, thread.name, device, false, uuidv4());
+  }
+  async sendManagedCommand(owner: string, device: string, command: string, thread: ThreadSummary | undefined,
+    intent: SelectionFence | undefined, current: () => boolean, receipt: boolean, knownThreadIds?: string[]): Promise<void> {
+    if (!current()) throw new Error('The original target changed.');
+    if (intent) {
+      const sent = await this.handleRegularCommand(owner, uuidv4(), command, undefined, true, undefined, undefined,
+        undefined, device, false, intent, undefined, undefined, current, knownThreadIds);
+      if (!sent) throw new Error('New thread command was not sent. Reopen /thread.');
+    } else {
+      const result = await this.handleSlashCommandPassthrough(owner, uuidv4(), command, command.split(' ')[0], thread?.id,
+        thread?.name, device, false, undefined, true, undefined, current, receipt);
+      if (result) throw new Error(result);
+    }
+  }
   private readonly cardDiagnostics = new CardDeliveryDiagnostics();
   bindDiagnosticTask(cardId: string, taskId: string): void { this.cardDiagnostics.bind(cardId, taskId); }
   workerContexts?: WorkerContextCards;
@@ -99,7 +148,7 @@ export class FeishuLongConnHandler {
   private messageChains: Map<string, string[]> = new Map();
   // Store thread switch card state for re-patching after thread switch.
   // Entries are cleaned up after THREAD_SWITCH_STATE_TTL_MS (1 day).
-  private threadSwitchCardState = new Map<string, { baseElements: any[]; threads: ThreadSummary[]; activeThreadId?: string; replyLabel?: string; createdAt: number }>();
+  private threadSwitchCardState = new Map<string, { baseElements: any[]; threads: ThreadSummary[]; activeThreadId?: string; sourceDeviceId?: string; replyLabel?: string; remote?: any[]; createdAt: number }>();
   private readonly THREAD_SWITCH_STATE_TTL_MS = 24 * 60 * 60 * 1000; // 1 day
   private threadSwitchStateCleanupTimer: NodeJS.Timeout | null = null;
   // Remember successful card payloads without retaining another copy of the content.
@@ -169,7 +218,7 @@ export class FeishuLongConnHandler {
    * pendingNewThread=true signals that this command will create a new thread,
    * so the server can persist its selection when the correlated response arrives.
    */
-  private onStartStreaming?: (messageId: string, openId: string, feishuMessageId: string | null, deviceId: string, threadId?: string, pendingNewThread?: boolean, queueCardId?: string, threadName?: string, selectionIntent?: SelectionFence) => void | Promise<void>;
+  private onStartStreaming?: (messageId: string, openId: string, feishuMessageId: string | null, deviceId: string, threadId?: string, pendingNewThread?: boolean, queueCardId?: string, threadName?: string, selectionIntent?: SelectionFence, managementReceipt?: boolean, knownThreadIds?: string[]) => void | Promise<void>;
   private onCaptureSelection?: (openId: string, deviceId: string) => SelectionFence;
   private onValidateSelection?: (fence: SelectionFence) => boolean;
 
@@ -184,7 +233,7 @@ export class FeishuLongConnHandler {
   /**
    * Set streaming start callback
    */
-  setOnStartStreaming(callback: (messageId: string, openId: string, feishuMessageId: string | null, deviceId: string, threadId?: string, pendingNewThread?: boolean, queueCardId?: string, threadName?: string, selectionIntent?: SelectionFence) => void | Promise<void>): void {
+  setOnStartStreaming(callback: (messageId: string, openId: string, feishuMessageId: string | null, deviceId: string, threadId?: string, pendingNewThread?: boolean, queueCardId?: string, threadName?: string, selectionIntent?: SelectionFence, managementReceipt?: boolean, knownThreadIds?: string[]) => void | Promise<void>): void {
     this.onStartStreaming = callback;
   }
 
@@ -210,7 +259,7 @@ export class FeishuLongConnHandler {
    * Callback invoked when a user clicks the "+ New" thread button on a Feishu card.
    * RouterServer sets this directly after construction.
    */
-  onCardNewThread?: (openId: string, cardId: string) => Promise<void>;
+  onCardNewThread?: (openId: string, cardId: string) => Promise<void | string>;
   /** Callback invoked when a user confirms or cancels a queued command. */
   onApprovalAction?: (openId: string, requestId: string, cardId: string, decision: string) => Promise<string>;
   onMaintenanceAction?: (openId: string, id: string, cardId: string, action: string, offset?: number) => Promise<string>;
@@ -225,13 +274,15 @@ export class FeishuLongConnHandler {
 
   /**
    * Callback invoked after a user switches to a different device.
-   * RouterServer uses this to clear stale thread state tied to the old device.
+   * Selection observers must preserve original-device ownership and reply routes.
    */
+  onNewThreadCatalog?: (openId: string, deviceId: string) => Promise<ThreadSummary[]>;
+  onBeginSelection?: (openId: string, deviceId: string) => SelectionFence;
   onDeviceSwitchIntent?: (openId: string, newDeviceId: string) => void;
   onDeviceSwitch?: (openId: string, oldDeviceId: string | undefined, newDeviceId: string) => void | Promise<void>;
   onApproveDeviceKey?: (openId: string, deviceId: string, publicKey: string) => Promise<void>;
   onDeviceEnrollmentBoundary?: DeviceEnrollmentBoundary;
-  onDeviceBound?: (deviceId: string) => void;
+  onDeviceBound?: (deviceId: string) => void | Promise<void>;
   onRevokeDevice?: (deviceId: string) => Promise<void>;
   onFileMessage?: (input: FileInput) => Promise<void>;
   onResolveFile?: (openId: string, sourceOrCardId: string) => { id: string; deviceId: string; threadId: string } | undefined;
@@ -243,7 +294,7 @@ export class FeishuLongConnHandler {
    */
   private onResolveActiveThread?: (openId: string, deviceId: string) => Promise<{ threadId: string; threadName: string } | undefined>;
   onRecoverThreads?: (openId: string, deviceId: string, messageId: string, fence?: SelectionFence) => Promise<boolean>;
-  onCommandNotSent?: (messageId: string) => Promise<void>;
+  onCommandNotSent?: (messageId: string, deviceId: string) => Promise<void>;
 
   /**
    * Set active thread resolution callback
@@ -276,7 +327,7 @@ export class FeishuLongConnHandler {
       if (message.message_type === 'file') {
         const resolved = parentId ? await this.onResolveThread?.(parentId, openId) : undefined;
         if (parentId && !fileReference && !resolved) {
-          await this.replyToMessage(messageId, '❌ This card\'s thread link has expired. Choose a thread and resend the file.');
+          await this.replyToMessage(messageId, 'This message has no active conversation link. It may be an informational notice or an expired card. Choose a thread and send your message again.');
           return;
         }
         const referencedDevice = fileReference?.deviceId ?? resolved?.deviceId;
@@ -288,22 +339,27 @@ export class FeishuLongConnHandler {
           if (!device) throw new Error('File reception requires an active, authenticated CLI.');
           const fence = this.onCaptureSelection?.(openId, device.deviceId);
           const active = parentId ? undefined : await this.onResolveActiveThread?.(openId, device.deviceId);
-          return { deviceId: device.deviceId, threadId: fileReference?.threadId ?? resolved?.threadId ?? active?.threadId, fence };
+          return { deviceId: device.deviceId, threadId: fileReference?.threadId ?? resolved?.threadId ?? active?.threadId, fence,
+            current: this.dispatchCurrent(parentId ? 'origin' : 'selected', openId, device.deviceId, fence) };
         })().then(route => ({ route }), error => ({ error }));
         const admission = previous.catch(() => {}).then(async () => {
           try {
             const file = JSON.parse(message.content);
             const captured = await destination;
             if ('error' in captured) throw captured.error;
-            const { deviceId, threadId, fence } = captured.route;
+            const { deviceId, threadId, current } = captured.route;
             if (!this.onFileMessage) throw new Error('File reception requires an upgraded Router and an active, authenticated CLI.');
             if (typeof file.file_key !== 'string' || !/^[a-zA-Z0-9_-]{1,512}$/.test(file.file_key)
               || typeof messageId !== 'string' || !/^[a-zA-Z0-9_-]{1,200}$/.test(messageId)) throw new Error('Invalid file attachment.');
-            if (fence && this.onValidateSelection) {
+            {
               const devices = await this.bindingManager.getUserDevices(openId);
-              if (!this.onValidateSelection(fence) || !devices.some(device => device.deviceId === deviceId)) {
+              if (!current() || !devices.some(device => device.deviceId === deviceId)) {
                 throw new Error('This file was superseded or the device changed before reception.');
               }
+            }
+            if (parentId) {
+              const parent = this.onResolveFile?.(openId, parentId) ?? await this.onResolveThread?.(parentId, openId);
+              if (!parent || parent.deviceId !== deviceId || parent.threadId !== threadId) throw new Error('The original file route expired.');
             }
             await this.onFileMessage({ openId, deviceId, threadId,
               messageId, fileKey: file.file_key, name: file.file_name });
@@ -371,7 +427,7 @@ export class FeishuLongConnHandler {
 
       const resolved = parentId ? await this.onResolveThread?.(parentId, openId) : undefined;
       if (parentId && !fileReference && !resolved) {
-        await this.replyToMessage(messageId, '❌ This card\'s thread link has expired. Choose a thread and resend your message.');
+        await this.replyToMessage(messageId, 'This message has no active conversation link. It may be an informational notice or an expired card. Choose a thread and send your message again.');
         return;
       }
       const targetThreadId = fileReference?.threadId ?? resolved?.threadId;
@@ -379,14 +435,14 @@ export class FeishuLongConnHandler {
 
       // Check if it's a command (only for text messages)
       if (message.message_type !== 'image' && this.isCommand(content)) {
-        await this.handleCommand(openId, messageId, content, targetThreadId, undefined, sourceDeviceId, !parentId);
+        await this.handleCommand(openId, messageId, content, targetThreadId, undefined, sourceDeviceId, !parentId, ...(parentId ? [parentId] as const : []));
       } else {
         console.log(`[FeishuHandler] Handling regular command, msgId=${messageId}`);
         const human = sender.sender_type === 'user' && (message.message_type === 'text' || message.message_type === 'post')
           && !attachments?.length && !fileReference && typeof message.create_time === 'string' && /^\d{13}$/.test(message.create_time)
           ? { createdAt: Number(message.create_time), parentId } : undefined;
         await this.handleRegularCommand(openId, messageId, content, targetThreadId, false, undefined, attachments,
-          fileReference, sourceDeviceId, !parentId, undefined, human);
+          fileReference, sourceDeviceId, !parentId, undefined, human, ...(parentId ? [parentId] as const : []));
         console.log(`[FeishuHandler] Finished handling regular command, msgId=${messageId}`);
       }
     } catch (error) {
@@ -458,10 +514,13 @@ export class FeishuLongConnHandler {
    * Handle command
    */
   private async handleCommand(openId: string, messageId: string, content: string, threadId?: string, threadName?: string,
-    sourceDeviceId?: string, useActiveThread = false): Promise<void> {
+    sourceDeviceId?: string, useActiveThread = false, parentId?: string): Promise<void> {
     if (isRetiredMachineCommand(content)) {
       await this.replyToMessage(messageId, RETIRED_MACHINE_COMMAND_MESSAGE);
       return;
+    }
+    if (useActiveThread && this.threadManager && ['/thread', '/thread list'].includes(content.trim())) {
+      await this.threadManager.open(openId); return;
     }
     const parts = content.trim().split(/\s+/);
     const command = parts[0].toLowerCase();
@@ -473,7 +532,7 @@ export class FeishuLongConnHandler {
           break;
         }
         if (content.trim() === '/skills list') content = '/skills';
-        await this.handleSlashCommandPassthrough(openId, messageId, content, command, threadId, threadName, sourceDeviceId, useActiveThread);
+        await this.handleSlashCommandPassthrough(openId, messageId, content, command, threadId, threadName, sourceDeviceId, useActiveThread, ...((parentId ? [undefined, false, parentId] : []) as [SelectionFence?, boolean?, string?]));
         break;
 
       case '/bind':
@@ -489,7 +548,7 @@ export class FeishuLongConnHandler {
         break;
 
       case '/device':
-        await this.handleDeviceCommand(openId, messageId, parts.slice(1));
+        await this.handleDeviceCommand(openId, messageId, parts.slice(1), content);
         break;
 
       case '/help':
@@ -504,7 +563,7 @@ export class FeishuLongConnHandler {
       default:
         // Pass through unknown slash commands to the client
         // This allows users to use their local Claude Code custom commands
-        await this.handleSlashCommandPassthrough(openId, messageId, content, command, threadId, threadName, sourceDeviceId, useActiveThread);
+        await this.handleSlashCommandPassthrough(openId, messageId, content, command, threadId, threadName, sourceDeviceId, useActiveThread, ...((parentId ? [undefined, false, parentId] : []) as [SelectionFence?, boolean?, string?]));
     }
   }
 
@@ -522,7 +581,11 @@ export class FeishuLongConnHandler {
     sourceDeviceId?: string,
     useActiveThread = false,
     originalFence?: SelectionFence,
-    fromMenu = false
+    fromMenu = false,
+    parentId?: string,
+    externalCurrent = () => true,
+    managementReceipt = false,
+    routeMode?: 'selected' | 'origin'
   ): Promise<string | void> {
     const fail = async (message: string) => {
       if (fromMenu) return message;
@@ -551,7 +614,7 @@ export class FeishuLongConnHandler {
 
       // Check if device is online
       if (!this.connectionHub.isDeviceOnline(activeDevice.deviceId)) {
-        return fail(`❌ Device ${activeDevice.deviceName} is currently offline, please ensure the device is started and connected to the server`);
+        return fail(`❌ Device ${this.sourceLabel(openId, activeDevice.deviceId)} is currently offline, please ensure the device is started and connected to the server`);
       }
 
       if (useActiveThread && (content.trim() === '/thread' || content.trim() === '/thread list')
@@ -570,8 +633,17 @@ export class FeishuLongConnHandler {
         }
       }
 
+      const creating = /^\/thread\s+new(?:\s|$)/.test(content);
+      if (parentId) {
+        const origin = await this.onResolveThread?.(parentId, openId) ?? this.onResolveFile?.(openId, parentId);
+        if (!origin || origin.deviceId !== activeDevice.deviceId || origin.threadId !== threadId) return fail('The original conversation link expired.');
+      }
       const selectionFence = originalFence ?? this.onCaptureSelection?.(openId, activeDevice.deviceId);
-      if (selectionFence && this.onValidateSelection && !this.onValidateSelection(selectionFence)) {
+      const validDispatch = this.dispatchCurrent(routeMode ?? (sourceDeviceId ? 'origin' : 'selected'), openId, activeDevice.deviceId, selectionFence);
+      const dispatchCurrent = () => validDispatch() && externalCurrent();
+      const knownThreads = creating ? await this.onNewThreadCatalog?.(openId, activeDevice.deviceId) : undefined;
+      if (creating && knownThreads && knownThreads.length >= MAX_THREADS) return fail('This device has reached its thread limit.');
+      if (!dispatchCurrent()) {
         return fail('The device or thread selection changed. Reopen /skills.');
       }
 
@@ -581,22 +653,27 @@ export class FeishuLongConnHandler {
       const commandMessageId = uuidv4();
 
       // Register streaming session BEFORE sending command
-      const feishuMessageId = await this.sendStreamingStart(openId, `🤔 Executing ${command}...`, threadName, undefined, commandMessageId);
+      const feishuMessageId = await this.sendStreamingStart(openId, `🤔 Executing ${command}...`, threadName, undefined, commandMessageId, undefined, activeDevice.deviceId);
       const currentBinding = await this.bindingManager.getUserBinding(openId);
       if (!currentBinding?.devices.some((device: any) => device.deviceId === activeDevice.deviceId)) {
         return fail('Device ownership changed before the command could be sent. Reopen /skills.');
       }
-      if (selectionFence && this.onValidateSelection && !this.onValidateSelection(selectionFence)) {
+      if (!dispatchCurrent()) {
         return fail('This command was superseded or the device changed before it could be sent. Reopen /skills.');
       }
       console.log(`[FeishuHandler] Created card ${feishuMessageId} for slash command ${commandMessageId}`);
       if (this.onStartStreaming) {
-        await this.onStartStreaming(commandMessageId, openId, feishuMessageId, activeDevice.deviceId, threadId, false, undefined, threadName, selectionFence);
+        await this.onStartStreaming(commandMessageId, openId, feishuMessageId, activeDevice.deviceId, creating ? undefined : threadId, creating, undefined, creating ? undefined : threadName, creating ? undefined : selectionFence, managementReceipt, ...(creating ? [knownThreads?.map(thread => thread.id)] : []));
       }
 
-      if (selectionFence && this.onValidateSelection && !this.onValidateSelection(selectionFence)) {
+      if (!dispatchCurrent()) {
         return fail('This command was superseded or the device changed before it could be sent. Reopen /skills.');
       }
+      if (parentId) {
+        const origin = await this.onResolveThread?.(parentId, openId) ?? this.onResolveFile?.(openId, parentId);
+        if (!origin || origin.deviceId !== activeDevice.deviceId || origin.threadId !== threadId) return fail('The original conversation link expired.');
+      }
+      if (!dispatchCurrent()) return fail('The original device changed before dispatch.');
       // Send slash command to device - the client will execute it locally
       const success = await this.connectionHub.sendToDevice(activeDevice.deviceId, {
         type: MessageType.COMMAND,
@@ -632,6 +709,7 @@ export class FeishuLongConnHandler {
         await this.replyToMessage(messageId, '❌ This device is already bound to your account');
         return;
       }
+      await this.onDeviceBound?.(redemption.bindingCode.deviceId);
       if (redemption.bindingCode.devicePublicKey) {
         if (redemption.newDeviceEnrollment) {
           const statusNote = redemption.isFirstDevice
@@ -646,7 +724,7 @@ export class FeishuLongConnHandler {
         return;
       }
 
-      this.onDeviceBound?.(redemption.bindingCode.deviceId);
+
       const statusNote = redemption.isFirstDevice
         ? '\n\n📱 This is your first device and will be set as active.'
         : '\n\n📱 Use /device switch to activate this device.';
@@ -676,6 +754,7 @@ export class FeishuLongConnHandler {
       // Unbind all devices; key revocation shares the ownership mutation queue.
       const deviceCount = binding.devices.length;
       await this.bindingManager.unbindUser(openId, async deviceId => { await this.onRevokeDevice?.(deviceId); });
+      await this.onAfterUnbind?.();
       await this.replyToMessage(
         messageId,
         `✅ Successfully unbound ${deviceCount} device(s)`
@@ -695,7 +774,7 @@ export class FeishuLongConnHandler {
    *   /device <device-id|index> - Quick switch to device (by ID or index number)
    *   /device unbind <device-id|index> - Unbind a specific device (by ID or index number)
    */
-  private async handleDeviceCommand(openId: string, messageId: string, args: string[]): Promise<void> {
+  private async handleDeviceCommand(openId: string, messageId: string, args: string[], rawContent?: string): Promise<void> {
     try {
       if ((args.length === 0 || args.length === 1 && args[0].toLowerCase() === 'list')
         && await this.devicePicker.open(openId)) return;
@@ -715,6 +794,14 @@ export class FeishuLongConnHandler {
       }
 
       const subcommand = args[0]?.toLowerCase();
+      if (subcommand === 'alias' || subcommand === 'alias-clear') {
+        if (!args[1] || !this.onAliasCommand || subcommand === 'alias' && args.length < 3) throw new Error('Use /device alias <stable-selector> <alias> or /device alias-clear <stable-selector>.');
+        // Preserve the original label so whitespace tokenization cannot hide forbidden controls.
+        const alias = rawContent?.match(/^\s*\/device\s+alias\s+\S+ ([\s\S]*)$/i)?.[1] ?? args.slice(2).join(' ');
+        if (rawContent && /[\p{Cc}\p{Cs}\p{Cf}\p{Zl}\p{Zp}]/u.test(rawContent)) throw new Error('Device aliases cannot contain control or direction characters.');
+        await this.onAliasCommand(openId, args[1], subcommand === 'alias-clear' ? null : alias);
+        await this.replyToMessage(messageId, 'Device alias saved.'); return;
+      }
 
       switch (subcommand) {
         case 'list':
@@ -765,7 +852,7 @@ export class FeishuLongConnHandler {
       const status = isOnline ? '🟢 Online' : '🔴 Offline';
       const activeIndicator = device.isActive ? ' ⭐ ACTIVE' : '';
 
-      message += `${i + 1}. **${device.deviceName}**${activeIndicator}\n`;
+      message += `${i + 1}. **${(this.deviceLabel ? this.sourceLabel(openId, device.deviceId) : cardSourceLabel(openId, device.deviceId, () => device.deviceName))}**${activeIndicator}\n`;
       message += `   ID: \`${device.deviceId}\`\n`;
       message += `   Status: ${status}\n`;
       message += `   Bound: ${new Date(device.boundAt).toLocaleString('en-US')}\n\n`;
@@ -810,7 +897,7 @@ export class FeishuLongConnHandler {
         return;
       }
 
-      // Capture old device ID before switching so we can clear stale thread state
+      // Capture the old selected device without changing its ownership lifetime.
       const oldDeviceId = userBinding.activeDeviceId;
 
       // Resolve identifier to device ID
@@ -841,12 +928,12 @@ export class FeishuLongConnHandler {
         return;
       }
 
-      // Notify RouterServer to clear stale thread state for the old device
+      // Notify observers after the authoritative selection commit.
       await this.onDeviceSwitch?.(openId, oldDeviceId, deviceId);
 
       await this.replyToMessage(
         messageId,
-        `✅ Switched to device: **${device.deviceName}**\n\nDevice ID: \`${device.deviceId}\`` +
+        `✅ Switched to device: **${(this.deviceLabel ? this.sourceLabel(openId, device.deviceId) : cardSourceLabel(openId, device.deviceId, () => device.deviceName))}**\n\nDevice ID: \`${device.deviceId}\`` +
           (expectedEpoch === undefined ? '' : '\nOpen /skills for this device.')
       );
     } catch (error) {
@@ -889,20 +976,21 @@ export class FeishuLongConnHandler {
       const revoke = async (id: string) => { await this.onRevokeDevice?.(id); };
       const result = expectedEpoch === undefined ? await this.bindingManager.unbindDevice(openId, deviceId, revoke)
         : await this.bindingManager.unbindDevice(openId, deviceId, revoke, expectedEpoch);
+      if (result) await this.onAfterUnbind?.();
 
       if (!result) {
         await this.replyToMessage(messageId, '❌ Failed to unbind device');
         return;
       }
 
-      let responseMessage = `✅ Device **${device.deviceName}** has been unbound`;
+      let responseMessage = `✅ Device **${(this.deviceLabel ? this.sourceLabel(openId, device.deviceId) : cardSourceLabel(openId, device.deviceId, () => device.deviceName))}** has been unbound`;
       if (expectedEpoch !== undefined) responseMessage += '\nOpen /skills for a fresh device menu.';
 
       // If we unbound the active device, inform about the new active device
       if (wasActive) {
         const newActiveDevice = await this.bindingManager.getActiveDevice(openId);
         if (newActiveDevice) {
-          responseMessage += `\n\n📱 New active device: **${newActiveDevice.deviceName}**`;
+          responseMessage += `\n\n📱 New active device: **${this.sourceLabel(openId, newActiveDevice.deviceId)}**`;
         } else {
           responseMessage += `\n\n⚠️ No devices remaining. Use /bind to add a new device.`;
         }
@@ -934,7 +1022,7 @@ export class FeishuLongConnHandler {
         threadName = selected?.threadName;
       }
       const deviceEpochs = new Map(devices.map(item => [item.deviceId, this.bindingManager.getCardThreadEpoch(openId, item.deviceId)]));
-      const menu = new CommandMenu(device ? device.deviceName + ' / ' + (threadName || threadId || 'default') : 'No device bound', devices);
+      const menu = new CommandMenu(device ? this.sourceLabel(openId, device.deviceId) + ' / ' + (threadName || threadId || 'default') : 'No device bound', devices.map(d => ({ ...d, deviceName: this.sourceLabel(openId, d.deviceId) })));
       const result = await this.client.im.message.create({ params: { receive_id_type: 'open_id' },
         data: { receive_id: openId, msg_type: 'interactive', uuid: eventId || messageId
           ? createHash('sha256').update(JSON.stringify([openId, eventId || messageId])).digest('hex').slice(0, 40) : uuidv4(),
@@ -957,7 +1045,7 @@ export class FeishuLongConnHandler {
     if (!state || state.openId !== openId || state.expires <= Date.now()) throw new Error('Reopen /skills for a fresh menu.');
     const validate = () => {
       if (this.commandMenus.get(cardId) !== state || state.expires <= Date.now()) throw new Error('Reopen /skills for a fresh menu.');
-      if (state.fence && !this.onValidateSelection?.(state.fence)) throw new Error('Selection changed. Reopen /skills.');
+      if (state.fence && !(state.topLevel ? this.onValidateSelection?.(state.fence) : this.bindingManager.getCardThreadEpoch(openId, state.deviceId!) === state.fence.epoch)) throw new Error('Selection changed. Reopen /skills.');
     };
     validate();
     return state.menu.click(action, form, async elements => {
@@ -987,7 +1075,7 @@ export class FeishuLongConnHandler {
       if (command === '/thread' && content === '/thread list' && state.topLevel
         && await this.onRecoverThreads?.(openId, state.deviceId, cardId, state.fence)) return;
       const failure = await this.handleSlashCommandPassthrough(openId, cardId, content, command, state.threadId, state.threadName,
-        state.deviceId, false, state.fence, true);
+        state.deviceId, false, state.fence, true, undefined, () => { validate(); return true; }, false, state.topLevel ? 'selected' : 'origin');
       if (failure) throw new Error(failure);
     });
   }
@@ -1051,12 +1139,12 @@ Examples:
   /**
    * Handle regular command (non-slash commands)
    */
-  private async handleRegularCommand(openId: string, messageId: string, content: string, threadId?: string, pendingNewThread = false, threadName?: string, attachments?: Attachment[], fileReference?: { id: string; deviceId: string }, sourceDeviceId?: string, useActiveThread = false, selectionIntent?: SelectionFence, human?: { createdAt: number; parentId?: string }): Promise<void> {
+  private async handleRegularCommand(openId: string, messageId: string, content: string, threadId?: string, pendingNewThread = false, threadName?: string, attachments?: Attachment[], fileReference?: { id: string; deviceId: string }, sourceDeviceId?: string, useActiveThread = false, selectionIntent?: SelectionFence, human?: { createdAt: number; parentId?: string }, parentId?: string, externalCurrent = () => true, knownThreadIds?: string[]): Promise<boolean> {
     if (isRetiredMachineCommand(content)) {
       await this.replyToMessage(messageId, RETIRED_MACHINE_COMMAND_MESSAGE);
-      return;
+      return false;
     }
-    let unsent: { commandId: string; cardId: string | null } | undefined;
+    let unsent: { commandId: string; cardId: string | null; deviceId: string } | undefined;
     try {
       // Find user binding
       const binding = await this.bindingManager.getUserBinding(openId);
@@ -1065,7 +1153,7 @@ Examples:
           messageId,
           '❌ You have not bound a device yet, please send /bind <binding-code> to bind first'
         );
-        return;
+        return false;
       }
 
       // Get active device
@@ -1078,22 +1166,22 @@ Examples:
           messageId,
           '❌ No active device found. Please use /device list to view your devices'
         );
-        return;
+        return false;
       }
 
       // Check if ConnectionHub is available
       if (!this.connectionHub) {
         await this.replyToMessage(messageId, '❌ Server error: ConnectionHub not initialized');
-        return;
+        return false;
       }
 
       // Check if device is online
       if (!this.connectionHub.isDeviceOnline(activeDevice.deviceId)) {
         await this.replyToMessage(
           messageId,
-          `❌ Device ${activeDevice.deviceName} is currently offline, please ensure the device is started and connected to the server`
+          `❌ Device ${this.sourceLabel(openId, activeDevice.deviceId)} is currently offline, please ensure the device is started and connected to the server`
         );
-        return;
+        return false;
       }
 
       if (useActiveThread) {
@@ -1104,15 +1192,17 @@ Examples:
         } catch (error) {
           if (error instanceof Error && error.message.startsWith('Saved thread selection is invalid')) {
             if (useActiveThread && (content.trim() === '/thread' || content.trim() === '/thread list')
-              && await this.onRecoverThreads?.(openId, activeDevice.deviceId, messageId)) return;
+              && await this.onRecoverThreads?.(openId, activeDevice.deviceId, messageId)) return false;
             await this.replyToMessage(messageId, `❌ ${error.message}`);
-            return;
+            return false;
           }
           throw error;
         }
       }
 
       const selectionFence = selectionIntent ?? this.onCaptureSelection?.(openId, activeDevice.deviceId);
+      const validDispatch = this.dispatchCurrent(selectionIntent ? 'selection-intent' : destinationDeviceId ? 'origin' : 'selected', openId, activeDevice.deviceId, selectionFence);
+      const dispatchCurrent = () => validDispatch() && externalCurrent();
 
       const route = human && this.connectionHub.supportsAgyHumanRecovery(activeDevice.deviceId)
         ? this.connectionHub.getAuthenticatedRoute(activeDevice.deviceId) : undefined;
@@ -1134,21 +1224,21 @@ Examples:
 
       // Register streaming session BEFORE sending command to avoid race condition
       // where stream chunks arrive before registration
-      const feishuMessageId = await this.sendStreamingStart(openId, attachments ? '🖼️ Processing image...' : '🤔 Processing...', threadName, undefined, commandMessageId);
-      unsent = { commandId: commandMessageId, cardId: feishuMessageId };
+      const feishuMessageId = await this.sendStreamingStart(openId, attachments ? '🖼️ Processing image...' : '🤔 Processing...', threadName, undefined, commandMessageId, undefined, activeDevice.deviceId);
+      unsent = { commandId: commandMessageId, cardId: feishuMessageId, deviceId: activeDevice.deviceId };
       const currentBinding = await this.bindingManager.getUserBinding(openId);
       if (!currentBinding?.devices.some((device: any) => device.deviceId === activeDevice.deviceId)) {
         throw new Error('Device ownership changed before the command could be sent.');
       }
-      if (selectionFence && this.onValidateSelection && !this.onValidateSelection(selectionFence)) {
+      if (!dispatchCurrent()) {
         throw new Error('This command was superseded or the device changed before it could be sent.');
       }
       console.log(`[FeishuHandler] Created card ${feishuMessageId} for command ${commandMessageId}`);
       if (this.onStartStreaming) {
-        await this.onStartStreaming(commandMessageId, openId, feishuMessageId, activeDevice.deviceId, threadId, pendingNewThread, undefined, threadName, selectionFence);
+        await this.onStartStreaming(commandMessageId, openId, feishuMessageId, activeDevice.deviceId, threadId, pendingNewThread, undefined, threadName, selectionFence, ...((pendingNewThread ? [false, knownThreadIds] : []) as [boolean?, string[]?]));
       }
 
-      if (selectionFence && this.onValidateSelection && !this.onValidateSelection(selectionFence)) {
+      if (!dispatchCurrent()) {
         throw new Error('This command was superseded or the device changed before it could be sent.');
       }
       if (humanSource) {
@@ -1159,7 +1249,7 @@ Examples:
           && (await this.bindingManager.getActiveDevice(openId))?.deviceId !== activeDevice.deviceId)
           || this.connectionHub.getAuthenticatedRoute(activeDevice.deviceId) !== route
           || this.bindingManager.getCardThreadEpoch(openId, activeDevice.deviceId, 'schedule') !== epoch
-          || selectionFence && this.onValidateSelection && !this.onValidateSelection(selectionFence)) {
+          || !dispatchCurrent()) {
           throw new Error('The human message destination changed before dispatch.');
         }
       } else if (human && this.connectionHub.supportsAgyHumanRecovery(activeDevice.deviceId)
@@ -1167,6 +1257,11 @@ Examples:
         // A signed connection may replace a legacy peer while its card is being prepared.
         throw new Error('The device registered an authenticated route before dispatch. Resend the message.');
       }
+      if (parentId) {
+        const origin = await this.onResolveThread?.(parentId, openId) ?? this.onResolveFile?.(openId, parentId);
+        if (!origin || origin.deviceId !== activeDevice.deviceId || origin.threadId !== threadId) throw new Error('The original conversation link expired.');
+      }
+      if (!dispatchCurrent()) throw new Error('The original device changed before dispatch.');
       // Send command to device
       const success = await this.connectionHub.sendToDevice(activeDevice.deviceId, {
         type: MessageType.COMMAND,
@@ -1181,19 +1276,21 @@ Examples:
       });
 
       if (!success) throw new Error('Command sending failed.');
+      return true;
     } catch (error) {
       console.error('Error handling regular command:', error);
       if (unsent) {
         const notice = 'Command was not sent. Check the device and thread, then resend your message.';
-        try { await this.onCommandNotSent?.(unsent.commandId); }
+        try { await this.onCommandNotSent?.(unsent.commandId, unsent.deviceId); }
         catch (failure) { deliveryEvent('unsent_command_cleanup_failed', safeCardError(failure)); }
         if (unsent.cardId && await this.finalizeStreamingMessage(unsent.cardId, [{ tag: 'markdown', content: notice }],
-          undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, false, { bare: true })) return;
+          undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, false, { bare: true })) return false;
         await this.replyToMessage(messageId, notice);
-        return;
+        return false;
       }
       await this.replyToMessage(messageId, '❌ Error processing command, please try again later');
     }
+    return false;
   }
 
   /**
@@ -1322,10 +1419,10 @@ Examples:
    * Send streaming message with card update support
    * Returns message_id for updating
    */
-  async sendStreamingStart(openId: string, initialText: string = '🤔 Thinking...', threadName?: string, cwd?: string, diagnosticTaskId?: string, initialElements?: any[]): Promise<string | null> {
+  async sendStreamingStart(openId: string, initialText: string = '🤔 Thinking...', threadName?: string, cwd?: string, diagnosticTaskId?: string, initialElements?: any[], sourceDeviceId?: string): Promise<string | null> {
     let attempted = false;
     try {
-      const elements = this.createResponseHeaderElements(threadName || 'Resolving thread...', cwd);
+      const elements = this.createResponseHeaderElements(threadName || 'Resolving thread...', cwd, sourceDeviceId ? { openId, deviceId: sourceDeviceId } : undefined);
       elements.push(...prepareScheduledResult(initialElements ?? [{ tag: 'markdown', content: initialText }]));
 
       const content = JSON.stringify({ schema: '2.0', body: { elements } });
@@ -1338,7 +1435,9 @@ Examples:
           content,
         },
       }));
-      return result?.code ? null : result?.data?.message_id || null;
+      const cardId = result?.code ? null : result?.data?.message_id || null;
+      if (cardId && sourceDeviceId) this.setCardSource(cardId, openId, sourceDeviceId);
+      return cardId;
     } catch (error: any) {
       // Actual request failures are already aggregated at the send boundary.
       if (!attempted) deliveryEvent('card_preparation_failed', safeCardError(error));
@@ -1439,7 +1538,8 @@ Examples:
 
     elements = prepareTableElements(elements);
     // Check if we need to split at all
-    const needsSplitting = this.checkIfElementsNeedSplitting(activityTail ? [...elements, activityTail] : elements);
+    const needsSplitting = this.checkIfElementsNeedSplitting(activityTail ? [...elements, activityTail] : elements)
+      || elements.reduce((sum, e) => sum + this.countTaggedNodes(e, true), 0) > this.CARD_ELEMENT_LIMIT - (reserveFiles ? 40 : 0);
     console.log(`[FeishuHandler] Elements check: count=${elements.length}, needsSplitting=${needsSplitting}`);
 
     if (!needsSplitting) {
@@ -1580,11 +1680,11 @@ Examples:
       count = 1;
     }
 
-    // Worker controls may acquire an error row after pagination or on a later refresh.
+    // Worker decoration adds source attribution and may later add an error row. Reserve both per control.
     const controlElements = obj.columns?.[0]?.elements;
     if (reserveWorkerErrors && typeof obj.element_id === 'string' && obj.element_id.startsWith('wc_')
       && controlElements?.[0]?.behaviors?.[0]?.value?.action === 'worker_context_clear'
-      && !controlElements.some((element: any) => element.tag === 'markdown')) count += 1;
+      ) count += Math.max(0, 2 - controlElements.filter((element: any) => element.tag === 'markdown').length);
 
     // Recursively count in all properties
     for (const key in obj) {
@@ -1836,8 +1936,9 @@ Examples:
 
   async updateApprovalCard(cardId: string, elements: any[], header?: Record<string, unknown>): Promise<void> {
     await this.withMessageLock(cardId, async () => {
-      await this.client.im.message.patch({ path: { message_id: cardId },
+      const result = await this.client.im.message.patch({ path: { message_id: cardId },
         data: { content: JSON.stringify({ schema: '2.0', ...(header ? { header } : {}), body: { elements } }) } });
+      if (result?.code !== 0) throw new Error('Card update was not confirmed. Retry the control.');
     });
   }
 
@@ -1881,7 +1982,7 @@ Examples:
    * @param threadName Thread name shown in continuation card headers
    */
   async updateStreamingMessage(messageId: string, elements: any[], openId?: string, threadName?: string, cwd?: string, activity?: ActivityProgressInfo): Promise<boolean> {
-    const headerElements = this.createResponseHeaderElements(threadName || 'Resolving thread...', cwd);
+    const headerElements = this.createResponseHeaderElements(threadName || 'Resolving thread...', cwd, this.cardSource(messageId));
     return this.withMessageLock(messageId, () => {
       const shell = this.activityShells.get(messageId);
       // A delayed tool/image/text patch must not reopen a completed activity-bearing card.
@@ -2063,7 +2164,7 @@ Examples:
       // A bare finalize (interactive settings cards) renders exactly the given
       // elements: no header/footer/thread-switch rows, so later patches owned by
       // the settings controller replace the whole body without a visual jump.
-      const headerElements = bare ? [] : this.createResponseHeaderElements(threadName || 'Resolving thread...', cwd);
+      const headerElements = bare ? [] : this.createResponseHeaderElements(threadName || 'Resolving thread...', cwd, this.cardSource(messageId));
       const finalElements: any[] = [...headerElements];
       const footerElements: any[] = bare ? [] : [{ tag: 'markdown', ...(this.inlineFiles?.hasRoot(messageId) ? { element_id: ASSISTANT_FOOTER_ID } : {}), content: noteContent }];
       const metadataElement = !bare && !queueConfirmation ? createExecutionMetadataElement(executionMetadata) : null;
@@ -2076,21 +2177,35 @@ Examples:
       // Append thread switch buttons when at least one thread exists
       let threadSwitchElements: any[] = [];
       // The reply's owner and the destination of new messages are independent.
+      const source = this.cardSource(messageId);
+      let sourceSelected = !source;
       let activeThreadId: string | undefined;
       try {
         const activeDevice = openId ? await this.bindingManager.getActiveDevice(openId) : null;
         const selected = openId && activeDevice ? await this.onResolveActiveThread?.(openId, activeDevice.deviceId) : undefined;
-        activeThreadId = selected?.threadId;
+        sourceSelected = !source || activeDevice?.deviceId === source.deviceId;
+        if (sourceSelected) activeThreadId = selected?.threadId;
       } catch { /* Invalid preferences are handled at command admission, not by failing a response card. */ }
-      activeThreadId ??= threads?.find(thread => thread.name === 'default')?.id;
+      if (sourceSelected) activeThreadId ??= threads?.find(thread => thread.name === 'default')?.id;
       const replyThread = threads?.find(thread => thread.id === replyThreadId);
       const replyThreadName = threadName ?? replyThread?.name;
       const replyWorkspace = cwd ? path.posix.basename(cwd.replace(/\\/g, '/')) || cwd : replyThread?.workspaceName;
       const replyLabel = replyThreadName
-        ? [replyThreadName, replyWorkspace].filter(Boolean).join(' · ')
+        ? [source ? this.sourceLabel(source.openId, source.deviceId) : undefined, replyThreadName, replyWorkspace].filter((value): value is string => typeof value === 'string' && !!value).map(value => escapeCardSource(value)).join(' · ')
         : undefined;
+      let remote = source ? this.threadManager?.recent(source.openId, source.deviceId) ?? [] : [];
       if (!bare && threads && threads.length >= 1) {
-        threadSwitchElements = this.createThreadSwitchElements(threads, activeThreadId, replyLabel);
+        threadSwitchElements = this.createThreadSwitchElements(threads, activeThreadId, replyLabel, remote);
+        const budget = this.inlineFiles?.hasRoot(messageId) ? 140 : 180;
+        if (remote.length && this.countTaggedNodes([...finalElements, ...threadSwitchElements], true) > budget) {
+          remote = [];
+          threadSwitchElements = this.createThreadSwitchElements(threads, activeThreadId, replyLabel, remote);
+        }
+        finalElements.push(...threadSwitchElements);
+      }
+
+      if (!bare && !threadSwitchElements.length && this.threadManager) {
+        threadSwitchElements = [{ tag: 'hr', element_id: THREAD_CONTROLS_ID }, managerOpener()];
         finalElements.push(...threadSwitchElements);
       }
 
@@ -2135,7 +2250,7 @@ Examples:
           this.threadSwitchCardState.set(lastCardId, {
             baseElements: this.plainTextCards.get(messageId)?.has(lastChunkIndex) ? plainTextCard(baseElements) : baseElements,
             threads,
-            activeThreadId,
+            activeThreadId, sourceDeviceId: source?.deviceId, remote,
             replyLabel,
             createdAt: Date.now(),
           });
@@ -2159,8 +2274,8 @@ Examples:
    * Create Feishu Card 2.0 elements for thread switching buttons.
    * Button rows remain directly visible and retain their switching callbacks.
    */
-  private createThreadSwitchElements(threads: ThreadSummary[], activeThreadId?: string, replyLabel?: string): any[] {
-    const orderedThreads = this.orderThreadsForDisplay(threads);
+  private createThreadSwitchElements(threads: ThreadSummary[], activeThreadId?: string, replyLabel?: string, remote: any[] = []): any[] {
+    const orderedThreads = this.orderThreadsForDisplay(threads).slice(0, 10);
     const threadColumns = orderedThreads.map((t) => ({
       tag: 'column',
       width: 'auto',
@@ -2202,9 +2317,9 @@ Examples:
     }
 
     return [
-      { tag: 'hr', ...(this.inlineFiles ? { element_id: THREAD_CONTROLS_ID } : {}) },
+      { tag: 'hr', ...(this.inlineFiles || this.threadManager ? { element_id: THREAD_CONTROLS_ID } : {}) },
       ...(replyLabel ? [{ tag: 'markdown', content: `📍 **Reply from:** ${replyLabel}` }] : []),
-      ...rows,
+      ...rows, ...remote, ...(this.threadManager ? [managerOpener()] : []),
     ];
   }
 
@@ -2218,16 +2333,17 @@ Examples:
     return `${active ? '✓ ' : ''}${displayName}${details.length > 0 ? ` · ${details.join(' · ')}` : ''}`;
   }
 
-  private createResponseHeaderElements(threadName?: string, cwd?: string): any[] {
+  private createResponseHeaderElements(threadName?: string, cwd?: string, source?: { openId: string; deviceId: string }): any[] {
     const headerParts: string[] = [];
+    if (source) headerParts.push(`Device: ${escapeCardSource(this.sourceLabel(source.openId, source.deviceId))}`);
     if (threadName) {
-      headerParts.push(`🧵 **${threadName}**`);
+      headerParts.push(`🧵 **${escapeCardSource(threadName)}**`);
     }
     if (cwd) {
       const home = process.env.HOME;
       const formattedCwd = home && (cwd === home || cwd.startsWith(`${home}/`))
         ? `~${cwd.slice(home.length)}` : cwd;
-      headerParts.push(`📂 \`${formattedCwd}\``);
+      headerParts.push(!/[`<>\r\n]/.test(formattedCwd) ? `📂 \`${formattedCwd}\`` : `📂 ${escapeCardSource(formattedCwd)}`);
     }
     return headerParts.length > 0
       ? [{ tag: 'markdown', content: headerParts.join('  ·  ') }, { tag: 'hr' }]
@@ -2312,7 +2428,8 @@ Examples:
    * Refresh thread switch buttons on a card after the active thread changes.
    * Re-patches the card with updated button states (new active thread highlighted).
    */
-  private async refreshThreadSwitchButtons(cardMessageId: string, newActiveThreadId: string): Promise<void> {
+  async refreshThreadSwitchButtons(cardMessageId: string, deviceId: string, newActiveThreadId?: string): Promise<void> {
+    if (newActiveThreadId === undefined) { newActiveThreadId = deviceId; deviceId = this.store.getCardThread?.(cardMessageId)?.deviceId ?? ''; }
     const rootId = this.workerContexts?.rootFor(cardMessageId) ?? this.inlineFiles?.rootFor(cardMessageId) ?? cardMessageId;
     await this.withMessageLock(rootId, async () => {
       const state = this.threadSwitchCardState.get(cardMessageId);
@@ -2322,7 +2439,7 @@ Examples:
       }
       const updatedElements = [
         ...state.baseElements,
-        ...this.createThreadSwitchElements(state.threads, newActiveThreadId, state.replyLabel),
+        ...this.createThreadSwitchElements(state.threads, !state.sourceDeviceId || state.sourceDeviceId === deviceId ? newActiveThreadId : undefined, state.replyLabel, state.remote),
       ];
       await this.sendCardRequest(JSON.stringify({ schema: '2.0', body: { elements: updatedElements } }), async content => {
         const result = await this.patchAssistantCard(cardMessageId, rootId, content);
@@ -2367,6 +2484,14 @@ Examples:
     this.recordUserActivity(openId);
     if (parsed.action === 'device_picker') {
       return this.devicePicker.callback(openId, data.context?.open_message_id, parsed);
+    }
+    if (this.threadManager && ['thread_manager_open', 'thread_manager', 'thread_remote'].includes(parsed.action)) {
+      const payload = parsed as any;
+      const operation = parsed.action === 'thread_manager_open' ? this.threadManager.open(openId).then(() => 'Device manager opened.')
+        : parsed.action === 'thread_remote' ? this.threadManager.shortcut(openId, payload.token)
+        : this.threadManager.action(openId, data.context?.open_message_id, payload, data.action.form_value);
+      try { return { toast: { type: 'info', content: await this.threadManager.acknowledge(openId, operation, this.threadManager.callbackCurrent(openId, data.context?.open_message_id, payload)) } }; }
+      catch (error) { return { toast: { type: 'error', content: error instanceof Error ? error.message : 'Reopen /thread.' } }; }
     }
     if (parsed.action === 'command_menu') {
       const click = this.clickCommandMenu(openId, data.context?.open_message_id, parsed, data.action.form_value)
@@ -2482,11 +2607,16 @@ Examples:
       const openMessageId = data?.context?.open_message_id;
       if (typeof openMessageId !== 'string') return { toast: { type: 'error', content: 'This thread card has expired. Run /thread list for a fresh card.' } };
       try {
-        const selectedName = await this.onCardSwitchThread?.(openId, openMessageId, parsed.threadId, parsed.threadName ?? parsed.threadId);
+        const operation = this.onCardSwitchThread?.(openId, openMessageId, parsed.threadId, parsed.threadName ?? parsed.threadId);
+        if (this.threadManager && operation) {
+          const content = await this.threadManager.acknowledge(openId, operation.then(value => typeof value === 'object' ? value.notice : `Switched to: ${value ?? parsed.threadId}`), this.sourceControlCurrent(openId, openMessageId));
+          return { toast: { type: content.startsWith('Switched to:') ? 'success' : 'info', content } };
+        }
+        const selectedName = await operation;
         if (selectedName && typeof selectedName === 'object') {
           return { toast: { type: 'info', content: selectedName.notice } };
         }
-        this.refreshThreadSwitchButtons(openMessageId, parsed.threadId).catch((err) =>
+        this.refreshThreadSwitchButtons(openMessageId, this.store.getCardThread(openMessageId)?.deviceId ?? '', parsed.threadId).catch((err) =>
           deliveryEvent('card_controls_failed', safeCardError(err))
         );
         return { toast: { type: 'success', content: `Switched to: ${selectedName ?? parsed.threadName ?? parsed.threadId}` } };
@@ -2500,7 +2630,9 @@ Examples:
       const openMessageId = data?.context?.open_message_id;
       if (typeof openMessageId !== 'string') return { toast: { type: 'error', content: 'This thread card has expired. Run /thread list for a fresh card.' } };
       try {
-        await this.onCardNewThread?.(openId, openMessageId);
+        const operation = this.onCardNewThread?.(openId, openMessageId);
+        if (this.threadManager && operation) return { toast: { type: 'info', content: await this.threadManager.acknowledge(openId, operation.then(result => result ?? 'New thread requested on the original device.'), this.sourceControlCurrent(openId, openMessageId)) } };
+        await operation;
         return { toast: { type: 'info', content: 'Creating new thread...' } };
       } catch (error) {
         deliveryEvent('card_new_thread_failed', safeCardError(error));
@@ -2549,9 +2681,12 @@ Examples:
     }
     const { deviceId, epoch } = route;
     const fence = this.onCaptureSelection?.(openId, deviceId);
-    const current = () => this.store.getCardThread(cardMessageId) === route
-      && (!fence || (fence.epoch === epoch && this.onValidateSelection?.(fence) === true));
-    const device = await this.bindingManager.getActiveDevice(openId);
+    const originCurrent = this.dispatchCurrent('origin', openId, deviceId, fence);
+    const current = () => !!this.store.getCardThread(cardMessageId)
+      && ['openId', 'deviceId', 'threadId', 'epoch', 'expiresAt', 'queueId'].every(key =>
+        (this.store.getCardThread(cardMessageId) as any)?.[key] === (route as any)[key]) && originCurrent()
+      && this.bindingManager.getCardThreadEpoch(openId, deviceId) === epoch;
+    const device = (await this.bindingManager.getUserDevices(openId)).find(item => item.deviceId === deviceId);
     const hub = this.connectionHub;
     if (!current() || device?.deviceId !== deviceId || !hub?.isDeviceOnline(deviceId)) {
       throw new Error('The original device changed or is offline.');
@@ -2570,7 +2705,7 @@ Examples:
       if (action === 'confirm') {
         executionId = uuidv4();
         const placeholder = hub.supportsQueueStarted(deviceId) ? null
-          : await this.sendStreamingStart(openId, 'Requesting queue confirmation...', undefined, undefined, executionId);
+          : await this.sendStreamingStart(openId, 'Requesting queue confirmation...', undefined, undefined, executionId, undefined, deviceId);
         await this.onStartStreaming?.(executionId, openId, placeholder, deviceId, threadId, false, cardMessageId, undefined, fence);
       }
       if (!current()) throw new Error('The device changed before the queue action could be sent.');
@@ -2607,7 +2742,7 @@ Examples:
         data: {
           content: JSON.stringify({
             schema: '2.0',
-            body: { elements: [{ tag: 'markdown', content: "<text_tag color='blue'>Running</text_tag>\n\nThe queued message is now running. Follow progress in the new execution card." }] },
+            body: { elements: [...this.createResponseHeaderElements(undefined, undefined, this.cardSource(cardMessageId)), { tag: 'markdown', content: "<text_tag color='blue'>Running</text_tag>\n\nThe queued message is now running. Follow progress in the new execution card." }] },
           }),
         },
       });
@@ -2637,7 +2772,7 @@ Examples:
           data: {
             content: JSON.stringify({
               schema: '2.0',
-              body: { elements: [{ tag: 'markdown', content }] },
+              body: { elements: [...this.createResponseHeaderElements(undefined, undefined, this.cardSource(cardMessageId)), { tag: 'markdown', content }] },
             }),
           },
         });

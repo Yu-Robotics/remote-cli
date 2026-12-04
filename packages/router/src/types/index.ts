@@ -27,6 +27,8 @@ export const ROUTER_VERSION = version;
 
 // Binding code (valid for 5 minutes)
 export interface BindingCode {
+  /** Optional validated name supplied with the original binding request. */
+  deviceName?: string;
   devicePublicKey?: string;
   code: string;           // "ABC-123-XYZ"
   deviceId: string;       // "dev_mac_xxx"

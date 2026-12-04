@@ -104,6 +104,16 @@ describe('SettingsCards', () => {
     return prepared!;
   }
 
+  it('labels the original device and makes all-thread scope device-local', async () => {
+    transport.deviceLabel = (_owner: string, device: string) => `Source ${device}`;
+    const prepared = present(backendMenu());
+    const serialized = JSON.stringify(prepared.elements);
+    expect(serialized).toContain('Device: Source device');
+    await cards.click('owner', 'card-1', clickPayload(prepared.elements, 'draft_scope', 'all'));
+    expect(JSON.stringify(transport.update.mock.calls)).toContain('all threads on this device');
+    expect(transport.send).not.toHaveBeenCalled();
+  });
+
   function clickPayload(elements: any[], op: string, value?: string) {
     const button = buttonsOf(elements).find(candidate => {
       const behavior = candidate.behaviors?.[0]?.value;

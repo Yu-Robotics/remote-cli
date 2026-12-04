@@ -1,3 +1,5 @@
+import type { CardDeviceLabel } from '../utils/CardSource';
+import { executionKey } from '../utils/ExecutionKey';
 import fs from 'fs/promises';
 import path from 'path';
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'crypto';
@@ -25,13 +27,14 @@ export interface OutputJob {
 interface State { version: 1; sources: Source[]; references: Reference[]; jobs: OutputJob[] }
 interface Grant { token: string; sessionId: string; expiresAt: number; job: OutputJob; abort: AbortController; receiving: boolean; revision: number; disconnected?: boolean }
 export interface OutputDependencies {
+  deviceLabel?: CardDeviceLabel;
   session(deviceId: string): { id: string; openId: string } | undefined;
   owns(openId: string, deviceId: string, epoch: string): Promise<boolean>;
   send(deviceId: string, message: object): unknown;
   create(openId: string, content: string, uuid: string): Promise<string>;
   patch(cardId: string, content: string): Promise<void>;
   upload(filename: string, name: string): Promise<string>;
-  inline?(messageId: string): Promise<void>;
+  inline?(deviceId: string, messageId: string): Promise<void>;
   parentAllowed?(identity: InlineIdentity, cardId: string): Promise<boolean>;
   sendFile(openId: string, content: string, uuid: string): Promise<string>;
 }
@@ -54,7 +57,7 @@ function validSource(value: any): boolean {
       && Object.keys(value.notices).length <= 16 && Object.entries(value.notices).every(([key, intent]) => OPAQUE_ID.test(key) && validCard(intent))));
 }
 function validState(data: State): boolean {
-  return data.sources.every(validSource) && new Set(data.sources.map(s => s.messageId)).size === data.sources.length
+  return data.sources.every(validSource) && new Set(data.sources.map(s => executionKey(s.deviceId, s.messageId))).size === data.sources.length
     && data.references.every(r => validSource(r) && validReference(r.reference) && validCard(r.card)
       && (r.generation === undefined || r.generation === r.reference.generation)
       && r.messageId === r.reference.messageId && (!r.threadId || r.threadId === r.reference.threadId))
@@ -142,8 +145,8 @@ export class OutputTransfers {
   /** In-memory only: disabled file capability must not initialize byte storage. */
   identityStatus(identity: InlineIdentity): 'match' | 'conflict' | 'unknown' {
     if (!this.ready || !this.healthy || this.stopped) return 'unknown';
-    const records = [...this.state.sources.filter(source => source.messageId === identity.messageId),
-      ...this.state.references.filter(ref => ref.messageId === identity.messageId).map(ref => this.identity(ref))];
+    const records = [...this.state.sources.filter(source => source.deviceId === identity.deviceId && source.messageId === identity.messageId),
+      ...this.state.references.filter(ref => ref.deviceId === identity.deviceId && ref.messageId === identity.messageId).map(ref => this.identity(ref))];
     if (!records.length) return 'unknown';
     if (new Set(records.flatMap(record => record.generation === undefined ? [] : [record.generation])).size > 1) return 'conflict';
     return records.every(record => record.openId === identity.openId && record.deviceId === identity.deviceId
@@ -158,11 +161,11 @@ export class OutputTransfers {
     await this.initialize();
     await this.lock(async () => {
       if (this.stopped) return;
-      const refs = this.state.references.filter(ref => ref.messageId === source.messageId);
+      const refs = this.state.references.filter(ref => ref.deviceId === source.deviceId && ref.messageId === source.messageId);
       if (refs.some(ref => ref.openId !== source.openId || ref.deviceId !== source.deviceId || ref.epoch !== source.epoch
         || source.threadId !== undefined && ref.reference.threadId !== source.threadId
         || source.generation !== undefined && ref.reference.generation !== source.generation)) throw new Error('Output source conflict.');
-      const prior = this.state.sources.find(s => s.messageId === source.messageId);
+      const prior = this.state.sources.find(s => s.deviceId === source.deviceId && s.messageId === source.messageId);
       if (prior) {
         if (prior.openId !== source.openId || prior.deviceId !== source.deviceId || prior.epoch !== source.epoch
           || (prior.threadId && source.threadId && prior.threadId !== source.threadId)
@@ -183,9 +186,9 @@ export class OutputTransfers {
   async migrateApprovalSource(owner: InlineIdentity, epoch: string): Promise<boolean> {
     await this.initialize();
     return this.lock(async () => {
-      if (this.stopped || this.state.references.some(r => r.messageId === owner.messageId)
+      if (this.stopped || this.state.references.some(r => r.deviceId === owner.deviceId && r.messageId === owner.messageId)
         || !await this.deps.owns(owner.openId, owner.deviceId, epoch)) return false;
-      const prior = this.state.sources.find(s => s.messageId === owner.messageId);
+      const prior = this.state.sources.find(s => s.deviceId === owner.deviceId && s.messageId === owner.messageId);
       if (prior && (prior.openId !== owner.openId || prior.deviceId !== owner.deviceId || prior.epoch !== owner.epoch
         || prior.threadId !== undefined && prior.threadId !== owner.threadId
         || prior.generation !== undefined && prior.generation !== owner.generation || prior.expiresAt <= Date.now())) return false;
@@ -231,18 +234,19 @@ export class OutputTransfers {
   private entry(ref: Reference): void {
     // New references require the original assistant body. Never create a fallback entry.
     if (ref.card || !this.deps.inline || this.stopped) return;
-    this.entryDirty.add(ref.messageId);
-    if (this.entryWork.has(ref.messageId)) return;
+    const key = executionKey(ref.deviceId, ref.messageId);
+    this.entryDirty.add(key);
+    if (this.entryWork.has(key)) return;
     const work = (async () => {
       do {
-        this.entryDirty.delete(ref.messageId);
-        try { await this.deps.inline!(ref.messageId); } catch { /* Hold unavailable bodies without fallback cards. */ }
-      } while (!this.stopped && this.entryDirty.has(ref.messageId));
+        this.entryDirty.delete(key);
+        try { await this.deps.inline!(ref.deviceId, ref.messageId); } catch { /* Hold unavailable bodies without fallback cards. */ }
+      } while (!this.stopped && this.entryDirty.has(key));
     })().finally(() => {
-      this.entryWork.delete(ref.messageId);
-      if (this.entryDirty.delete(ref.messageId) && !this.stopped) this.entry(ref);
+      this.entryWork.delete(key);
+      if (this.entryDirty.delete(key) && !this.stopped) this.entry(ref);
     });
-    this.entryWork.set(ref.messageId, work);
+    this.entryWork.set(key, work);
   }
   async click(openId: string, cardId: string, action: any): Promise<string> {
     await this.initialize();
@@ -296,11 +300,11 @@ export class OutputTransfers {
     return labels[job.state];
   }
   private content(job: OutputJob, ref: Reference): string {
-    return outputFileTransferCard(job, ref.reference, Date.now());
+    return outputFileTransferCard(job, ref.reference, Date.now(), { openId: job.openId, deviceId: job.deviceId, deviceLabel: this.deps.deviceLabel });
   }
   private async present(job: OutputJob, ref: Reference): Promise<void> {
     if (!ref.card && !job.card) {
-      try { await this.deps.inline?.(ref.messageId); job.displayPending = false; }
+      try { await this.deps.inline?.(ref.deviceId, ref.messageId); job.displayPending = false; }
       catch { /* Presentation loss cannot change delivery receipts or create fallback cards. */ }
       return;
     }

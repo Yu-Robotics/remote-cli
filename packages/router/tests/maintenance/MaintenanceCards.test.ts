@@ -28,6 +28,44 @@ describe('standalone maintenance cards', () => {
   });
   afterEach(async () => { cards.destroy(); await fs.rm(directory, { recursive: true, force: true }); vi.restoreAllMocks(); });
 
+  it('labels independent device observations without adding balances and retains receipt time on dismiss', async () => {
+    deps.deviceLabel = (_owner: string, device: string) => device === 'device-a' ? 'Desk [A]' : 'Lab B';
+    deps.create.mockResolvedValueOnce('card-a').mockResolvedValueOnce('card-b');
+    const receivedAt = new Date(now).toISOString();
+    const reminder = { reminderId: key, generation, expiresAt: now + 3600000, activationAvailable: false,
+      backend: 'codex', kind: 'banked_reset_increase', previousCount: 1, availableCount: 2 };
+    await cards.receiveReminder({ reminder }, 'device-a', () => true);
+    await cards.receiveReminder({ reminder }, 'device-b', () => true);
+    expect(deps.create).toHaveBeenCalledTimes(2);
+    const first = JSON.stringify(deps.create.mock.calls[0][1]);
+    const second = JSON.stringify(deps.create.mock.calls[1][1]);
+    expect(first).toContain('Desk');
+    expect(second).toContain('Lab B');
+    expect(first).toContain('not deduplicated');
+    expect(first).toContain('must not be added together');
+    expect(first).toContain(`Received at: ${receivedAt}`);
+    now += 10000;
+    await cards.receiveReminder({ reminder }, 'device-a', () => true);
+    expect(deps.create).toHaveBeenCalledTimes(2);
+    await cards.reply('owner-fixture', key, 'card-a', 'dismiss');
+    expect(deps.send).toHaveBeenLastCalledWith('device-a', expect.objectContaining({ decision: 'dismiss' }));
+    expect(JSON.stringify(deps.update.mock.calls[0][1])).toContain(`Received at: ${receivedAt}`);
+    expect(JSON.stringify(deps.update.mock.calls[0][1])).not.toContain(new Date(now).toISOString());
+  });
+
+  it('retains the original device label on upgrade detail patches after a UI target changes', async () => {
+    deps.deviceLabel = (_owner: string, device: string) => device === 'device-a' ? 'Device A' : 'Device B';
+    await cards.receiveNotice(notice(), 'device-a', () => true);
+    const record = (await receipts.find('device-a', key))!;
+    expect(JSON.stringify(deps.create.mock.calls[0][1])).toContain('Device A');
+    await cards.view('owner-fixture', record.id, record.cardId, 1, () => () => true);
+    const request = deps.send.mock.calls.at(-1)[1];
+    await cards.receivePage({ ...notice(), requestId: request.requestId,
+      page: { ...notice().page, offset: 1, nextOffset: undefined } }, 'device-a');
+    expect(JSON.stringify(deps.update.mock.calls[0][1])).toContain('Device A');
+    expect(JSON.stringify(deps.update.mock.calls[0][1])).not.toContain('Device B');
+  });
+
   it('resolves the original device owner and ACKs only after delivery and a durable receipt', async () => {
     await cards.receiveNotice({ ...notice(), openId: 'untrusted-payload-owner' }, 'device-fixture', () => true);
     expect(deps.create).toHaveBeenCalledWith('owner-fixture', expect.any(Array), expect.any(Object));

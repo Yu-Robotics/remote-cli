@@ -1,3 +1,4 @@
+import { executionKey } from '../utils/ExecutionKey';
 import fs from 'fs/promises';
 import path from 'path';
 import { createHash, randomBytes } from 'crypto';
@@ -102,11 +103,11 @@ export class InlineFileCards {
         if (!s.isFile() || s.isSymbolicLink() || s.size > MAX_BYTES) throw new Error('Invalid inline card journal.');
         const data = JSON.parse(await fs.readFile(file, 'utf8'));
         if (data.version !== 1 || !Array.isArray(data.parents) || data.parents.length > 100 || !data.parents.every(valid)
-          || new Set(data.parents.map((p: Parent) => p.messageId)).size !== data.parents.length
+          || new Set(data.parents.map((p: Parent) => executionKey(p.deviceId, p.messageId))).size !== data.parents.length
           || new Set(data.parents.map((p: Parent) => p.rootId)).size !== data.parents.length
           || new Set(data.parents.filter((p: Parent) => p.cardId).map((p: Parent) => p.cardId)).size !== data.parents.filter((p: Parent) => p.cardId).length) throw new Error('Invalid inline card journal.');
         for (const parent of data.parents) this.retain(parent);
-        this.parents = new Map(data.parents.filter((p: Parent) => p.expiresAt > Date.now()).map((p: Parent) => [p.messageId, p]));
+        this.parents = new Map(data.parents.filter((p: Parent) => p.expiresAt > Date.now()).map((p: Parent) => [executionKey(p.deviceId, p.messageId), p]));
       } catch (e: any) { if (e.code !== 'ENOENT') throw e; }
     })();
   }
@@ -123,7 +124,7 @@ export class InlineFileCards {
     parent.expiresAt = Math.max(parent.expiresAt, ...rows.map(row => row.expiresAt!));
   }
   async identityStatus(owner: InlineIdentity): Promise<'match' | 'conflict' | 'unknown'> {
-    await this.initialize(); const parent = this.parents.get(owner.messageId);
+    await this.initialize(); const parent = this.parents.get(executionKey(owner.deviceId, owner.messageId));
     if (!parent) return 'unknown';
     return sameInlineIdentity(parent, owner) ? 'match' : 'conflict';
   }
@@ -158,7 +159,7 @@ export class InlineFileCards {
     if (!await this.deps.owns(owner)) return;
     await this.serial(owner.rootId, async () => {
       if (!await this.deps.owns(owner)) return;
-      const prior = this.parents.get(owner.messageId);
+      const prior = this.parents.get(executionKey(owner.deviceId, owner.messageId));
       if (prior) {
         this.retain(prior);
         if (!same(prior, owner)) {
@@ -176,12 +177,12 @@ export class InlineFileCards {
       const p = { ...owner, token: randomBytes(32).toString('hex'), names: [], status: 'unavailable' as const, page: 0, expiresAt: Date.now() + TTL };
       if (!valid(p)) return;
       this.retain(p);
-      this.parents.set(owner.messageId, p);
-      try { await this.save(); } catch (error) { this.parents.delete(owner.messageId); throw error; }
+      this.parents.set(executionKey(owner.deviceId, owner.messageId), p);
+      try { await this.save(); } catch (error) { this.parents.delete(executionKey(owner.deviceId, owner.messageId)); throw error; }
     });
   }
-  ownerFor(messageId: string): InlineOwner | undefined {
-    const p = this.parents.get(messageId);
+  ownerFor(deviceId: string, messageId: string): InlineOwner | undefined {
+    const p = this.parents.get(executionKey(deviceId, messageId));
     return p && p.expiresAt > Date.now() && p.cardId && p.base ? { messageId: p.messageId, openId: p.openId,
       deviceId: p.deviceId, epoch: p.epoch, threadId: p.threadId, generation: p.generation, rootId: p.rootId } : undefined;
   }
@@ -228,7 +229,7 @@ export class InlineFileCards {
   }
   async hints(deviceId: string, value: any, status: HintStatus): Promise<void> {
     await this.initialize();
-    const p = this.parents.get(value?.messageId);
+    const p = this.parents.get(executionKey(deviceId, value?.messageId));
     if (!p || p.deviceId !== deviceId || p.threadId !== value.threadId || !Number.isSafeInteger(value.generation) || value.generation < 0
       || !Array.isArray(value.names) || !value.names.length || value.names.length > 16
       || value.names.some((n: unknown) => !label(n, 120) || clean(n) !== n || /[\\/]/.test(n as string))) return;
@@ -239,12 +240,12 @@ export class InlineFileCards {
       await this.save(); await this.patch(p);
     });
   }
-  async refresh(messageId: string): Promise<void> {
-    await this.initialize(); const p = this.parents.get(messageId); if (!p) return;
+  async refresh(deviceId: string, messageId: string): Promise<void> {
+    await this.initialize(); const p = this.parents.get(executionKey(deviceId, messageId)); if (!p) return;
     await this.serial(p.rootId, () => { this.retain(p); return this.patch(p); });
   }
   async allows(identity: InlineIdentity, cardId: string): Promise<boolean> {
-    await this.initialize(); const p = this.parents.get(identity.messageId);
+    await this.initialize(); const p = this.parents.get(executionKey(identity.deviceId, identity.messageId));
     if (!Number.isSafeInteger(identity.generation) || identity.generation! < 0
       || !p || !sameInlineIdentity(p, identity) || p.generation !== identity.generation) return false;
     return this.healthy && p.cardId === cardId && !!p.base && p.expiresAt > Date.now() && await this.deps.owns(p);
@@ -258,7 +259,7 @@ export class InlineFileCards {
       if (!this.healthy || p.expiresAt <= Date.now() || !p.base || !await this.deps.owns(p)
         || (this.deps.status?.(p) ?? p.status) !== 'approval' || !this.deps.approvalAvailable?.(p)
         || !this.deps.requestApproval) return 'File approval is unavailable. Use remote-cli files enable.';
-      return this.deps.requestApproval(this.ownerFor(p.messageId)!);
+      return this.deps.requestApproval(this.ownerFor(p.deviceId, p.messageId)!);
     });
   }
 
@@ -266,7 +267,7 @@ export class InlineFileCards {
   async migrateApproval(owner: InlineOwner, epoch: string): Promise<boolean> {
     await this.initialize();
     return this.serial(owner.rootId, async () => {
-      const p = this.parents.get(owner.messageId);
+      const p = this.parents.get(executionKey(owner.deviceId, owner.messageId));
       if (!p || !same(p, owner) || p.generation !== owner.generation || p.verified || p.expiresAt <= Date.now()
         || !p.base || !p.cardId || this.rows(p).length || !await this.deps.owns({ ...p, epoch })) return false;
       const old = p.epoch; p.epoch = epoch; p.status = 'ready';

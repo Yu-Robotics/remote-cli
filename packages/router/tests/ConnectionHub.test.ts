@@ -59,6 +59,24 @@ describe('ConnectionHub', () => {
     expect(hub.getAuthenticatedRoute('another')).toBeUndefined();
   });
 
+  it('fences registered legacy connections by process, generation, socket and live ownership', () => {
+    hub.registerConnection('device', mockWs);
+    const first = hub.getRegisteredConnection('device')!;
+    expect(hub.getAuthenticatedRoute('device')).toBeUndefined();
+    expect(hub.isBoundConnectionCurrent(first, 'owner', () => 'owner')).toBe(true);
+    expect(hub.isBoundConnectionCurrent(first, 'other', () => 'owner')).toBe(false);
+    hub.registerConnection('device', mockWs);
+    const second = hub.getRegisteredConnection('device')!;
+    expect(second.generation).toBeGreaterThan(first.generation);
+    expect(hub.isRegisteredConnectionCurrent(first)).toBe(false);
+    expect(new ConnectionHub().isRegisteredConnectionCurrent(second)).toBe(false);
+    mockWs.readyState = 3;
+    expect(hub.getRegisteredConnection('device')).toBeUndefined();
+    mockWs.readyState = 1;
+    hub.closeAllConnections();
+    expect(hub.isRegisteredConnectionCurrent(second)).toBe(false);
+  });
+
   describe('registerConnection', () => {
     it('ignores a delayed close from a replaced socket', () => {
       const oldWs = { ...mockWs, close: vi.fn() };
@@ -116,7 +134,7 @@ describe('ConnectionHub', () => {
 
   it('tracks queue-start support per connection and resets it for older clients', () => {
     hub.registerConnection('new-client', mockWs, { queueStarted: true });
-    hub.registerConnection('old-client', mockWs);
+    hub.registerConnection('old-client', { ...mockWs });
     expect(hub.supportsQueueStarted('new-client')).toBe(true);
     expect(hub.supportsQueueStarted('old-client')).toBe(false);
     hub.registerConnection('new-client', mockWs);
@@ -237,8 +255,8 @@ describe('ConnectionHub', () => {
       const device3 = 'dev_test_003';
 
       hub.registerConnection(device1, mockWs);
-      hub.registerConnection(device2, mockWs);
-      hub.registerConnection(device3, mockWs);
+      hub.registerConnection(device2, { ...mockWs });
+      hub.registerConnection(device3, { ...mockWs });
 
       const onlineDevices = hub.getOnlineDevices();
 

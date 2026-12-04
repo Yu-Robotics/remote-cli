@@ -13,7 +13,8 @@ describe('WorkerContextCards', () => {
   }
   beforeEach(() => {
     vi.useFakeTimers();
-    transport = { ownsDevice: vi.fn(async () => true), available: vi.fn(() => true),
+    transport = { deviceLabel: (_owner: string, device: string) => `Source ${device}`,
+      ownsDevice: vi.fn(async () => true), available: vi.fn(() => true),
       send: vi.fn(async () => true), refresh: vi.fn(async () => {}) };
     cards = new WorkerContextCards(transport);
   });
@@ -26,11 +27,13 @@ describe('WorkerContextCards', () => {
     const request = transport.send.mock.calls[0][1];
     expect(request).toMatchObject({ type: 'worker_context_reset', threadId: 'thread', laneId: 'lane', generation: 4 });
     expect(cards.contentFor('card')).toContain('Clearing context...');
+    expect(cards.contentFor('card')).toContain('Device: Source device');
     expect(cards.contentFor('card')).not.toContain('Context cleared');
     await cards.resolve('other-device', { messageId: request.messageId, success: true });
     expect(cards.contentFor('card')).not.toContain('Context cleared');
     await cards.resolve('device', { messageId: request.messageId, success: true });
     expect(cards.contentFor('card')).toContain('Context cleared');
+    expect(cards.contentFor('card')).toContain('Device: Source device');
     expect(JSON.parse(cards.contentFor('card')!).body.elements[0].columns[0].elements[0].disabled).toBe(true);
     expect(await cards.click('owner', id, 'card')).toContain('already cleared');
     expect(transport.send).toHaveBeenCalledTimes(1);

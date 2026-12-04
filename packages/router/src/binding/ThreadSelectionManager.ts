@@ -1,3 +1,4 @@
+import { plainDeviceLabel } from './DeviceLabels';
 import { randomUUID } from 'crypto';
 import type { BindingManager } from './BindingManager';
 import type { ThreadSummary } from '../types';
@@ -5,7 +6,7 @@ import type { ThreadSummary } from '../types';
 /** A protocol catalog always contains the default thread and unique, bounded entries. */
 export function isCompleteThreadCatalog(value: unknown): value is ThreadSummary[] {
   if (!Array.isArray(value) || value.length === 0 || value.length > 100) return false;
-  if (!value.every(thread => thread && typeof thread.id === 'string' && thread.id.length > 0 && thread.id.length <= 200
+  if (!Array.from(value).every(thread => thread && typeof thread.id === 'string' && thread.id.length > 0 && thread.id.length <= 200
     && typeof thread.name === 'string' && thread.name.length > 0 && thread.name.length <= 100
     && ['idle', 'running', 'error'].includes(thread.status))) return false;
   return new Set(value.map(thread => thread.id)).size === value.length
@@ -19,7 +20,10 @@ export interface SelectionFence {
   epoch: string;
 }
 
+export type OriginFence = Pick<SelectionFence, 'openId' | 'deviceId' | 'epoch'>;
+
 interface ThreadSelectionOptions {
+  deviceLabel?(openId: string, deviceId: string): string;
   names(openId: string, deviceId: string, threadId: string): string | undefined;
   notify?(openId: string, text: string): Promise<unknown>;
 }
@@ -28,11 +32,11 @@ interface ThreadSelectionOptions {
 export class ThreadSelectionManager {
   private readonly revisions = new Map<string, number>();
   private readonly epochs = new Map<string, string>();
-  private readonly names = new Map<string, { threadId: string; name: string }>();
+  private readonly names = new Map<string, { threadId: string; name: string; epoch: string }>();
 
   constructor(private readonly bindings: BindingManager, private readonly options: ThreadSelectionOptions) {}
 
-  private key(openId: string, deviceId: string): string { return `${openId}\n${deviceId}`; }
+  private key(openId: string, deviceId: string): string { return JSON.stringify([openId, deviceId]); }
   private revision(openId: string): number { return this.revisions.get(openId) ?? 0; }
   private epoch(openId: string, deviceId: string): string {
     return this.epochs.get(this.key(openId, deviceId)) ?? this.bindings.getCardThreadEpoch(openId, deviceId);
@@ -60,7 +64,15 @@ export class ThreadSelectionManager {
   isCurrent(fence: SelectionFence): boolean { return this.current(fence); }
 
   isOwnershipCurrent(openId: string, deviceId: string, epoch: string): boolean {
-    return epoch === this.epoch(openId, deviceId);
+    return !this.epochs.has(this.key(openId, deviceId)) && !!epoch && epoch === this.epoch(openId, deviceId);
+  }
+
+  captureOrigin(openId: string, deviceId: string): OriginFence {
+    return { openId, deviceId, epoch: this.epoch(openId, deviceId) };
+  }
+
+  isOriginCurrent(fence: OriginFence): boolean {
+    return this.isOwnershipCurrent(fence.openId, fence.deviceId, fence.epoch);
   }
 
   async invalidateDevice(openId: string, deviceId: string): Promise<void> {
@@ -74,7 +86,7 @@ export class ThreadSelectionManager {
 
   private current(fence: SelectionFence): boolean {
     return fence.revision === this.revision(fence.openId)
-      && fence.epoch === this.epoch(fence.openId, fence.deviceId);
+      && this.isOriginCurrent(fence);
   }
 
   async resolve(openId: string, deviceId: string): Promise<{ threadId: string; threadName: string } | undefined> {
@@ -85,7 +97,7 @@ export class ThreadSelectionManager {
     if (selection.status === 'none') return undefined;
     const cached = this.names.get(this.key(openId, deviceId));
     return { threadId: selection.threadId,
-      threadName: (cached?.threadId === selection.threadId ? cached.name : undefined)
+      threadName: (cached?.threadId === selection.threadId && this.isOwnershipCurrent(openId, deviceId, cached.epoch) ? cached.name : undefined)
         ?? this.options.names(openId, deviceId, selection.threadId) ?? selection.threadId };
   }
 
@@ -96,9 +108,10 @@ export class ThreadSelectionManager {
    */
   async select(openId: string, deviceId: string, threadId: string, threadName?: string,
     fence?: SelectionFence, current?: () => boolean, onCommitAdmitted?: () => void): Promise<'selected' | 'stale'> {
+    if (fence && (fence.openId !== openId || fence.deviceId !== deviceId)) return 'stale';
     const intent = fence ?? this.beginIntent(openId, deviceId);
     const result = await this.commit(intent, threadId, current, onCommitAdmitted);
-    if (result === 'selected' && threadName) this.names.set(this.key(openId, deviceId), { threadId, name: threadName });
+    if (result === 'selected' && threadName) this.names.set(this.key(openId, deviceId), { threadId, name: threadName, epoch: intent.epoch });
     return result;
   }
 
@@ -112,44 +125,48 @@ export class ThreadSelectionManager {
     if (!allowed()) return 'stale';
     if ((await this.bindings.getDeviceBinding(fence.deviceId))?.openId !== fence.openId || !allowed()) return 'stale';
     const committed = onCommitAdmitted
-      ? await this.bindings.selectThread(fence.openId, fence.deviceId, threadId, allowed, onCommitAdmitted)
-      : await this.bindings.selectThread(fence.openId, fence.deviceId, threadId, allowed);
-    if (!committed || !allowed()) return 'stale';
+      ? await this.bindings.selectDeviceThread(fence.openId, fence.deviceId, threadId, allowed, onCommitAdmitted)
+      : await this.bindings.selectDeviceThread(fence.openId, fence.deviceId, threadId, allowed);
+    if (!committed) return 'stale';
     return 'selected';
   }
 
-  async observeCatalog(openId: string, deviceId: string, fence: SelectionFence,
+  async observeCatalog(openId: string, deviceId: string, fence: OriginFence,
     threads: ThreadSummary[], current?: () => boolean): Promise<'none' | 'deleted' | 'stale' | 'failed'> {
     if (!isCompleteThreadCatalog(threads)) return 'none';
+    if (fence.openId !== openId || fence.deviceId !== deviceId || !this.isOriginCurrent(fence) || current && !current()) return 'stale';
     const selection = this.bindings.getThreadSelection(openId, deviceId);
     if (selection.status !== 'valid') return 'none';
     const match = threads.find(thread => thread.id === selection.threadId);
     if (match) {
-      this.names.set(this.key(openId, deviceId), { threadId: match.id, name: match.name });
+      this.names.set(this.key(openId, deviceId), { threadId: match.id, name: match.name, epoch: fence.epoch });
       return 'none';
     }
     return this.clearDeleted(openId, deviceId, fence, selection.threadId, current);
   }
 
-  async handleMissingThread(openId: string, deviceId: string, fence: SelectionFence,
+  async handleMissingThread(openId: string, deviceId: string, fence: OriginFence,
     threadId: string, current?: () => boolean): Promise<'none' | 'deleted' | 'stale' | 'failed'> {
     const selection = this.bindings.getThreadSelection(openId, deviceId);
     if (selection.status !== 'valid' || selection.threadId !== threadId) return 'none';
     return this.clearDeleted(openId, deviceId, fence, threadId, current);
   }
 
-  private async clearDeleted(openId: string, deviceId: string, fence: SelectionFence,
+  private async clearDeleted(openId: string, deviceId: string, fence: OriginFence,
     threadId: string, current?: () => boolean): Promise<'deleted' | 'stale' | 'failed'> {
-    const allowed = () => this.current(fence) && (!current || current());
+    const allowed = () => fence.openId === openId && fence.deviceId === deviceId && this.isOriginCurrent(fence) && (!current || current());
     if (!allowed()) return 'stale';
     try {
       const cleared = await this.bindings.clearThreadSelection(openId, deviceId, threadId, allowed);
       if (!cleared || !allowed()) return 'stale';
+      this.names.delete(this.key(openId, deviceId));
+      const active = (await this.bindings.getActiveDevice(openId))?.deviceId === deviceId;
+      const label = this.options.deviceLabel?.(openId, deviceId) ?? plainDeviceLabel(deviceId);
       await this.options.notify?.(openId,
-        'The selected thread was deleted. Future messages will use default. No message was replayed.');
+        `${label}: The selected thread was deleted.${active ? ' Future messages will use default.' : ' This device will use default when selected.'} No message was replayed.`);
       return 'deleted';
     } catch {
-      if (!allowed()) return 'stale';
+      // Do not read around a fail-closed JsonStore after uncertain replacement.
       await this.options.notify?.(openId,
         'The selected thread could not be reset safely. Select a thread explicitly before sending more work.');
       return 'failed';

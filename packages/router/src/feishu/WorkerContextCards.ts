@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from 'crypto';
+import { deviceSourceElement, type CardDeviceLabel } from '../utils/CardSource';
 
 export interface WorkerContextTarget {
   openId: string;
@@ -17,6 +18,7 @@ interface Action extends WorkerContextTarget {
 }
 
 interface Transport {
+  deviceLabel?: CardDeviceLabel;
   ownsDevice(openId: string, deviceId: string): Promise<boolean>;
   available(deviceId: string): boolean;
   send(deviceId: string, message: object): Promise<boolean>;
@@ -80,6 +82,7 @@ export class WorkerContextCards {
       const replacement = workerContextControl(id);
       const elements = replacement.columns[0].elements;
       const button = elements[0];
+      if (action) elements.push(deviceSourceElement(action.openId, action.deviceId, this.transport.deviceLabel));
       const status = action?.status;
       button.text.content = !action ? 'Context control expired' : status === 'pending' ? 'Clearing context...'
         : status === 'cleared' ? 'Context cleared' : status === 'failed' ? 'Retry clear context' : 'Clear context';

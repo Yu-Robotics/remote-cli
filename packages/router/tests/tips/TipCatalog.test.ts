@@ -173,8 +173,9 @@ describe('reviewed illustrated tip catalog', () => {
     const weekly = find('codex-weekly-reset-notice');
     const banked = find('codex-banked-reset-notice');
     expect(weekly.action).toContain('Codex Reset');
-    expect(weekly.detail).toMatch(/\u4e24\u6b21.*\u4e00\u5c0f\u65f6/);
-    expect(weekly.detail).toMatch(/\u4e0d\u8bc1\u660e.*\u4e0d\u4fdd\u8bc1/);
+    expect(weekly.action).toMatch(/\u4e24\u6b21.*\u4e00\u5c0f\u65f6/);
+    expect(weekly.detail).toContain('\u4e0d\u8bc1\u660e');
+    expect(weekly.action).toContain('\u4e0d\u4fdd\u8bc1');
     expect(banked.action).toContain('Codex Banked Reset');
     expect(banked.detail).toMatch(/\u9996\u6b21.*\u91cd\u542f.*\u57fa\u7ebf/);
     expect(banked.action).toMatch(/\u4e0d\u4ee3\u8868.*\u53d1\u653e.*\u9886\u53d6/);
@@ -192,6 +193,21 @@ describe('reviewed illustrated tip catalog', () => {
       expect(svg(tip.id)).not.toContain('/delegation');
       expect(svg(tip.id)).not.toContain('Use reset credit');
     }
+  });
+
+  it('illustrates cross-device navigation and keeps per-device observations explicit', () => {
+    const svg = (id: string) => fs.readFileSync(path.join(root, 'docs/tips/svg', `${id}.svg`), 'utf8');
+    expect(svg('device-selection')).toContain('Threads &amp; device');
+    expect(svg('device-selection')).toContain('Edit alias');
+    expect(svg('reply-in-original-thread')).toContain('Reply from: Laptop / A');
+    expect(svg('reply-in-original-thread')).toContain('Workstation / B');
+    for (const id of ['codex-weekly-reset-notice', 'codex-banked-reset-notice']) {
+      expect(svg(id)).toContain('demo-laptop');
+      expect(svg(id)).toContain('Received at');
+    }
+    const script = fs.readFileSync(path.join(root, 'packages/router/scripts/generate-tip-images.py'), 'utf8');
+    expect(script).toContain("parser.add_argument('--ids'");
+    expect(script).toContain('if not args.ids and file.name not in expected:');
   });
 
   it('preserves independent-worker, integration, dictation and allowance boundaries', () => {

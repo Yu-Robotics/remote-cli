@@ -1,3 +1,4 @@
+import { executionKey } from '../src/utils/ExecutionKey';
 import { cardThreadStorage } from './helpers/cardThreadStorage';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import Koa from 'koa';
@@ -112,6 +113,8 @@ describe('RouterServer', () => {
     (Router as unknown as any).mockImplementation(() => mockRouter);
 
     mockFeishuHandler = {
+      setCardSource: vi.fn(),
+      refreshThreadSwitchButtons: vi.fn().mockResolvedValue(undefined),
       start: vi.fn().mockResolvedValue(undefined),
       stop: vi.fn().mockResolvedValue(undefined),
       setConnectionHub: vi.fn(),
@@ -133,6 +136,7 @@ describe('RouterServer', () => {
     (FeishuLongConnHandler as unknown as any).mockImplementation(() => mockFeishuHandler);
 
     mockConnectionHub = {
+      getRegisteredConnection: vi.fn(),
       setAuthenticatedRoute: vi.fn(),
       sendToDevice: vi.fn().mockResolvedValue(true),
       registerConnection: vi.fn(),
@@ -155,7 +159,7 @@ describe('RouterServer', () => {
         return openId ? { openId } : null;
       }),
       getThreadSelection: vi.fn(() => ({ status: 'none' })),
-      selectThread: vi.fn().mockResolvedValue(true),
+      selectDeviceThread: vi.fn().mockResolvedValue(true),
       clearThreadSelection: vi.fn().mockResolvedValue(true),
       getActiveDevice: vi.fn().mockResolvedValue({ deviceId: 'device-1', deviceName: 'Device' }),
     };
@@ -192,7 +196,7 @@ describe('RouterServer', () => {
       const receive = ws.on.mock.calls.find(call => call[0] === 'message')[1];
       const send = (message: any) => receive(Buffer.from(JSON.stringify(message)));
       await send({ type: 'binding_request', data: { deviceId: 'device-1', capabilities: { delegationProgress: true, activityProgress: true } } });
-      return { send, stream: (server as any).streamingMessages.get('tool-task') };
+      return { send, stream: (server as any).streamingMessages.get(executionKey('device-1', 'tool-task')) };
     }
     const use = (id: string | undefined, name = 'Read', input: any = { file_path: '/project/example.ts' }) => ({ ...envelope, streamType: 'tool_use', toolUse: { id, name, input } });
     const result = (id: string | undefined, content = 'Example output', is_error = false) => ({ ...envelope, streamType: 'tool_result', toolResult: { tool_use_id: id, content, is_error } });
@@ -422,7 +426,7 @@ describe('RouterServer', () => {
       expect(stream.elements[0].header.title.content).toContain("<font color='blue'>•</font>");
       expect(JSON.stringify(stream.toolCalls.get('shared-1'))).not.toContain('x'.repeat(10_000));
       expect(JSON.stringify(stream.toolCalls.get('shared-1')).length).toBeLessThan(2000);
-      const other = (server as any).streamingMessages.get('other-task');
+      const other = (server as any).streamingMessages.get(executionKey('device-1', 'other-task'));
       expect(JSON.stringify(other.elements[0])).toContain('Other request');
       await send(result('shared-1', 'y'.repeat(10_000)));
       expect(JSON.stringify(stream.toolCalls.get('shared-1'))).not.toContain('y'.repeat(10_000));
@@ -456,7 +460,7 @@ describe('RouterServer', () => {
       const send = (message: any) => receive(Buffer.from(JSON.stringify(message)));
       await send({ type: 'binding_request', data: { deviceId: 'device-1', capabilities } });
       return { send, capabilities: JSON.parse(ws.send.mock.calls[0][0]).data.capabilities,
-        stream: (server as any).streamingMessages.get('activity-task') };
+        stream: (server as any).streamingMessages.get(executionKey('device-1', 'activity-task')) };
     }
 
     it('negotiates main support independently and keeps activity out of transcript/final-output fallback', async () => {
@@ -800,7 +804,7 @@ describe('RouterServer', () => {
       await mockFeishuHandler.setOnStartStreaming.mock.calls[0][0](resume.messageId, 'user-1', 'old-card', 'device-1');
       let finish!: (success: boolean) => void;
       mockFeishuHandler.finalizeStreamingMessage.mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
-      const stoppingCard = (server as any).finalizeStreamingMessage(resume.messageId, false, undefined, 'Connection lost');
+      const stoppingCard = (server as any).finalizeStreamingMessage('device-1', resume.messageId, false, undefined, 'Connection lost');
       await Promise.resolve();
       await send(resume);
       expect(replies().at(-1).success).toBe(true);
@@ -996,12 +1000,12 @@ describe('RouterServer', () => {
       expect(mockFeishuHandler.updateStreamingMessage).toHaveBeenCalledTimes(1);
     });
 
-    it('uses the final created or renamed thread instead of retaining the earlier caller header', async () => {
+    it('ignores caller context and fills a new thread origin only from its confirmed creation result', async () => {
       const { send, start } = await connect();
       await start('early-1', 'user-1', 'early-card', 'device-1', undefined, true);
       await send(context);
       await send({ type: 'response', messageId: 'early-1', openId: 'user-1', threadId: 'new-thread', success: true,
-        threads: [{ id: 'new-thread', name: 'thread-10', status: 'idle' }] });
+        threads: [{ id: 'default-id', name: 'default', status: 'idle' }, { id: 'new-thread', name: 'thread-10', status: 'idle' }] });
       expect(mockFeishuHandler.finalizeStreamingMessage.mock.calls.at(-1)[5]).toBe('thread-10');
       expect(await mockFeishuHandler.setOnResolveThread.mock.calls[0][0]('early-card', 'user-1')).toMatchObject({ threadId: 'new-thread' });
     });
@@ -1244,7 +1248,7 @@ describe('RouterServer', () => {
       const send = await connect();
       await send({ ...started, queueStarted: { ...started.queueStarted, remainingCount: -1 } });
       await mockFeishuHandler.setOnStartStreaming.mock.calls[0][0](
-        'queued-1', 'different-user', 'old-card', 'other-device', 'thread-1',
+        'queued-1', 'different-user', 'old-card', 'device-1', 'thread-1',
       );
       await send(started);
       expect(mockFeishuHandler.sendStreamingStart).not.toHaveBeenCalled();
@@ -1287,16 +1291,20 @@ describe('RouterServer', () => {
       { id: 'default-id', name: 'default', status: 'idle' }, { id: 'thread-1', name: 'Thread 1', status: 'idle' },
     ] } }, 'device-1', {});
     await selecting;
-    expect(mockBindingManager.selectThread).toHaveBeenCalledWith('user-1', 'device-1', 'thread-1', expect.any(Function), expect.any(Function));
+    expect(mockBindingManager.selectDeviceThread).toHaveBeenCalledWith('user-1', 'device-1', 'thread-1', expect.any(Function), expect.any(Function));
     mockBindingManager.getThreadSelection.mockReturnValue({ status: 'valid', threadId: 'thread-1' });
     expect(await onResolveActiveThread('user-1', 'device-1')).toEqual({ threadId: 'thread-1', threadName: 'Thread 1' });
   });
 
-  it('should bind a New Thread intent to its source device', async () => {
+  it('validates durable New Thread provenance before requesting a live catalog on its source device', async () => {
+    const lifetime = { openId: 'user-1', deviceId: 'device-1', epoch: store.getCardThreadEpoch(), boundAt: 1 };
+    store.getBindingLifetime.mockReturnValue(lifetime);
+    const create = vi.spyOn((server as any).threadManager, 'newThread').mockResolvedValue('Creating');
     await store.setCardThread('card-1', { threadId: 'thread-1', deviceId: 'device-1', openId: 'user-1', epoch: store.getCardThreadEpoch(), expiresAt: Date.now() + 1000 });
-    await mockFeishuHandler.onCardNewThread('user-1', 'card-1');
-    expect(mockFeishuHandler.sendCommandFromCardAction).toHaveBeenCalledWith('user-1', '/thread new', true, 'device-1',
-      expect.objectContaining({ deviceId: 'device-1', revision: expect.any(Number), epoch: expect.any(String) }));
+    expect(await mockFeishuHandler.onCardNewThread('user-1', 'card-1')).toBe('Creating');
+    expect(create).toHaveBeenCalledWith(lifetime, expect.any(Function));
+    expect(create.mock.calls[0][1]()).toBe(true);
+    await store.removeCardThread('card-1'); expect(create.mock.calls[0][1]()).toBe(false);
   });
 
   it.each([true, false])('preserves reply routing and correlates New Thread selection (%s)', async (pendingNewThread) => {
@@ -1306,7 +1314,7 @@ describe('RouterServer', () => {
     const resolveActiveThread = mockFeishuHandler.setOnResolveActiveThread.mock.calls[0][0];
     let selected = 'selected-thread';
     mockBindingManager.getThreadSelection.mockImplementation(() => ({ status: 'valid', threadId: selected }));
-    mockBindingManager.selectThread.mockImplementation(async (_openId, _deviceId, threadId, guard) => {
+    mockBindingManager.selectDeviceThread.mockImplementation(async (_openId, _deviceId, threadId, guard) => {
       if (!guard()) return false;
       selected = threadId;
       return true;
@@ -1400,12 +1408,12 @@ describe('RouterServer', () => {
     const progress = (phase: string, context: any = workerContext, taskId = 'worker') => send({ type: 'stream', streamType: 'delegation_progress',
       messageId: 'm1', openId: 'u1', delegationProgress: { taskId, backend: 'claude', phase, workerContext: context } });
     await progress('started');
-    let state = (server as any).streamingMessages.get('m1').delegationProgress.get('worker');
+    let state = (server as any).streamingMessages.get(executionKey('d1', 'm1')).delegationProgress.get('worker');
     expect(state.contextActionId).toBeUndefined();
     await progress('failed');
     expect(Boolean(state.contextActionId)).toBe(supported);
     await progress('failed', { laneId: '../invalid', generation: -1 }, 'invalid-worker');
-    state = (server as any).streamingMessages.get('m1').delegationProgress.get('invalid-worker');
+    state = (server as any).streamingMessages.get(executionKey('d1', 'm1')).delegationProgress.get('invalid-worker');
     expect(state.contextActionId).toBeUndefined();
     const resolve = vi.spyOn((server as any).workerContextCards, 'resolve').mockResolvedValue(undefined);
     await send({ type: 'worker_context_reset_result', messageId: 'reset', success: true });
@@ -1469,7 +1477,7 @@ describe('RouterServer', () => {
     await sendProgress({ taskId: 'worker-1', backend: 'codex', phase: 'tool_use', toolUse: { id: 'read-1', name: 'Read', input: {} } });
     await sendProgress({ taskId: 'worker-1', backend: 'codex', phase: 'text', latestText: '## Review\n\n**Checking**\n\n<unsafe>' });
 
-    const stream = (server as any).streamingMessages.get('m1');
+    const stream = (server as any).streamingMessages.get(executionKey('d1', 'm1'));
     expect(stream.delegationProgress.get('worker-1').phase).toBe('tool_use');
     const createdAt = stream.createdAt;
     const patchesBeforeHeartbeat = mockFeishuHandler.updateStreamingMessage.mock.calls.length;
@@ -1493,9 +1501,9 @@ describe('RouterServer', () => {
   it('keeps two interleaved worker sections and coordinator text stable across heartbeat and terminal updates', async () => {
     await server.start();
     await mockFeishuHandler.setOnStartStreaming.mock.calls[0][0]('m1', 'u1', 'f1', 'd1');
-    const stream = (server as any).streamingMessages.get('m1');
+    const stream = (server as any).streamingMessages.get(executionKey('d1', 'm1'));
     const send = (taskId: string, phase: string, fields: any = {}) => (server as any).handleDelegationProgress(
-      'm1', 'u1', { taskId, backend: 'claude', phase, ...fields }, true);
+      'd1',       'm1', 'u1', { taskId, backend: 'claude', phase, ...fields }, true);
     await send('first', 'started');
     stream.currentTextContent = 'Coordinator text between workers.';
     await send('second', 'started');
@@ -1533,10 +1541,10 @@ describe('RouterServer', () => {
   it('isolates worker execution notes through live updates, heartbeats and terminal replacement', async () => {
     await server.start();
     await mockFeishuHandler.setOnStartStreaming.mock.calls[0][0]('m1', 'u1', 'f1', 'd1');
-    const stream = (server as any).streamingMessages.get('m1');
+    const stream = (server as any).streamingMessages.get(executionKey('d1', 'm1'));
     const metadata = (backend: string, model: string, source = 'reported') => ({ backend, model, modelSource: source, reasoningEffort: 'high', effortSource: 'reported' });
     const send = (taskId: string, backend: string, phase: string, executionMetadata?: any) => (server as any).handleDelegationProgress(
-      'm1', 'u1', { taskId, backend, phase, executionMetadata }, true);
+      'd1',       'm1', 'u1', { taskId, backend, phase, executionMetadata }, true);
     await send('first', 'codex', 'started', metadata('codex', 'selected-model', 'configured'));
     await send('second', 'agy', 'started', metadata('agy', 'agy-model'));
     const length = stream.elements.length;
@@ -1563,13 +1571,13 @@ describe('RouterServer', () => {
     await server.start();
     await mockFeishuHandler.setOnStartStreaming.mock.calls[0][0]('m1', 'u1', 'f1', 'd1');
     const send = (phase: string, fields: any = {}) => (server as any).handleDelegationProgress(
-      'm1', 'u1', { taskId: 'worker', backend: 'agy', phase, ...fields }, true);
+      'd1',       'm1', 'u1', { taskId: 'worker', backend: 'agy', phase, ...fields }, true);
     await send('started');
     for (let index = 0; index < 8; index++) {
       await send('tool_use', { toolUse: { id: `tool-${index}`, name: 'Bash' } });
       await send('tool_result', { toolResult: { tool_use_id: `tool-${index}`, is_error: index === 0, content: 'Private tool output' } });
     }
-    const stream = (server as any).streamingMessages.get('m1');
+    const stream = (server as any).streamingMessages.get(executionKey('d1', 'm1'));
     const worker = stream.delegationProgress.get('worker');
     expect(worker.events).toHaveLength(5);
     expect(worker.events.every((event: any) => event.label.startsWith('Bash completed'))).toBe(true);
@@ -1760,7 +1768,7 @@ describe('RouterServer', () => {
       success: true,
       output: 'completed'
     })));
-    expect(mockFeishuHandler.sendMessage).toHaveBeenCalledWith('u1', 'completed');
+    expect(mockFeishuHandler.sendMessage).toHaveBeenCalledWith('u1', 'Device: d1\n\ncompleted');
 
     // Case 2: Failure
     await onMessage(Buffer.from(JSON.stringify({
@@ -1902,7 +1910,7 @@ describe('RouterServer', () => {
       output: 'done'
     })));
     
-    expect(mockFeishuHandler.sendMessage).toHaveBeenCalledWith('u1', 'done');
+    expect(mockFeishuHandler.sendMessage).toHaveBeenCalledWith('u1', 'Device: d1\n\ndone');
   });
 
   it('should handle WebSocket stream text', async () => {
@@ -2374,7 +2382,7 @@ describe('RouterServer', () => {
       mockFeishuHandler.finalizeStreamingMessage.mockResolvedValue(false);
       const { send } = await connect({ settingsCards: true });
       await respondWithMenu(send, settingsMenu);
-      expect(mockFeishuHandler.sendMessage).toHaveBeenCalledWith('owner', 'Backend list fallback text');
+      expect(mockFeishuHandler.sendMessage).toHaveBeenCalledWith('owner', 'device-1 / default\n\nBackend list fallback text');
     });
 
     it('routes settings_result only for capable connections', async () => {

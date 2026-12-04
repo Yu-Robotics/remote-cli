@@ -1,8 +1,10 @@
 import { randomUUID } from 'crypto';
+import { deviceSourceText, type CardDeviceLabel } from '../utils/CardSource';
 import { isScheduleBackend, scheduleView, type ScheduleView } from '../types/ScheduleCards';
 import type { ScheduleActionMessage, ScheduleActionResult, ScheduleCardEntry, ScheduleMenu } from '../types/ScheduleCards';
 
 interface Transport {
+  deviceLabel?: CardDeviceLabel;
   ownsDevice(openId: string, deviceId: string): Promise<boolean>;
   available(deviceId: string, allBackends?: boolean): boolean;
   captureOwnership(openId: string, deviceId: string): () => boolean;
@@ -275,7 +277,8 @@ export class ScheduleCards {
       // Keep the user request as the visual headline. The complete task ID stays
       // available as a subdued reference for copy/paste and callback support.
       elements.push(markdown(`**${escape(entry.prompt)}**`));
-      elements.push(markdown(`<text_tag color='${status.color}'>${status.label}</text_tag> · ${escape(entry.backend)} · ${escape(state.menu.threadName)}`));
+      elements.push(markdown(`<text_tag color='${status.color}'>${status.label}</text_tag> · ${escape(entry.backend)} · ${escape(state.menu.threadName)}\n`
+        + deviceSourceText(state.openId, state.deviceId, this.transport.deviceLabel)));
       elements.push(notation(`When: ${escape(displayRule(entry.rule))}\nReference: \`${escape(entry.id)}\``));
       if (state.view === 'current') {
         if (entry.nextDueAt !== undefined) elements.push(notation(`Next due: ${formatUtcDateTime(entry.nextDueAt)}`));
@@ -295,7 +298,8 @@ export class ScheduleCards {
           button('page', 'Next', String(state.page + 1), blocked || state.page + 1 >= entries.length && !more)]));
       }
     } else {
-      elements.push(markdown(`**Scheduled tasks** · ${escape(state.menu.threadName)}`),
+      elements.push(markdown(`**Scheduled tasks** · ${escape(state.menu.threadName)}\n`
+        + deviceSourceText(state.openId, state.deviceId, this.transport.deviceLabel)),
         notation(more ? 'More tasks are available.' : state.view === 'history' ? 'No schedule history in this thread.' : 'No current schedules in this thread.'),
         row([button('refresh', 'Refresh status'), ...(more ? [button('page', 'Load tasks', '0')] : [])]));
     }

@@ -183,12 +183,12 @@ describe('RouterServer - task_notification', () => {
   it('drops valid owner background events after a main response while keeping authorization and input messages actionable', async () => {
     const onMessage = await connectAndBind('device-1');
     await onMessage(Buffer.from(JSON.stringify({ type: 'response', messageId: 'main', openId: 'user-1', success: true, output: 'Main response' })));
-    expect(mockFeishuHandler.sendMessage).toHaveBeenCalledWith('user-1', 'Main response'); mockFeishuHandler.sendMessage.mockClear();
+    expect(mockFeishuHandler.sendMessage).toHaveBeenCalledWith('user-1', 'Device: device-1\n\nMain response'); mockFeishuHandler.sendMessage.mockClear();
     await sendTaskNotification(onMessage);
     expect(mockFeishuHandler.sendMessage).not.toHaveBeenCalled(); expect(mockFeishuHandler.sendTaskNotificationCard).not.toHaveBeenCalled(); expect(store.cards.size).toBe(0);
     for (const title of ['🔒 Authorization Required', '⌨️ Waiting for Input']) {
       await onMessage(Buffer.from(JSON.stringify({ type: 'notification', openId: 'user-1', title, message: 'Action required' })));
-      expect(mockFeishuHandler.sendMessage).toHaveBeenCalledWith('user-1', `**${title}**\n\nAction required`);
+      expect(mockFeishuHandler.sendMessage).toHaveBeenCalledWith('user-1', `device-1: ${title}\n\nAction required`);
     }
   });
 });

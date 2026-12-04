@@ -74,14 +74,11 @@ describe('durable card associations', () => {
     expect((await reload(filename)).getCardThread('late-card')).toBeUndefined();
   });
 
-  it.each(['switch', 'unbind', 'unbind-all', 'revoke'])('persists %s invalidation independently of Router callbacks', async action => {
+  it.each(['unbind', 'unbind-all', 'revoke'])('persists %s invalidation independently of Router callbacks', async action => {
     await bindings.bindUser('user-a', 'device-b', 'B');
     const old = entry();
     await store.setCardThread('card-a', old);
-    if (action === 'switch') {
-      await bindings.switchActiveDevice('user-a', 'device-b');
-      await bindings.switchActiveDevice('user-a', 'device-a');
-    } else if (action === 'revoke') await store.invalidateDeviceCards('device-a');
+    if (action === 'revoke') await store.invalidateDeviceCards('device-a');
     else {
       if (action === 'unbind') await bindings.unbindDevice('user-a', 'device-a');
       else await bindings.unbindUser('user-a');
@@ -92,6 +89,19 @@ describe('durable card associations', () => {
     expect(loaded.getCardThread('card-a')).toBeUndefined();
     expect(loaded.getCardThread('late-card')).toBeUndefined();
     expect(loaded.getCardThreadEpoch('user-a', 'device-a')).not.toBe(old.epoch);
+  });
+
+  it('preserves original cards and both epochs through A-B-A selection and restart', async () => {
+    await bindings.bindUser('user-a', 'device-b', 'B');
+    const old = entry();
+    const schedule = store.getCardThreadEpoch('user-a', 'device-a', 'schedule');
+    await store.setCardThread('card-a', old);
+    await bindings.switchActiveDevice('user-a', 'device-b');
+    await bindings.selectDeviceThread('user-a', 'device-a', 'selected-a');
+    const loaded = await reload(filename);
+    expect(loaded.getCardThread('card-a')).toEqual(old);
+    expect(loaded.getCardThreadEpoch('user-a', 'device-a')).toBe(old.epoch);
+    expect(loaded.getCardThreadEpoch('user-a', 'device-a', 'schedule')).toBe(schedule);
   });
 
   it('does not publish a registration when replacement fails', async () => {

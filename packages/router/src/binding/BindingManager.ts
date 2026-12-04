@@ -1,5 +1,6 @@
 import { BindingCode, DeviceBinding, UserBinding } from '../types';
 import { JsonStore } from '../storage/JsonStore';
+import { isDeviceLabel, meaningfulDeviceName } from './DeviceLabels';
 import { randomInt } from 'crypto';
 
 export interface BindingRedemption {
@@ -44,6 +45,7 @@ export class BindingManager {
       const bindingCode: BindingCode = {
         code,
         deviceId,
+        ...(isDeviceLabel(deviceName) ? { deviceName: deviceName.trim() } : {}),
         ...(devicePublicKey ? { devicePublicKey } : {}),
         createdAt: now,
         expiresAt: now + 5 * 60 * 1000,
@@ -82,7 +84,7 @@ export class BindingManager {
       const excludeLegacy = Boolean(bindingCode.devicePublicKey && !alreadyBound);
       if (excludeLegacy) enrollmentBoundary?.(bindingCode.deviceId, 'begin');
       try {
-        await this.bindUserLocked(openId, bindingCode.deviceId, deviceName, newDeviceEnrollment);
+        await this.bindUserLocked(openId, bindingCode.deviceId, meaningfulDeviceName(deviceName) ?? bindingCode.deviceName ?? deviceName, newDeviceEnrollment);
         if (bindingCode.devicePublicKey) {
           await approveDeviceKey!(openId, bindingCode.deviceId, bindingCode.devicePublicKey);
         }
@@ -119,7 +121,10 @@ export class BindingManager {
       const deviceIndex = existingBinding.devices.findIndex(device => device.deviceId === deviceId);
       if (deviceIndex >= 0) {
         existingBinding.devices[deviceIndex] = {
-          ...existingBinding.devices[deviceIndex], deviceName, lastActiveAt: now,
+          ...existingBinding.devices[deviceIndex],
+          deviceName: meaningfulDeviceName(existingBinding.devices[deviceIndex].deviceName)
+            ? existingBinding.devices[deviceIndex].deviceName : meaningfulDeviceName(deviceName) ?? existingBinding.devices[deviceIndex].deviceName,
+          lastActiveAt: now,
         };
       } else {
         existingBinding.devices.push({ deviceId, deviceName, boundAt: now, lastActiveAt: now, isActive: false,
@@ -223,6 +228,16 @@ export class BindingManager {
     });
   }
 
+  /** Select the entire route in one immediate durable snapshot. */
+  async selectDeviceThread(openId: string, deviceId: string, threadId: string,
+    guard: () => boolean = () => true, onCommitAdmitted?: () => void): Promise<boolean> {
+    return this.mutate(async () => {
+      if (!guard()) return false;
+      this.assertOwnership(deviceId, openId);
+      return this.store.setDeviceThreadSelection(openId, deviceId, threadId, { activate: true, guard, onCommitAdmitted });
+    });
+  }
+
   async clearThreadSelection(openId: string, deviceId: string, expectedThreadId: string,
     guard: () => boolean = () => true): Promise<boolean> {
     return this.mutate(async () => {
@@ -239,21 +254,10 @@ export class BindingManager {
       if (expectedEpoch !== undefined && (!expectedEpoch || this.getCardThreadEpoch(openId, deviceId) !== expectedEpoch)) return false;
       const binding = this.store.getUserBinding(openId);
       if (!binding?.devices.some(device => device.deviceId === deviceId)) return false;
-      if (!admission) onAdmitted?.();
-      binding.devices = binding.devices.map(device => ({ ...device, isActive: device.deviceId === deviceId }));
-      binding.activeDeviceId = deviceId;
-      binding.updatedAt = Date.now();
-      if (admission) await this.store.setUserBinding(openId, binding, {
-        beforeWrite: () => {
-          if (!admission.current() || this.getCardThreadEpoch(openId, deviceId) !== expectedEpoch) {
-            throw new Error('Device selection expired before admission. Reopen /device.');
-          }
-          onAdmitted?.();
-        },
-        committed: epochs => admission.committed(epochs),
-      });
-      else await this.store.setUserBinding(openId, binding);
-      return true;
+      this.assertOwnership(deviceId, openId);
+      return this.store.setActiveDevice(openId, deviceId,
+        () => (expectedEpoch === undefined || this.getCardThreadEpoch(openId, deviceId) === expectedEpoch)
+          && (!admission || admission.current()), onAdmitted, admission?.committed);
     });
   }
 

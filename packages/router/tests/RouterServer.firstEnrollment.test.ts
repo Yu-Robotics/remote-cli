@@ -94,9 +94,9 @@ describe('fresh device binding with first key enrollment', () => {
     const messages: any[] = [];
     ws.on('message', data => messages.push(JSON.parse(data.toString())));
     await once(ws, 'open');
-    const send = (signature?: string, capabilities: Record<string, boolean> = {}) => ws.send(JSON.stringify({
+    const send = (signature?: string, capabilities: Record<string, boolean> = {}, hostname?: string) => ws.send(JSON.stringify({
       type: 'binding_request', data: {
-        deviceId, protocolVersion: 1,
+        deviceId, protocolVersion: 1, hostname,
         capabilities: { fileTransferV1: true, outputFilesV1: true, ...capabilities },
         ...(signature ? { deviceSignature: signature } : {}),
       },
@@ -134,6 +134,26 @@ describe('fresh device binding with first key enrollment', () => {
     const binding = await (server as any).bindingManager.getDeviceBinding('fresh-device');
     expect(binding.devices[0].requiresDeviceAuth).toBeUndefined();
     await expectAuthenticated('fresh-device', key);
+  });
+
+  it('accepts optional hostname only from a current key-authenticated registration without changing epochs', async () => {
+    const internal = server as any;
+    await internal.bindingManager.bindUser('owner', 'legacy-device', 'Device');
+    await internal.feishuLongConnHandler.onDeviceBound('legacy-device');
+    const legacy = await connect('legacy-device'); legacy.send(undefined, {}, 'unverified-host');
+    await legacy.next('binding_confirm');
+    expect(internal.connectionHub.getRegisteredConnection('legacy-device')).toBeDefined();
+    expect(internal.display.get('owner', 'legacy-device').hostname).toBeUndefined();
+    const key = keys(); await redeem('owner', await requestCode('key-device', key));
+    const cardEpoch = internal.store.getCardThreadEpoch('owner', 'key-device');
+    const scheduleEpoch = internal.store.getCardThreadEpoch('owner', 'key-device', 'schedule');
+    const client = await connect('key-device'); client.send(undefined, {}, 'verified-host');
+    const challenge = await client.next('device_challenge');
+    client.send(proof(key, 'key-device', challenge.data.nonce), {}, 'verified-host');
+    await client.next('binding_confirm');
+    await vi.waitFor(() => expect(internal.display.get('owner', 'key-device').hostname).toBe('verified-host'));
+    expect(internal.store.getCardThreadEpoch('owner', 'key-device')).toBe(cardEpoch);
+    expect(internal.store.getCardThreadEpoch('owner', 'key-device', 'schedule')).toBe(scheduleEpoch);
   });
 
   it('confirms the authenticated human route before any dispatch on its published socket', async () => {

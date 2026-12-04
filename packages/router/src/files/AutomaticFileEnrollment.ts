@@ -4,12 +4,14 @@ import { BindingManager } from '../binding/BindingManager';
 import { DeviceAuth } from './DeviceAuth';
 import { privateDirectory, readPrivateJson } from './FileIO';
 import { durableJson } from '../output/Durable';
+import { cardSourceLabel, type CardDeviceLabel } from '../utils/CardSource';
 
 interface Request {
   id: string; deviceId: string; openId: string; epoch: string; publicKey: string;
   explicit?: boolean; expires: number; uuid: string; state: 'intent' | 'known' | 'uncertain' | 'approved' | 'conflict'; cardId?: string;
 }
 interface Dependencies {
+  deviceLabel?: CardDeviceLabel;
   bindings: BindingManager; auth: DeviceAuth;
   create: (openId: string, content: string, uuid: string) => Promise<string>;
   approve: (openId: string, deviceId: string, publicKey: string) => Promise<void>;
@@ -137,7 +139,8 @@ export class AutomaticFileEnrollment {
     const fingerprint = createHash('sha256').update(request.publicKey).digest('hex').slice(0, 16);
     const content = JSON.stringify({ schema: '2.0', header: { template: 'blue', title: { tag: 'plain_text', content: 'Enable file access' } },
       body: { elements: [{ tag: 'div', text: { tag: 'plain_text', content:
-        'An upgraded CLI requests file access. Approve only if you expect this request from your device. Text tasks continue without approval.' } },
+        `Device: ${cardSourceLabel(request.openId, request.deviceId, this.deps.deviceLabel)}\n`
+        + 'An upgraded CLI requests file access. Approve only if you expect this request from this device. Text tasks continue without approval.' } },
       { tag: 'div', text: { tag: 'plain_text', content: `New device key: ${fingerprint}. Approval requires a fresh authenticated connection.` } },
       { tag: 'button', type: 'primary', text: { tag: 'plain_text', content: 'Enable file access' },
         behaviors: [{ type: 'callback', value: { action: 'automatic_file_enrollment', id: request.id } }] }] } });

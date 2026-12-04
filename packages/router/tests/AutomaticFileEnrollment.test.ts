@@ -21,7 +21,8 @@ describe('durable automatic file approval', () => {
     privateKeyEncoding: { type: 'pkcs8', format: 'pem' } });
   const proof = (key = keys(), deviceId = 'device') => ({ publicKey: key.publicKey, nonce: 'a'.repeat(64),
     signature: sign(null, Buffer.from(`remote-cli-device-v1\n${deviceId}\n${'a'.repeat(64)}`), key.privateKey).toString('base64') });
-  const restart = () => service = new AutomaticFileEnrollment(filename, { bindings, auth, create, approve });
+  const restart = () => service = new AutomaticFileEnrollment(filename, { bindings, auth, create, approve,
+    deviceLabel: (_owner, device) => `Source ${device}` });
   const record = async () => JSON.parse(await fs.readFile(filename, 'utf8'))[0];
   const action = () => JSON.parse(create.mock.calls[0][1]).body.elements.at(-1).behaviors[0].value;
 
@@ -45,6 +46,7 @@ describe('durable automatic file approval', () => {
     create.mockImplementationOnce(async () => { expect((await record()).state).toBe('intent'); return 'approval-card'; });
     expect(await Promise.all([service.request('device', request), service.request('device', request)])).toEqual(['known', 'known']);
     expect(create).toHaveBeenCalledTimes(1);
+    expect(create.mock.calls[0][1]).toContain('Device: Source device');
     expect(JSON.parse(create.mock.calls[0][1]).body.elements.at(-1).type).toBe('primary');
     expect(create.mock.calls[0][0]).toBe('owner');
     await service.destroy(); restart();

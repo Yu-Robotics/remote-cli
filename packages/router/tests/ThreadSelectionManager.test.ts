@@ -151,8 +151,8 @@ describe('ThreadSelectionManager', () => {
     await selections.select('user-a', 'device-a', 'thread-a');
     const stale = selections.capture('user-a', 'device-a');
     selections.beginIntent('user-a', 'device-a');
-    expect(await selections.observeCatalog('user-a', 'device-a', stale, catalog)).toBe('stale');
-    expect((await selections.resolve('user-a', 'device-a'))?.threadId).toBe('thread-a');
+    expect(await selections.observeCatalog('user-a', 'device-a', stale, catalog)).toBe('deleted');
+    expect(await selections.resolve('user-a', 'device-a')).toBeUndefined();
   });
 
   it.each([
@@ -185,12 +185,13 @@ describe('ThreadSelectionManager', () => {
     });
     const prior = store.setDeviceToUserMap('other-device', 'user-a');
     const setSelection = vi.spyOn(store, 'setDeviceThreadSelection');
+    let connectionCurrent = true;
     const clearing = selections.observeCatalog('user-a', 'device-a', fence,
-      [{ id: 'default-id', name: 'default', status: 'idle' }]);
+      [{ id: 'default-id', name: 'default', status: 'idle' }], () => connectionCurrent);
     try {
       await started;
       expect(setSelection).toHaveBeenCalled();
-      selections.beginIntent('user-a', 'device-a');
+      connectionCurrent = false;
     } finally { release(); }
     await prior;
     expect(await clearing).toBe('stale');
@@ -200,6 +201,44 @@ describe('ThreadSelectionManager', () => {
     expect(reloaded.getDeviceThreadSelection('user-a', 'device-a')).toEqual({ status: 'valid', threadId: 'thread-a' });
     await reloaded.flush();
     expect(notices).toHaveLength(0);
+  });
+
+  it('reconciles a nonselected device independently of user selection intent', async () => {
+    await selections.select('user-a', 'device-a', 'thread-a');
+    const origin = selections.captureOrigin('user-a', 'device-a');
+    const selected = selections.capture('user-a', 'device-a');
+    await selections.select('user-a', 'device-b', 'thread-b');
+    expect(selections.isCurrent(selected)).toBe(false);
+    expect(selections.isOriginCurrent(origin)).toBe(true);
+    expect(await selections.handleMissingThread('user-a', 'device-a', origin, 'thread-a')).toBe('deleted');
+    expect((await bindings.getActiveDevice('user-a'))?.deviceId).toBe('device-b');
+    expect(notices.at(-1)).toContain('when selected');
+    expect(notices.at(-1)).not.toContain('Future messages');
+    expect(notices.at(-1)).toContain('device-a:');
+    expect(notices.at(-1)).not.toContain('device\\-a:');
+    await selections.select('user-a', 'device-a', 'newer');
+    expect(await selections.handleMissingThread('user-a', 'device-a', origin, 'thread-a')).toBe('none');
+    expect(store.getDeviceThreadSelection('user-a', 'device-a')).toEqual({ status: 'valid', threadId: 'newer' });
+  });
+
+  it('rejects crossed route fences before reserving an intent', async () => {
+    const fence = selections.beginIntent('user-a', 'device-a');
+    expect(await selections.select('user-a', 'device-b', 'thread', undefined, fence)).toBe('stale');
+    expect(selections.isCurrent(fence)).toBe(true);
+    expect(selections.isOwnershipCurrent('missing', 'missing', '')).toBe(false);
+  });
+
+  it('reports admitted durable success even when a newer intent arrives during fsync', async () => {
+    let admitted = false;
+    const result = await selections.select('user-a', 'device-b', 'remote', undefined, undefined, undefined, () => {
+      admitted = true;
+      selections.beginIntent('user-a', 'device-a');
+    });
+    expect(admitted).toBe(true);
+    expect(result).toBe('selected');
+    const loaded = new JsonStore(storePath, 0); await loaded.initialize();
+    expect(loaded.getUserBinding('user-a')?.activeDeviceId).toBe('device-b');
+    expect(loaded.getDeviceThreadSelection('user-a', 'device-b')).toEqual({ status: 'valid', threadId: 'remote' });
   });
 
   it('requires an exact current missing-thread match before resetting without replay', async () => {

@@ -60,6 +60,55 @@ beforeEach(async () => {
 afterEach(async () => { await transfers.destroy(); await Promise.allSettled(receiving); vi.restoreAllMocks(); await fs.rm(root, { recursive: true, force: true }); });
 
 describe('durable registration and independent cards', () => {
+  it('keeps equal source IDs independent through offers, presentation, approval and restart', async () => {
+    const first = { messageId: 'reply', deviceId: 'device', openId: 'user', threadId: 'thread', epoch: 'owner-epoch', generation: 2 };
+    const second = { ...first, deviceId: 'other-device', epoch: 'other-epoch', generation: 3 };
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    deps.inline = vi.fn(async device => { if (device === first.deviceId) await gate; });
+    try {
+      await transfers.admitSource(first);
+      await transfers.offer(first.deviceId, reference());
+      expect(transfers.identityStatus(second)).toBe('unknown');
+      await transfers.admitSource(second);
+      // A reference on the other device cannot prevent this source's first-key transition.
+      expect(await transfers.migrateApprovalSource(second, 'approved-epoch')).toBe(true);
+      second.epoch = 'approved-epoch';
+      const otherReference = { ...reference(), id: 'b'.repeat(64), generation: 3, name: 'other.csv' };
+      await transfers.offer(second.deviceId, otherReference);
+      expect(deps.inline).toHaveBeenCalledWith(first.deviceId, first.messageId);
+      expect(deps.inline).toHaveBeenCalledWith(second.deviceId, second.messageId);
+      expect(transfers.inlineRows(first).map(row => row.id)).toEqual([id]);
+      expect(transfers.inlineRows(second).map(row => row.id)).toEqual([otherReference.id]);
+      await expect(transfers.admitSource({ ...second, openId: 'foreign' })).rejects.toThrow('conflict');
+      // An opaque reference belongs to its original device even if source IDs coincide.
+      await transfers.offer(second.deviceId, reference());
+      expect(state().references).toHaveLength(2);
+    } finally { release(); await Promise.allSettled([...(transfers as any).entryWork.values()]); }
+    const saved = JSON.parse(await fs.readFile(path.join(root, 'router', 'state.json'), 'utf8'));
+    expect(saved.version).toBe(1);
+    expect(saved.sources.map((source: any) => [source.deviceId, source.messageId])).toEqual([
+      [first.deviceId, 'reply'], [second.deviceId, 'reply'],
+    ]);
+    // The old reader's uniqueness predicate rejects this derived cache on downgrade.
+    expect(new Set(saved.sources.map((source: any) => source.messageId)).size).toBeLessThan(saved.sources.length);
+    await transfers.destroy(); transfers = new OutputTransfers(path.join(root, 'router'), deps); await transfers.initialize();
+    expect(transfers.identityStatus(first)).toBe('match');
+    expect(transfers.identityStatus(second)).toBe('match');
+    expect(transfers.inlineRows(second).map(row => row.name)).toEqual(['other.csv']);
+  });
+
+  it('loads a pre-feature version-1 source without changing its serialized identity', async () => {
+    const legacy = { messageId: 'legacy-message', deviceId: 'legacy-device', openId: 'user', epoch: 'legacy-epoch', expiresAt: Date.now() + OUTPUT_LIMITS.ttl };
+    await transfers.destroy();
+    await durableJson(path.join(root, 'router', 'state.json'), { version: 1, sources: [legacy], references: [], jobs: [] });
+    transfers = new OutputTransfers(path.join(root, 'router'), deps); await transfers.initialize();
+    expect(transfers.identityStatus({ ...legacy, threadId: 'thread' })).toBe('match');
+    const saved = JSON.parse(await fs.readFile(path.join(root, 'router', 'state.json'), 'utf8'));
+    expect(saved.sources).toEqual([legacy]);
+    expect(new Set(saved.sources.map((source: any) => source.messageId)).size).toBe(saved.sources.length);
+  });
+
   it('carries only an exact unverified source across first-key approval and rejects existing references', async () => {
     const owner = { messageId: 'reply', deviceId: 'device', openId: 'user', threadId: 'thread', generation: 2, epoch: 'owner-epoch' };
     await transfers.admitSource(owner);
@@ -103,7 +152,7 @@ describe('durable registration and independent cards', () => {
     expect(await transfers.click('other', original.card.id, { id, op: 'get' })).toContain('unavailable');
     expect(await transfers.click('user', 'wrong-card', { id, op: 'get' })).toContain('unavailable');
     owned = false; expect(await click()).toContain('unavailable'); expect(state().jobs).toHaveLength(0);
-    await expect(transfers.admitSource({ messageId: 'reply', deviceId: 'foreign', openId: 'user', epoch: 'owner-epoch' })).rejects.toThrow('conflict');
+    await expect(transfers.admitSource({ messageId: 'reply', deviceId: 'device', openId: 'foreign', epoch: 'owner-epoch' })).rejects.toThrow('conflict');
   });
   it('keeps historical entry clicks usable with their legacy progress card after inline support is enabled', async () => {
     await entry(); deps.inline = vi.fn(async () => {}); const entryId = state().references[0].card.id;
@@ -167,7 +216,7 @@ describe('durable registration and independent cards', () => {
     state().sources = []; await (transfers as any).save();
     await transfers.destroy(); transfers = new OutputTransfers(path.join(root, 'router'), deps); await transfers.initialize();
     expect(transfers.identityStatus(identity)).toBe('match');
-    for (const key of ['openId', 'deviceId', 'epoch', 'threadId', 'generation'] as const) {
+    for (const key of ['openId', 'epoch', 'threadId', 'generation'] as const) {
       const foreign = { ...identity, [key]: key === 'generation' ? 3 : 'foreign' };
       expect(transfers.inlineRows(foreign)).toEqual([]); expect(transfers.identityStatus(foreign)).toBe('conflict');
       await expect(transfers.admitSource(foreign)).rejects.toThrow('source conflict');

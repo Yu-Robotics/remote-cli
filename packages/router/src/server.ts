@@ -1,3 +1,7 @@
+import { UnifiedThreadManager } from './binding/UnifiedThreadManager';
+import { DevicePresentationStore } from './storage/DevicePresentationStore';
+import { DeviceThreadCatalogStore } from './storage/DeviceThreadCatalogStore';
+import { executionKey } from './utils/ExecutionKey';
 import { scheduledResultIntro } from './utils/ScheduledResultCard';
 import { ScheduleCards } from './feishu/ScheduleCards';
 import { isScheduleBackend } from './types/ScheduleCards';
@@ -34,7 +38,7 @@ import { ConfigManager } from './config/ConfigManager';
 import { JsonStore } from './storage/JsonStore';
 import { CARD_THREAD_TTL_MS, type CardThreadAssociation } from './storage/CardThreadState';
 import { FeishuLongConnHandler } from './feishu/FeishuLongConnHandler';
-import { ConnectionHub } from './websocket/ConnectionHub';
+import { ConnectionHub, type RegisteredConnection } from './websocket/ConnectionHub';
 import { BindingManager } from './binding/BindingManager';
 import { ThreadSelectionManager, isCompleteThreadCatalog, type SelectionFence } from './binding/ThreadSelectionManager';
 import { MessageType, ToolUseInfo, ToolResultInfo, DelegationProgressInfo, PROTOCOL_VERSION, MIN_SUPPORTED_CLI_VERSION, ROUTER_VERSION, ThreadSummary, QueueConfirmationInfo, QueueStartedInfo, TaskResumeInfo, ImageBlock } from './types';
@@ -64,6 +68,11 @@ const DELEGATION_PROGRESS_TERMINAL_PHASES = new Set<DelegationProgressInfo['phas
 const DELEGATION_PROGRESS_EVENT_LIMIT = 5;
 
 interface StreamingMessageState {
+  messageId: string;
+  /** Only local command admission can authorize the legacy unsent callback. */
+  localCommand?: boolean;
+  managementReceipt?: boolean;
+  newThreadKnownIds?: string[];
   inlineRecoveryHeld?: boolean;
   openId: string;
   feishuMessageId: string | null;
@@ -136,7 +145,7 @@ export class RouterServer {
   private readonly tips: TipService;
   private readonly maintenanceConnections = new Map<string, { updateNotice: boolean; current: () => boolean }>();
   private cleanupInterval: NodeJS.Timeout | null = null;
-  // Track streaming messages and coalesced Feishu card update state.
+  // Execution maps use executionKey(deviceId, messageId); card and wire IDs stay unchanged.
   private streamingMessages = new Map<string, StreamingMessageState>();
   private completedTasks = new Map<string, { deviceId: string; completedAt: number; scheduleRoute?: string }>();
   private queueMessageOperations = new Map<string, Promise<void>>();
@@ -149,9 +158,16 @@ export class RouterServer {
   private readonly STREAMING_SESSION_TIMEOUT_MS = 30 * 60 * 1000; // 30 minutes timeout
   private readonly DELEGATION_PROGRESS_HEARTBEAT_MS = 30 * 1000;
   private readonly CARD_THREAD_MAP_TTL_MS = CARD_THREAD_TTL_MS;
+  private readonly display: DevicePresentationStore;
+  private readonly catalogs: DeviceThreadCatalogStore;
+  private readonly threadManager: UnifiedThreadManager;
+  private readonly explicitThreadPeers = new Map<string, WebSocket>();
+  private readonly deviceLabel = (owner: string, device: string) => {
+    try { return this.display.label(owner, device, 'plain'); } catch { return device; }
+  };
   private readonly selections: ThreadSelectionManager;
   private readonly threadInventoryRequests = new Map<string, {
-    openId: string; deviceId: string; fence: SelectionFence; timer: NodeJS.Timeout; processing?: boolean;
+    openId: string; deviceId: string; fence: SelectionFence; timer: NodeJS.Timeout; processing?: boolean; route?: RegisteredConnection; catalog?: import('./storage/DeviceThreadCatalogStore').CatalogRequest;
     selection?: {
       cardId: string; threadId: string; commitAdmitted?: boolean; acknowledgedPending?: boolean;
       resolve(result: string | { notice: string }): void; reject(error: Error): void;
@@ -178,8 +194,12 @@ export class RouterServer {
     this.app = new Koa();
     this.connectionHub = new ConnectionHub();
     this.bindingManager = new BindingManager(store);
+    const metadataRoot = path.dirname(config.getConfigPath() || path.join(os.homedir(), '.remote-cli-router', 'config.json'));
+    this.display = new DevicePresentationStore(path.join(metadataRoot, 'device-presentation.json'), store.metadataAuthority);
+    this.catalogs = new DeviceThreadCatalogStore(path.join(metadataRoot, 'device-thread-catalogs.json'), store.metadataAuthority);
     this.selections = new ThreadSelectionManager(this.bindingManager, {
       names: () => undefined,
+      deviceLabel: (owner, device) => this.display.label(owner, device, 'plain'),
       notify: async (openId, text) => { await this.feishuLongConnHandler.sendMessage(openId, text); },
     });
     this.deviceAuth = new DeviceAuth(path.join(path.dirname(config.getConfigPath() || path.join(os.homedir(), '.remote-cli-router', 'config.json')), 'device-auth.json'));
@@ -193,6 +213,30 @@ export class RouterServer {
 
     // Share ConnectionHub with Feishu handler
     this.feishuLongConnHandler.setConnectionHub(this.connectionHub);
+    this.feishuLongConnHandler.deviceLabel = this.deviceLabel;
+    this.threadManager = new UnifiedThreadManager({ store, bindings: this.bindingManager, selections: this.selections,
+      display: this.display, catalog: this.catalogs, hub: this.connectionHub,
+      create: (owner, elements) => this.feishuLongConnHandler.sendTaskNotificationCard(owner, elements,
+        { title: { tag: 'plain_text', content: 'Devices & threads' }, template: 'blue' }),
+      patch: (card, elements) => this.feishuLongConnHandler.updateApprovalCard(card, elements,
+        { title: { tag: 'plain_text', content: 'Devices & threads' }, template: 'blue' }),
+      notify: (owner, text) => this.feishuLongConnHandler.sendMessage(owner, text),
+      command: (owner, device, command, thread, intent, current, receipt, knownThreadIds) =>
+        this.feishuLongConnHandler.sendManagedCommand(owner, device, command, thread, intent, current, receipt, knownThreadIds),
+      menu: (owner, device, thread) => this.feishuLongConnHandler.openScopedCommandMenu(owner, device, thread),
+      externalProbes: owner => [...this.threadInventoryRequests.values()].filter(p => !owner || p.openId === owner).length,
+      canDelete: device => this.explicitThreadPeers.has(device) && this.explicitThreadPeers.get(device) === this.connectionHub.getRegisteredConnection(device)?.socket,
+    });
+    this.feishuLongConnHandler.threadManager = this.threadManager;
+    this.feishuLongConnHandler.onAliasCommand = async (owner, selector, alias) => {
+      const device = this.display.resolveSelector(owner, selector);
+      const lifetime = device && store.getBindingLifetime(owner, device, 'schedule');
+      if (!lifetime) throw new Error('Unknown device selector. Open /device for stable device labels.');
+      if (!await this.display.setAlias(lifetime, alias)) throw new Error('Alias was not saved. Reopen /device.');
+    };
+    this.feishuLongConnHandler.onAfterUnbind = async () => {
+      await Promise.allSettled([this.display.prune(), this.catalogs.prune()]);
+    };
     const tipImages = new TipImages((data, mimeType) => this.feishuLongConnHandler.uploadImage(data, mimeType));
     const tipsConfig = config.get('tips');
     this.tips = new TipService({
@@ -228,7 +272,7 @@ export class RouterServer {
           const ready = ['saved', 'parsed', 'partial', 'unsupported'].includes(record.state);
           const header = { title: { tag: 'plain_text', content: `📎 File · ${record.state}` }, template: failed ? 'red' : ready ? 'green' : 'blue' };
           const details = [record.name, record.size === undefined ? 'Limit: 20 MiB' : `${(record.size / 1024 / 1024).toFixed(2)} MiB`,
-            `Device: ${record.deviceId}`,
+            `Device: ${this.deviceLabel(record.openId, record.deviceId)}`,
             record.threadId ? `Thread: ${record.threadId}` : 'Waiting for thread admission', record.detail,
             ready ? 'Send your instructions in this thread, or reply to this card. Saving a file does not start a model task.' : undefined].filter(Boolean).join('\n');
           const elements = [{ tag: 'div', text: { tag: 'plain_text', content: details } }];
@@ -240,13 +284,14 @@ export class RouterServer {
       });
     this.outputTransfers = new OutputTransfers(path.join(path.dirname(config.getConfigPath()
       || path.join(os.homedir(), '.remote-cli-router', 'config.json')), 'output-files'), {
+      deviceLabel: this.deviceLabel,
       session: deviceId => this.outputSessions.get(deviceId),
       owns: async (openId, deviceId, epoch) => this.selections.isOwnershipCurrent(openId, deviceId, epoch)
         && (await this.bindingManager.getDeviceBinding(deviceId))?.openId === openId,
       send: (deviceId, message) => this.connectionHub.sendToDevice(deviceId, message),
       create: (openId, content, uuid) => this.feishuLongConnHandler.createOutputCard(openId, content, uuid),
       patch: (cardId, content) => this.feishuLongConnHandler.patchOutputCard(cardId, content),
-      inline: messageId => this.inlineFileCards.refresh(messageId),
+      inline: (deviceId, messageId) => this.inlineFileCards.refresh(deviceId, messageId),
       parentAllowed: (identity, cardId) => this.inlineFileCards.allows(identity, cardId),
       upload: (filename, name) => this.feishuLongConnHandler.uploadOutputFile(filename, name),
       sendFile: (openId, content, uuid) => this.feishuLongConnHandler.sendOutputFile(openId, content, uuid),
@@ -260,10 +305,10 @@ export class RouterServer {
       approvalAvailable: owner => this.outputsAvailable && this.pendingOutputDevices.has(owner.deviceId)
         && this.automaticFileEnrollment.canRecover(owner.deviceId, owner.openId, owner.epoch),
       requestApproval: async owner => {
-        for (const [id] of this.approvalOutputParents) if (!this.inlineFileCards.ownerFor(id)) this.approvalOutputParents.delete(id);
-        for (const [id] of this.preparedOutputParents) if (!this.inlineFileCards.ownerFor(id)) this.preparedOutputParents.delete(id);
-        if (this.approvalOutputParents.size >= 100 && !this.approvalOutputParents.has(owner.messageId)) return 'File approval capacity is unavailable.';
-        this.approvalOutputParents.set(owner.messageId, owner);
+        for (const [id, parent] of this.approvalOutputParents) if (!this.inlineFileCards.ownerFor(parent.deviceId, parent.messageId)) this.approvalOutputParents.delete(id);
+        for (const [id, parent] of this.preparedOutputParents) if (!this.inlineFileCards.ownerFor(parent.deviceId, parent.messageId)) this.preparedOutputParents.delete(id);
+        if (this.approvalOutputParents.size >= 100 && !this.approvalOutputParents.has(executionKey(owner.deviceId, owner.messageId))) return 'File approval capacity is unavailable.';
+        this.approvalOutputParents.set(executionKey(owner.deviceId, owner.messageId), owner);
         return this.automaticFileEnrollment.requestExplicit(owner.deviceId, owner.openId, owner.epoch);
       },
       patch: (cardId, content) => this.feishuLongConnHandler.patchInlineOutputCard(cardId, content),
@@ -274,7 +319,9 @@ export class RouterServer {
       ? this.outputTransfers.click(openId, cardId, payload) : Promise.resolve('File retrieval is disabled.');
     this.feishuLongConnHandler.onFileMessage = input => this.fileTransfers.receive(input);
     this.feishuLongConnHandler.onResolveFile = (openId, sourceId) => this.fileTransfers.resolve(openId, sourceId);
-    this.feishuLongConnHandler.onDeviceBound = deviceId => {
+    this.feishuLongConnHandler.onDeviceBound = async deviceId => {
+      const owner = this.store.getUserByDeviceId(deviceId);
+      if (owner) await this.display.allocateBinding(owner, deviceId);
       if (this.awaitingScheduleBindings.delete(deviceId)) this.connectionHub.disconnectDevice(deviceId);
     };
     this.feishuLongConnHandler.onDeviceEnrollmentBoundary = (deviceId, phase) => {
@@ -295,6 +342,7 @@ export class RouterServer {
     };
     this.automaticFileEnrollment = new AutomaticFileEnrollment(path.join(path.dirname(config.getConfigPath()
       || path.join(os.homedir(), '.remote-cli-router', 'config.json')), 'automatic-file-enrollment', 'requests.json'), {
+      deviceLabel: this.deviceLabel,
       bindings: this.bindingManager, auth: this.deviceAuth,
       create: (openId, content, uuid) => this.feishuLongConnHandler.createOutputCard(openId, content, uuid),
       approve: async (openId, deviceId, key) => {
@@ -312,10 +360,10 @@ export class RouterServer {
         this.outputApprovalTransitions.delete(deviceId);
         const parents = [...this.approvalOutputParents.values()].filter(p => p.openId === openId && p.deviceId === deviceId && p.epoch === transition.epoch);
         for (const parent of parents) {
-          this.approvalOutputParents.delete(parent.messageId);
+          this.approvalOutputParents.delete(executionKey(parent.deviceId, parent.messageId));
           if (this.preparedOutputParents.size < 100 && await this.outputTransfers.migrateApprovalSource(parent, transition.next)
             && await this.inlineFileCards.migrateApproval(parent, transition.next)) {
-            this.preparedOutputParents.set(parent.messageId, { ...parent, epoch: transition.next });
+            this.preparedOutputParents.set(executionKey(parent.deviceId, parent.messageId), { ...parent, epoch: transition.next });
           }
         }
         await this.drainPendingOutputs(deviceId);
@@ -333,6 +381,7 @@ export class RouterServer {
       this.pendingOutputDevices.delete(deviceId); this.readyOutputSessions.delete(deviceId);
     };
     this.approvalCards = new ApprovalCards({
+      deviceLabel: this.deviceLabel,
       ownsDevice: async (openId, deviceId) => (await this.bindingManager.getDeviceBinding(deviceId))?.openId === openId,
       sendToDevice: (deviceId, message) => this.connectionHub.sendToDevice(deviceId, message),
       create: (openId, elements, header) => this.feishuLongConnHandler.sendTaskNotificationCard(openId, elements, header),
@@ -348,6 +397,7 @@ export class RouterServer {
     this.feishuLongConnHandler.onApprovalAction = (openId, requestId, cardId, decision) =>
       this.approvalCards.click(openId, requestId, cardId, decision as ApprovalAction);
     this.workerContextCards = new WorkerContextCards({
+      deviceLabel: this.deviceLabel,
       ownsDevice: async (openId, deviceId) => (await this.bindingManager.getDeviceBinding(deviceId))?.openId === openId,
       available: deviceId => this.workerContextConnections.get(deviceId)?.() === true,
       send: (deviceId, message) => this.connectionHub.sendToDevice(deviceId, message),
@@ -355,6 +405,7 @@ export class RouterServer {
     });
     this.feishuLongConnHandler.workerContexts = this.workerContextCards;
     this.settingsCards = new SettingsCards({
+      deviceLabel: this.deviceLabel,
       ownsDevice: async (openId, deviceId) => (await this.bindingManager.getDeviceBinding(deviceId))?.openId === openId,
       available: (deviceId, kind) => this.settingsConnections.get(deviceId)?.(kind) === true,
       speedAvailable: deviceId => this.settingsConnections.get(deviceId)?.('speed') === true,
@@ -363,6 +414,7 @@ export class RouterServer {
     });
     this.feishuLongConnHandler.settingsCards = this.settingsCards;
     this.scheduleCards = new ScheduleCards({
+      deviceLabel: this.deviceLabel,
       ownsDevice: async (openId, deviceId) => (await this.bindingManager.getDeviceBinding(deviceId))?.openId === openId,
       available: (deviceId, allBackends) => this.scheduleCardConnections.get(deviceId)?.(allBackends) === true,
       captureOwnership: (openId, deviceId) => {
@@ -375,6 +427,7 @@ export class RouterServer {
     this.feishuLongConnHandler.scheduleCards = this.scheduleCards;
     this.maintenanceCards = new MaintenanceCards(new NoticeReceipts(path.join(
       path.dirname(config.getConfigPath() || path.join(os.homedir(), '.remote-cli-router', 'config.json')), 'notice-receipts.json')), {
+      deviceLabel: this.deviceLabel,
       owner: async deviceId => (await this.bindingManager.getDeviceBinding(deviceId))?.openId,
       send: (deviceId, message) => this.connectionHub.sendToDevice(deviceId, message),
       create: (openId, elements, header) => this.feishuLongConnHandler.sendTaskNotificationCard(openId, elements, header),
@@ -388,25 +441,30 @@ export class RouterServer {
       : this.maintenanceCards.reply(openId, id, cardId, action);
 
     // Register callback for streaming message start
-    this.feishuLongConnHandler.onCommandNotSent = async messageId => {
-      const session = this.streamingMessages.get(messageId);
-      if (!session) return;
-      this.streamingMessages.delete(messageId);
+    this.feishuLongConnHandler.onCommandNotSent = async (messageId, deviceId: string) => {
+      const origins = [...this.streamingMessages.values()].filter(stream => stream.localCommand
+        && stream.messageId === messageId && (deviceId === undefined || stream.deviceId === deviceId));
+      // Older handlers supply only the Router-generated command ID. Never infer
+      // its device from active selection or from unrelated native executions.
+      if (origins.length !== 1) return;
+      const session = origins[0];
+      const key = executionKey(session.deviceId, messageId);
+      this.streamingMessages.delete(key);
       this.clearDelegationProgressTimers(session);
-      this.cancelImageReply(messageId);
-      this.lastStreamUpdateTime.delete(messageId);
+      this.cancelImageReply(key);
+      this.lastStreamUpdateTime.delete(key);
       await Promise.all(this.removeActiveCardRoutes(session));
     };
     this.feishuLongConnHandler.setOnCaptureSelection((openId, deviceId) => this.selections.capture(openId, deviceId));
     this.feishuLongConnHandler.setOnValidateSelection(fence => this.selections.isCurrent(fence));
-    this.feishuLongConnHandler.setOnStartStreaming(async (messageId: string, openId: string, feishuMessageId: string | null, deviceId: string, threadId?: string, pendingNewThread?: boolean, queueCardId?: string, threadName?: string, selectionIntent?: SelectionFence) => {
+    this.feishuLongConnHandler.setOnStartStreaming(async (messageId: string, openId: string, feishuMessageId: string | null, deviceId: string, threadId?: string, pendingNewThread?: boolean, queueCardId?: string, threadName?: string, selectionIntent?: SelectionFence, managementReceipt = false, knownThreadIds?: string[]) => {
       if (feishuMessageId) this.feishuLongConnHandler.bindDiagnosticTask?.(feishuMessageId, messageId);
       console.log(`[RouterServer] Registering streaming session: msgId=${messageId}, feishuMsgId=${feishuMessageId}, deviceId=${deviceId}, threadId=${threadId}, pendingNewThread=${pendingNewThread}`);
-      this.cancelImageReply(messageId);
-      const previous = this.streamingMessages.get(messageId);
+      this.cancelImageReply(executionKey(deviceId, messageId));
+      const previous = this.streamingMessages.get(executionKey(deviceId, messageId));
       if (previous) this.clearDelegationProgressTimers(previous);
-      this.streamingMessages.set(messageId, {
-        openId,
+      this.streamingMessages.set(executionKey(deviceId, messageId), {
+        messageId, localCommand: true, managementReceipt, newThreadKnownIds: knownThreadIds, openId,
         feishuMessageId,
         elements: [],
         currentTextContent: '',
@@ -429,11 +487,12 @@ export class RouterServer {
         await this.outputTransfers.admitSource({ messageId, openId, deviceId, threadId,
           epoch: selectionIntent?.epoch ?? this.selections.capture(openId, deviceId).epoch }).catch(() => {});
       }
-      if (this.outputSessions.has(deviceId) || this.attachmentHintStatus.has(deviceId)) await this.admitInlineParent(messageId).catch(() => {});
+      if (this.outputSessions.has(deviceId) || this.attachmentHintStatus.has(deviceId)) await this.admitInlineParent(deviceId, messageId).catch(() => {});
       // Populate card associations for parent_id-based routing
-      if (feishuMessageId && threadId) {
+      if (feishuMessageId) this.feishuLongConnHandler.setCardSource(feishuMessageId, openId, deviceId);
+      if (feishuMessageId && threadId && !managementReceipt) {
         await this.registerCardThread(feishuMessageId, { threadId, deviceId, openId, epoch: selectionIntent?.epoch ?? this.selections.capture(openId, deviceId).epoch, expiresAt: Date.now() + this.CARD_THREAD_MAP_TTL_MS },
-          () => this.streamingMessages.get(messageId)?.feishuMessageId === feishuMessageId);
+          () => this.streamingMessages.get(executionKey(deviceId, messageId))?.feishuMessageId === feishuMessageId);
       }
       console.log(`[RouterServer] Total streaming sessions: ${this.streamingMessages.size}`);
     });
@@ -448,18 +507,20 @@ export class RouterServer {
       return this.selections.resolve(openId, deviceId);
     });
     this.feishuLongConnHandler.onRecoverThreads = async (openId, deviceId, _messageId, menuFence) => {
-      if (this.stopping || this.threadInventoryRequests.size >= 100) {
+      if (this.stopping || !this.canRequestInventory(openId)) {
         await this.feishuLongConnHandler.sendMessage(openId, 'Thread controls are busy. Retry shortly.');
         return true;
       }
       const messageId = randomUUID();
-      const fence = menuFence ?? this.selections.beginIntent(openId, deviceId);
+      const fence = menuFence ?? this.selections.capture(openId, deviceId);
       const timer = setTimeout(() => {
         if (!this.threadInventoryRequests.delete(messageId)) return;
+        this.threadManager.resumeProbes();
         void this.feishuLongConnHandler.sendMessage(openId, 'Could not refresh thread controls. Check the device connection and retry /thread list.');
-      }, 10_000);
+      }, 2000);
       timer.unref?.();
-      this.threadInventoryRequests.set(messageId, { openId, deviceId, fence, timer });
+      this.threadInventoryRequests.set(messageId, { openId, deviceId, fence, timer, route: this.connectionHub.getRegisteredConnection(deviceId) });
+      this.prepareInventoryCatalog(messageId);
       const sent = await this.connectionHub.sendToDevice(deviceId, { type: 'status', messageId, timestamp: Date.now() });
       if (!sent) {
         clearTimeout(timer);
@@ -471,12 +532,12 @@ export class RouterServer {
 
     // Register callback for card button thread switching
     this.feishuLongConnHandler.onCardSwitchThread = async (openId: string, cardId: string, threadId: string) => {
-      const revision = this.selections.reserveIntent(openId);
+      if (typeof threadId !== 'string' || !threadId || threadId.length > 200) throw new Error('Invalid target thread.');
       const source = await this.requireCurrentCardDevice(cardId, openId);
+      const revision = this.selections.reserveIntent(openId);
       const fence = { ...this.selections.intent(openId, source.deviceId, revision), epoch: source.epoch };
       if (!this.selections.isCurrent(fence)) throw new Error('This selection was superseded. Use a fresh thread card.');
-      if (typeof threadId !== 'string' || !threadId || threadId.length > 200) throw new Error('Invalid target thread.');
-      if (this.stopping || this.threadInventoryRequests.size >= 100) throw new Error('Thread controls are busy. Retry shortly.');
+      if (this.stopping || !this.canRequestInventory(openId)) throw new Error('Thread controls are busy. Retry shortly.');
       const messageId = randomUUID();
       return new Promise<string | { notice: string }>((resolve, reject) => {
         const fail = () => {
@@ -485,40 +546,60 @@ export class RouterServer {
         };
         const timer = setTimeout(fail, 2000);
         timer.unref?.();
-        this.threadInventoryRequests.set(messageId, { openId, deviceId: source.deviceId, fence, timer,
+        this.threadInventoryRequests.set(messageId, { openId, deviceId: source.deviceId, fence, timer, route: this.connectionHub.getRegisteredConnection(source.deviceId),
           selection: { cardId, threadId, resolve, reject } });
+        this.prepareInventoryCatalog(messageId);
         void this.connectionHub.sendToDevice(source.deviceId, { type: 'status', messageId, timestamp: Date.now() })
           .then(sent => { if (!sent) fail(); }, fail);
       });
     };
 
-    // Register callback for creating a new thread via card button
-    this.feishuLongConnHandler.onCardNewThread = async (openId: string, cardId: string) => {
-      const revision = this.selections.reserveIntent(openId);
-      const source = await this.requireCurrentCardDevice(cardId, openId);
-      const intent = { ...this.selections.intent(openId, source.deviceId, revision), epoch: source.epoch };
-      console.log(`[RouterServer] Creating new thread for ${openId} via card button`);
-      await this.feishuLongConnHandler.sendCommandFromCardAction(openId, '/thread new', true, source.deviceId, intent);
+    this.feishuLongConnHandler.onCardNewThread = async (owner, card) => {
+      const source = await this.requireCurrentCardDevice(card, owner);
+      const entry = this.store.getCardThread(card);
+      return this.threadManager.newThread(this.store.getBindingLifetime(owner, source.deviceId, 'card')!,
+        () => this.cardOriginCurrent(card, entry));
     };
 
     this.feishuLongConnHandler.onQueueAction = async (openId, action, queueId, threadId, cardMessageId) => {
       return this.feishuLongConnHandler.sendQueueActionFromCardAction(openId, action, queueId, threadId, cardMessageId);
     };
 
+    this.feishuLongConnHandler.onNewThreadCatalog = (owner, device) => this.threadManager.inventory(owner, device);
+    this.feishuLongConnHandler.onBeginSelection = (owner, device) => this.selections.beginIntent(owner, device);
     this.feishuLongConnHandler.onDeviceSwitchIntent = (openId, newDeviceId) => {
       this.selections.beginIntent(openId, newDeviceId);
     };
-    // JsonStore invalidates both devices atomically with the binding switch. Do not
-    // invalidate again in an asynchronous notification: a later switch may have won.
+    // Selection changes preserve original-device card ownership.
 
     this.setupMiddleware();
     this.setupRoutes();
   }
 
+  private prepareInventoryCatalog(id: string): void {
+    const pending = this.threadInventoryRequests.get(id);
+    if (pending?.route) pending.catalog = this.catalogs.begin(pending.openId, pending.deviceId, pending.route,
+      () => !this.stopping && this.connectionHub.isBoundConnectionCurrent(pending.route!, pending.openId,
+        device => this.store.getUserByDeviceId(device)) && this.selections.isOriginCurrent(pending.fence));
+  }
+
+  private canRequestInventory(owner: string): boolean {
+    return this.threadInventoryRequests.size + this.threadManager.activeProbes() < 4
+      && [...this.threadInventoryRequests.values()].filter(p => p.openId === owner).length + this.threadManager.activeProbes(owner) < 2;
+  }
+
   private async registerCardThread(cardId: string, entry: CardThreadAssociation,
     current: () => boolean = () => true): Promise<void> {
+    if ([...this.streamingMessages.values()].some(stream => stream.managementReceipt && stream.feishuMessageId === cardId)) return;
+    this.feishuLongConnHandler.setCardSource(cardId, entry.openId, entry.deviceId);
     await this.store.setCardThread(cardId, entry, () => current()
       && this.selections.isOwnershipCurrent(entry.openId, entry.deviceId, entry.epoch));
+  }
+
+  private cardOriginCurrent(cardId: string, expected: Readonly<CardThreadAssociation> | undefined): boolean {
+    const actual = this.store.getCardThread(cardId);
+    return !!expected && !!actual && ['openId', 'deviceId', 'threadId', 'epoch', 'expiresAt', 'queueId']
+      .every(key => actual[key as keyof CardThreadAssociation] === expected[key as keyof CardThreadAssociation]);
   }
 
   private async resolveCardThread(cardId: string, openId: string): Promise<{ threadId: string; deviceId: string } | undefined> {
@@ -526,7 +607,7 @@ export class RouterServer {
     if (!entry) return undefined;
     if (entry.openId !== openId || !this.selections.isOwnershipCurrent(openId, entry.deviceId, entry.epoch)) return undefined;
     if ((await this.bindingManager.getDeviceBinding(entry.deviceId))?.openId !== openId
-      || this.store.getCardThread(cardId) !== entry
+      || !this.cardOriginCurrent(cardId, entry)
       || !this.selections.isOwnershipCurrent(openId, entry.deviceId, entry.epoch)) return undefined;
     return { threadId: entry.threadId, deviceId: entry.deviceId };
   }
@@ -535,10 +616,9 @@ export class RouterServer {
     const entry = this.store.getCardThread(cardId);
     const source = await this.resolveCardThread(cardId, openId);
     if (!source) throw new Error('This thread card has expired. Run /thread list for a fresh card.');
-    const active = await this.bindingManager.getActiveDevice(openId);
-    if (!active || active.deviceId !== source.deviceId || !entry || this.store.getCardThread(cardId) !== entry
+    if (!entry || !this.cardOriginCurrent(cardId, entry)
       || !this.selections.isOwnershipCurrent(openId, entry.deviceId, entry.epoch)) {
-      throw new Error('This card belongs to a different device. Switch back to that device or use a fresh card.');
+      throw new Error('The original device ownership changed. Reopen /thread.');
     }
     return { ...source, epoch: entry.epoch };
   }
@@ -806,7 +886,7 @@ export class RouterServer {
             return;
           }
 
-          if (message.type === 'status' && this.threadInventoryRequests.has(message.messageId)) {
+          if (message.type === 'status') {
             await this.handleThreadInventoryResponse(message, deviceId, ws);
             return;
           }
@@ -816,14 +896,14 @@ export class RouterServer {
             if (message.type === 'output_transfer_failed') this.outputTransfers.failed(deviceId, message.transferId);
             else if (message.type === 'output_discovery') await this.outputTransfers.discovery(deviceId, message);
             else {
-              const stream = this.streamingMessages.get(message.reference?.messageId);
+              const stream = this.streamingMessages.get(executionKey(deviceId!, message.reference?.messageId));
               if (stream && stream.deviceId === deviceId
-                && this.inlineFileCards.ownerFor(message.reference?.messageId)?.epoch !== this.selections.capture(stream.openId, deviceId).epoch) {
+                && this.inlineFileCards.ownerFor(deviceId!, message.reference?.messageId)?.epoch !== this.selections.capture(stream.openId, deviceId).epoch) {
                 await this.outputTransfers.admitSource({ messageId: message.reference.messageId, deviceId,
                   openId: stream.openId, threadId: stream.threadId,
                   epoch: stream.selectionFence?.epoch ?? this.selections.capture(stream.openId, deviceId).epoch });
               }
-              await this.admitInlineParent(message.reference?.messageId).catch(() => {});
+              await this.admitInlineParent(deviceId!, message.reference?.messageId).catch(() => {});
               await this.outputTransfers.offer(deviceId, message.reference);
             }
             return;
@@ -878,7 +958,7 @@ export class RouterServer {
           const imageDevice = deviceId;
           const imageCurrent = () => !socketClosed && ws.readyState === WebSocket.OPEN
             && !!imageDevice && this.connectionHub.isCurrentConnection(imageDevice, ws);
-          if ([MessageType.RESPONSE, MessageType.NOTIFICATION,
+          if ([MessageType.RESPONSE,
             'task_resume', 'stream', 'stream_context', 'queue_started'].includes(message.type)
             && !await this.authorizeRecipientOutput(message, imageDevice, imageCurrent)) return;
           if ((message.queueStarted?.source !== undefined || message.queueStarted?.bindingEpoch !== undefined)
@@ -891,8 +971,8 @@ export class RouterServer {
           }
           if (imageDevice && message.type === MessageType.RESPONSE) {
             const owner = message.openId || message.data?.openId;
-            const stream = this.streamingMessages.get(message.messageId);
-            const route = this.imageReplies.get(message.messageId);
+            const stream = this.streamingMessages.get(executionKey(deviceId!, message.messageId));
+            const route = this.imageReplies.get(executionKey(deviceId!, message.messageId));
             if ((stream && (stream.openId !== owner || stream.deviceId !== imageDevice))
               || (route && (route.openId !== owner || route.deviceId !== imageDevice))) return;
             if (route) this.images.close(route.reply);
@@ -900,17 +980,17 @@ export class RouterServer {
           }
           if (message.type === 'stream' && message.streamType === 'image') {
             if (!imageDevice) return;
-            const priorImageQueue = this.queueMessageOperations.get(message.messageId);
+            const priorImageQueue = this.queueMessageOperations.get(executionKey(deviceId!, message.messageId));
             const operation = this.handleImage(message.messageId, message.openId, message.image, imageDevice, imageCurrent);
             // Do not retain the parsed payload or raw frame in this async handler.
             delete message.image;
             data = Buffer.alloc(0);
-            if (this.startedQueueMessages.has(message.messageId)
-              && this.imageReplies.get(message.messageId)?.reply.tail === operation) {
+            if (this.startedQueueMessages.has(executionKey(deviceId!, message.messageId))
+              && this.imageReplies.get(executionKey(deviceId!, message.messageId))?.reply.tail === operation) {
               const barrier = priorImageQueue ? priorImageQueue.then(() => operation, () => operation) : operation;
-              this.queueMessageOperations.set(message.messageId, barrier);
+              this.queueMessageOperations.set(executionKey(deviceId!, message.messageId), barrier);
               void barrier.then(() => {
-                if (this.queueMessageOperations.get(message.messageId) === barrier) this.queueMessageOperations.delete(message.messageId);
+                if (this.queueMessageOperations.get(executionKey(deviceId!, message.messageId)) === barrier) this.queueMessageOperations.delete(executionKey(deviceId!, message.messageId));
               });
             }
             await operation;
@@ -924,19 +1004,19 @@ export class RouterServer {
           // Serialize queued output through card creation, asynchronous tool/image
           // updates, and completion. Other threads retain independent streams.
           if (taskRecoveryEnabled && (message.type === 'task_resume' || message.type === MessageType.RESPONSE)) {
-            this.startedQueueMessages.set(message.messageId, Date.now());
+            this.startedQueueMessages.set(executionKey(deviceId!, message.messageId), Date.now());
           }
-          if (this.startedQueueMessages.has(message.messageId)) {
-            const previous = this.queueMessageOperations.get(message.messageId);
+          if (this.startedQueueMessages.has(executionKey(deviceId!, message.messageId))) {
+            const previous = this.queueMessageOperations.get(executionKey(deviceId!, message.messageId));
             const completed = new Promise<void>((resolve) => {
               finishQueueMessage = () => {
                 resolve();
-                if (this.queueMessageOperations.get(message.messageId) === completed) {
-                  this.queueMessageOperations.delete(message.messageId);
+                if (this.queueMessageOperations.get(executionKey(deviceId!, message.messageId)) === completed) {
+                  this.queueMessageOperations.delete(executionKey(deviceId!, message.messageId));
                 }
               };
             });
-            this.queueMessageOperations.set(message.messageId, completed);
+            this.queueMessageOperations.set(executionKey(deviceId!, message.messageId), completed);
             if (previous) await previous;
             if (deviceId && !this.connectionHub.isCurrentConnection(deviceId, ws)) return;
           }
@@ -952,7 +1032,7 @@ export class RouterServer {
               } catch (error) {
                 deliveryEvent('task_resume_failed', { task: taskCorrelation(message.messageId), connectionEpoch, ...safeCardError(error) });
               }
-              if (!success && current()) this.cancelImageReply(message.messageId);
+              if (!success && current()) this.cancelImageReply(executionKey(deviceId!, message.messageId));
               if (current()) {
                 ws.send(JSON.stringify({ type: 'task_resume_ack', messageId: message.messageId,
                   recoveryId: message.taskResume?.recoveryId, state: message.taskResume?.state, success, timestamp: Date.now() }));
@@ -1076,6 +1156,16 @@ export class RouterServer {
                     this.connectionHub.registerConnection(requestedId, ws);
                   }
                   if (!publishAfterConfirm && registrationId && authenticatedOwner) this.connectionHub.setAuthenticatedRoute(requestedId, ws, authenticatedOwner, registrationId);
+                  this.explicitThreadPeers.delete(requestedId);
+                  if (requested?.explicitThreadAdmissionV1 === true) this.explicitThreadPeers.set(requestedId, ws);
+                  if (authenticatedOwner && registrationId) {
+                    const life = this.store.getBindingLifetime(authenticatedOwner, requestedId, 'schedule');
+                    const registeredRoute = this.connectionHub.getRegisteredConnection(requestedId);
+                    if (life && registeredRoute) void this.display.recordHostname(life, message.data.hostname, {
+                      authenticatedOwner, registrationId, current: () => this.connectionHub.isRegisteredConnectionCurrent(registeredRoute)
+                        && this.connectionHub.getAuthenticatedRoute(requestedId)?.registrationId === registrationId,
+                    }).catch(() => {});
+                  }
                   console.log(`Device registered: ${requestedId} (protocol v${clientVersion})`);
                 };
                 if (!publishAfterConfirm) publish();
@@ -1210,10 +1300,10 @@ export class RouterServer {
 
             case MessageType.RESPONSE:
               deliveryEvent('task_result_received', { task: taskCorrelation(message.messageId), connectionEpoch });
-              const scheduledSession = this.streamingMessages.get(message.messageId);
+              const scheduledSession = this.streamingMessages.get(executionKey(deviceId!, message.messageId));
               const completed = deviceId && this.isCompletedTask(message.messageId, deviceId);
               if (message.queueStarted?.source === 'schedule' || scheduledSession?.queueStarted?.source === 'schedule'
-                || (completed && this.completedTasks.get(message.messageId)?.scheduleRoute)) {
+                || (completed && this.completedTasks.get(executionKey(deviceId!, message.messageId))?.scheduleRoute)) {
                 if (!deviceId || message.queueStarted?.source !== 'schedule' || typeof message.success !== 'boolean'
                   || message.queueConfirmation || message.data?.queueConfirmation
                   || message.skippedBeforeAdmission !== undefined && (message.skippedBeforeAdmission !== true
@@ -1224,9 +1314,9 @@ export class RouterServer {
                 const owned = this.scheduleOwnerCheck(openId, deviceId, epoch, imageCurrent, !!queueStarted.bindingEpoch);
                 if (!await owned()) break;
                 if (completed) {
-                  if (this.completedTasks.get(messageId)?.scheduleRoute !== route) break;
+                  if (this.completedTasks.get(executionKey(deviceId!, messageId))?.scheduleRoute !== route) break;
                 } else {
-                  if (!scheduledSession || this.streamingMessages.get(messageId) !== scheduledSession
+                  if (!scheduledSession || this.streamingMessages.get(executionKey(deviceId!, messageId)) !== scheduledSession
                     || scheduledSession.deviceId !== deviceId || scheduledSession.openId !== openId
                     || scheduledSession.threadId !== threadId || scheduledSession.cwd !== cwd
                     || scheduledSession.queueStarted?.source !== 'schedule'
@@ -1234,7 +1324,7 @@ export class RouterServer {
                     || scheduledSession.queueStarted.bindingEpoch !== queueStarted.bindingEpoch
                     || (!queueStarted.bindingEpoch && scheduledSession.selectionFence?.epoch !== epoch)
                     || scheduledSession.queueStarted.backend !== queueStarted.backend) break;
-                  const delivered = await this.finalizeStreamingMessage(messageId, message.success, message.output,
+                  const delivered = await this.finalizeStreamingMessage(deviceId!, messageId, message.success, message.output,
                     message.error, undefined, cwd, undefined, undefined, undefined, undefined, owned,
                     message.skippedBeforeAdmission === true);
                   if (!delivered || !await owned()) break;
@@ -1253,9 +1343,9 @@ export class RouterServer {
               const responseOpenId = message.openId || message.data?.openId;
               const responseMessageId = message.messageId;
               const sessionAbbr = message.sessionAbbr || message.data?.sessionAbbr;
-              const cwd = message.cwd || message.data?.cwd || this.streamingMessages.get(message.messageId)?.queueStarted?.cwd
-                || this.streamingMessages.get(message.messageId)?.recoveryCwd
-                || this.streamingMessages.get(message.messageId)?.cwd;
+              const cwd = message.cwd || message.data?.cwd || this.streamingMessages.get(executionKey(deviceId!, message.messageId))?.queueStarted?.cwd
+                || this.streamingMessages.get(executionKey(deviceId!, message.messageId))?.recoveryCwd
+                || this.streamingMessages.get(executionKey(deviceId!, message.messageId))?.cwd;
               const responseThreads: ThreadSummary[] | undefined = message.threads || message.data?.threads;
               const queueConfirmation: QueueConfirmationInfo | undefined = message.queueConfirmation || message.data?.queueConfirmation;
               const responseThreadId = message.threadId || message.data?.threadId || queueConfirmation?.threadId;
@@ -1269,7 +1359,9 @@ export class RouterServer {
               const settingsMenu = (candidateSettingsMenu?.kind === 'delegation' && !delegationCardsEnabled)
                 || (candidateSettingsMenu?.kind === 'directory' && !directoryCardsEnabled) ? undefined : candidateSettingsMenu;
 
-              const responseSession = responseMessageId ? this.streamingMessages.get(responseMessageId) : undefined;
+              const responseSession = responseMessageId ? this.streamingMessages.get(executionKey(deviceId!, responseMessageId)) : undefined;
+              if (responseSession?.threadId && responseThreadId && responseSession.threadId !== responseThreadId
+                && !responseSession.managementReceipt) break;
               if (queueConfirmation && (!responseSession || queueConfirmation.threadId !== responseThreadId
                 || (responseSession.threadId && responseSession.threadId !== responseThreadId))) break;
               const requestedMenu = message.scheduleMenu ?? message.data?.scheduleMenu;
@@ -1284,11 +1376,14 @@ export class RouterServer {
                 : undefined;
               let selectionWarning: string | undefined;
               if (responseSession) {
-                if (responseThreadId) {
+                const newThreadVerified = !responseSession.pendingNewThread || responseSuccess === true
+                  && isCompleteThreadCatalog(responseThreads) && responseThreads.some(thread => thread.id === responseThreadId)
+                  && !responseSession.newThreadKnownIds?.includes(responseThreadId);
+                if (responseThreadId && newThreadVerified) {
                   if (responseSession.threadId !== responseThreadId) {
                     responseSession.threadId = responseThreadId;
-                    if (responseSession.feishuMessageId) await this.registerCardThread(responseSession.feishuMessageId, { threadId: responseThreadId, deviceId: responseSession.deviceId, openId: responseSession.openId, epoch: responseSession.selectionFence?.epoch ?? this.selections.capture(responseSession.openId, responseSession.deviceId).epoch, expiresAt: Date.now() + this.CARD_THREAD_MAP_TTL_MS },
-                      () => this.streamingMessages.get(responseMessageId) === responseSession && imageCurrent());
+                    if (responseSession.feishuMessageId && !responseSession.managementReceipt) await this.registerCardThread(responseSession.feishuMessageId, { threadId: responseThreadId, deviceId: responseSession.deviceId, openId: responseSession.openId, epoch: responseSession.selectionFence?.epoch ?? this.selections.capture(responseSession.openId, responseSession.deviceId).epoch, expiresAt: Date.now() + this.CARD_THREAD_MAP_TTL_MS },
+                      () => this.streamingMessages.get(executionKey(deviceId!, responseMessageId)) === responseSession && imageCurrent());
                   }
                   if (responseThreads) {
                     const match = responseThreads.find(t => t.id === responseThreadId);
@@ -1298,17 +1393,24 @@ export class RouterServer {
                 if (responseThreads) responseSession.threads = responseThreads;
 
                 if (responseSuccess === true && responseSession.pendingNewThread && responseSession.newThreadIntent) {
-                  const newThread = responseThreadId && isCompleteThreadCatalog(responseThreads)
+                  const newThread = newThreadVerified && responseThreadId && isCompleteThreadCatalog(responseThreads)
                     ? responseThreads.find(t => t.id === responseThreadId)
                     : undefined;
                   if (newThread) {
                     try {
-                      await this.selections.completeNew(responseSession.newThreadIntent, newThread.id, imageCurrent);
+                      const selected = await this.selections.completeNew(responseSession.newThreadIntent, newThread.id, imageCurrent);
+                      if (selected === 'stale') {
+                        selectionWarning = 'Thread created, but a newer selection or changed connection superseded its selection. Reply to the new thread card or select it explicitly.';
+                      } else {
+                        selectionWarning = `Thread created and selection saved: ${newThread.name}. Confirmed at ${new Date().toISOString()}.`;
+                        const lifetime = this.store.getBindingLifetime(responseSession.openId, responseSession.deviceId, 'schedule');
+                        if (lifetime) await this.display.recordRecent(lifetime, newThread.id).catch(() => {});
+                      }
                     } catch {
                       selectionWarning = 'Thread created, but its selection was not saved. Reply to the new thread card or select it explicitly.';
                     }
                   } else {
-                    selectionWarning = 'Thread created, but its selection could not be confirmed. Reply to the new thread card or select it explicitly.';
+                    selectionWarning = 'Thread created, but its selection could not be confirmed. Use /thread to verify and select it explicitly.';
                   }
                 }
                 if (responseThreads && responseSession.selectionFence) {
@@ -1324,17 +1426,17 @@ export class RouterServer {
               }
               const hints = this.attachmentHintStatus.has(deviceId!) && parseAttachmentHints(message.attachmentHints);
               if (hints && responseSession?.deviceId === deviceId && responseThreadId === responseSession.threadId) {
-                await this.admitInlineParent(responseMessageId).catch(() => {});
+                await this.admitInlineParent(deviceId!, responseMessageId).catch(() => {});
                 await this.inlineFileCards.hints(deviceId!, { ...hints, messageId: responseMessageId, threadId: responseThreadId }, this.attachmentHintStatus.get(deviceId!)!).catch(() => {});
               }
               if (responseMessageId && responseOpenId) {
                 if (requestedMenu && (!menuOwned || !await menuOwned()
-                  || this.streamingMessages.get(responseMessageId) !== responseSession)) break;
+                  || this.streamingMessages.get(executionKey(deviceId!, responseMessageId)) !== responseSession)) break;
                 // Check if this was a streaming message (stream chunks were sent)
                 if (responseSession) {
-                  if (this.streamingMessages.get(responseMessageId) !== responseSession) break;
+                  if (this.streamingMessages.get(executionKey(deviceId!, responseMessageId)) !== responseSession) break;
                   const delivered = await this.finalizeStreamingMessage(
-                    responseMessageId,
+                    deviceId!, responseMessageId,
                     message.success ?? message.data?.success,
                     message.output || message.data?.output,
                     message.error || message.data?.error,
@@ -1357,20 +1459,20 @@ export class RouterServer {
                   if (success) {
                     const delivered = await this.feishuLongConnHandler.sendMessage(
                       responseOpenId,
-                      output || '✅ Command completed successfully'
+                      `Device: ${this.deviceLabel(responseOpenId, deviceId!)}${responseThreadId ? ` / ${responseThreadId}` : ''}\n\n${output || '✅ Command completed successfully'}`
                     );
                     if (delivered === false) throw new Error('Failed to deliver task result');
                   } else {
                     const delivered = await this.feishuLongConnHandler.sendMessage(
                       responseOpenId,
-                      `❌ Command failed:\n${errorMsg || 'Unknown error'}`
+                      `Device: ${this.deviceLabel(responseOpenId, deviceId!)}${responseThreadId ? ` / ${responseThreadId}` : ''}\n\n❌ Command failed:\n${errorMsg || 'Unknown error'}`
                     );
                     if (delivered === false) throw new Error('Failed to deliver task result');
                   }
                 }
               }
               if (selectionWarning) {
-                await this.feishuLongConnHandler.sendMessage(responseOpenId, selectionWarning);
+                await this.feishuLongConnHandler.sendMessage(responseOpenId, `${this.deviceLabel(responseOpenId, deviceId!)}: ${selectionWarning}`);
               }
               if (taskRecoveryEnabled && deviceId && this.connectionHub.isCurrentConnection(deviceId, ws)
                 && responseOpenId && responseMessageId && !queueConfirmation
@@ -1395,12 +1497,12 @@ export class RouterServer {
                 switch (streamType) {
                   case 'activity':
                     if (activityProgressEnabled && this.matchesActivityStream(message, deviceId)) {
-                      await this.handleActivityProgress(message);
+                      await this.handleActivityProgress(deviceId!, message);
                     }
                     break;
                   case 'text': {
-                    const update = this.handleTextChunk(message.messageId, message.openId, message.chunk || '');
-                    if (this.startedQueueMessages.has(message.messageId)) {
+                    const update = this.handleTextChunk(deviceId!, message.messageId, message.openId, message.chunk || '');
+                    if (this.startedQueueMessages.has(executionKey(deviceId!, message.messageId))) {
                       // Text is accumulated synchronously. Let subsequent deltas
                       // coalesce while the card patch runs; finalization still
                       // waits for updateInFlight before rendering the result.
@@ -1412,53 +1514,44 @@ export class RouterServer {
                   }
                   case 'tool_use':
                     if (message.toolUse) {
-                      await this.handleToolUse(message.messageId, message.openId, message.toolUse);
+                      await this.handleToolUse(deviceId!, message.messageId, message.openId, message.toolUse);
                     }
                     break;
                   case 'tool_result':
                     if (message.toolResult) {
-                      await this.handleToolResult(message.messageId, message.openId, message.toolResult);
+                      await this.handleToolResult(deviceId!, message.messageId, message.openId, message.toolResult);
                     }
                     break;
                   case 'delegation_progress':
                     if (delegationProgressEnabled && message.delegationProgress) {
                       if (activityProgressEnabled && !this.matchesActivityStream(message, deviceId)) break;
-                      await this.handleDelegationProgress(message.messageId, message.openId, message.delegationProgress,
+                      await this.handleDelegationProgress(deviceId!, message.messageId, message.openId, message.delegationProgress,
                         delegationProgressTextEnabled, workerContextResetEnabled ? deviceId ?? undefined : undefined,
                         activityProgressEnabled);
                     }
                     break;
                   case 'redacted_thinking':
-                    await this.handleRedactedThinking(message.messageId, message.openId);
+                    await this.handleRedactedThinking(deviceId!, message.messageId, message.openId);
                     break;
                   case 'plan_mode':
                     if (message.planContent !== undefined) {
-                      await this.handlePlanMode(message.messageId, message.openId, message.planContent);
+                      await this.handlePlanMode(deviceId!, message.messageId, message.openId, message.planContent);
                     }
                     break;
                 }
               }
               break;
 
-            case MessageType.NOTIFICATION:
-              // Handle notification from device - only forward actionable notifications
-              // that require user intervention (authorization, input required)
-              if (message.openId && message.title && message.message) {
-                const actionablePrefixes = ['🔒', '⌨️']; // Authorization Required, Waiting for Input
-                const isActionable = actionablePrefixes.some(prefix => message.title.startsWith(prefix));
-
-                if (isActionable) {
-                  console.log(`[RouterServer] Forwarding actionable notification to ${message.openId}: ${message.title}`);
-                  await this.feishuLongConnHandler.sendMessage(
-                    message.openId,
-                    `**${message.title}**\n\n${message.message}`
-                  );
-                } else {
-                  // Log non-actionable notifications but don't forward to user
-                  console.log(`[RouterServer] Ignoring notification (non-actionable): ${message.title}`);
-                }
-              }
+            case MessageType.NOTIFICATION: {
+              const owner = deviceId && await this.bindingManager.getDeviceBinding(deviceId);
+              if (!owner || !deviceId || !this.connectionHub.isCurrentConnection(deviceId, ws)
+                || message.openId !== undefined && message.openId !== owner.openId || typeof message.title !== 'string' || typeof message.message !== 'string') break;
+              if (!['🔒', '⌨️'].some(prefix => message.title.startsWith(prefix))) break;
+              if ((await this.bindingManager.getDeviceBinding(deviceId))?.openId !== owner.openId || !this.connectionHub.isCurrentConnection(deviceId, ws)) break;
+              await this.feishuLongConnHandler.sendMessage(owner.openId,
+                `${this.deviceLabel(owner.openId, deviceId)}: ${message.title}\n\n${message.message}`);
               break;
+            }
 
             default:
               console.log('Unknown message type:', message.type);
@@ -1487,6 +1580,8 @@ export class RouterServer {
         if (challengeTimer) clearTimeout(challengeTimer);
         if (heartbeatTimeout) clearTimeout(heartbeatTimeout);
         if (deviceId && this.connectionHub.unregisterConnection(deviceId, ws)) {
+          this.threadManager.disconnect(deviceId);
+          this.explicitThreadPeers.delete(deviceId);
           this.fileTransfers.disconnect(deviceId);
           this.outputTransfers.disconnect(deviceId); this.outputSessions.delete(deviceId); this.attachmentHintStatus.delete(deviceId); this.pendingOutputDevices.delete(deviceId); this.readyOutputSessions.delete(deviceId);
           // Clean up any streaming sessions for this device
@@ -1526,6 +1621,9 @@ export class RouterServer {
    * Start the server
    */
   async start(): Promise<void> {
+    await this.display.initialize();
+    await this.display.allocateBindings();
+    await this.catalogs.initialize();
     await this.fileTransfers.initialize();
     if (this.fileTransfers.enabled) {
       try { await this.outputTransfers.initialize(); this.outputsAvailable = true; }
@@ -1576,16 +1674,16 @@ export class RouterServer {
     const openId = message.openId || message.data?.openId;
     if (!deviceId || typeof openId !== 'string' || !openId || !isCurrent()) return false;
     const messageId = typeof message.messageId === 'string' && message.messageId ? message.messageId : undefined;
-    const originalStream = messageId ? this.streamingMessages.get(messageId) : undefined;
-    const originalRoute = messageId ? this.imageReplies.get(messageId) : undefined;
+    const originalStream = messageId ? this.streamingMessages.get(executionKey(deviceId, messageId)) : undefined;
+    const originalRoute = messageId ? this.imageReplies.get(executionKey(deviceId, messageId)) : undefined;
     const binding = await this.bindingManager.getDeviceBinding(deviceId);
     // Registration alone is insufficient: a legacy device can bind or change
     // owners after connecting, and a replacement socket may win during lookup.
     if (!isCurrent() || binding?.openId !== openId) return false;
     if (messageId) {
-      if (originalStream && this.streamingMessages.get(messageId) !== originalStream) return false;
-      if (originalRoute && this.imageReplies.get(messageId) !== originalRoute) return false;
-      const stream = this.streamingMessages.get(messageId);
+      if (originalStream && this.streamingMessages.get(executionKey(deviceId, messageId)) !== originalStream) return false;
+      if (originalRoute && this.imageReplies.get(executionKey(deviceId, messageId)) !== originalRoute) return false;
+      const stream = this.streamingMessages.get(executionKey(deviceId, messageId));
       if (stream && (stream.deviceId !== deviceId || stream.openId !== openId)) return false;
       if (stream?.selectionFence && !this.selections.isOwnershipCurrent(openId, deviceId, stream.selectionFence.epoch)) return false;
       if (stream && !stream.feishuMessageId && !stream.pendingNewThread) {
@@ -1593,7 +1691,7 @@ export class RouterServer {
         if (stream.threadId && threadId && stream.threadId !== threadId) return false;
         if (!stream.threadId && message.type === 'stream' && typeof threadId === 'string' && threadId) stream.threadId = threadId;
       }
-      const route = this.imageReplies.get(messageId);
+      const route = this.imageReplies.get(executionKey(deviceId, messageId));
       if (route && (route.deviceId !== deviceId || route.openId !== openId)) return false;
       if (stream) stream.currentConnection = isCurrent;
     }
@@ -1602,9 +1700,9 @@ export class RouterServer {
 
   private async canDispatchStreamOutput(messageId: string, stream: StreamingMessageState): Promise<boolean> {
     const current = stream.currentConnection;
-    if (this.streamingMessages.get(messageId) !== stream || (current && !current())) return false;
+    if (this.streamingMessages.get(executionKey(stream.deviceId, messageId)) !== stream || (current && !current())) return false;
     const binding = await this.bindingManager.getDeviceBinding(stream.deviceId);
-    return this.streamingMessages.get(messageId) === stream && binding?.openId === stream.openId
+    return this.streamingMessages.get(executionKey(stream.deviceId, messageId)) === stream && binding?.openId === stream.openId
       && (!stream.selectionFence || this.selections.isOwnershipCurrent(stream.openId, stream.deviceId, stream.selectionFence.epoch))
       && (!current || current());
   }
@@ -1621,6 +1719,7 @@ export class RouterServer {
       return;
     }
     this.threadInventoryRequests.delete(id);
+    this.threadManager.resumeProbes();
     pending.selection?.reject(error);
   }
 
@@ -1637,12 +1736,15 @@ export class RouterServer {
   }
 
   private async handleThreadInventoryResponse(message: any, deviceId: string | null, ws: WebSocket): Promise<void> {
+    if (deviceId && await this.threadManager.response(deviceId, ws, message)) return;
     const pending = this.threadInventoryRequests.get(message.messageId);
     if (!pending || pending.processing || deviceId !== pending.deviceId
       || !this.connectionHub.isCurrentConnection(pending.deviceId, ws)) return;
     pending.processing = true;
     const current = () => !this.stopping && this.threadInventoryRequests.get(message.messageId) === pending
-      && this.connectionHub.isCurrentConnection(pending.deviceId, ws) && this.selections.isCurrent(pending.fence);
+      && this.connectionHub.isCurrentConnection(pending.deviceId, ws)
+      && (!pending.route || this.connectionHub.isRegisteredConnectionCurrent(pending.route))
+      && (pending.selection ? this.selections.isCurrent(pending.fence) : this.selections.isOriginCurrent(pending.fence));
     try {
       if (pending.selection) {
         const { selection } = pending;
@@ -1658,18 +1760,24 @@ export class RouterServer {
             throw new Error('This thread no longer exists. Run /thread list for a fresh card.');
           }
           const selected = await this.selections.select(pending.openId, pending.deviceId, target.id, target.name, pending.fence,
-            () => current() && !!entry && this.store.getCardThread(selection.cardId) === entry,
+            () => current() && !!entry && this.cardOriginCurrent(selection.cardId, entry),
             () => { selection.commitAdmitted = true; });
+          clearTimeout(pending.timer);
           // A stale post-write guard cannot undo a committed snapshot. Report the
           // historical save without claiming it is still the user's active choice.
           if (selection.commitAdmitted) {
-            const notice = `Thread preference was saved: ${target.name}. Check /thread list before sending work if the connection or selection changed.`;
+            const notice = `Thread preference was saved: ${this.deviceLabel(pending.openId, pending.deviceId)} / ${target.name} at ${new Date().toISOString()}. Check /thread list before sending work if the connection or selection changed.`;
             if (selection.acknowledgedPending) await this.sendSelectionOutcome(pending.openId, notice);
             else if (selected !== 'selected' || !current()) selection.resolve({ notice });
-            else selection.resolve(target.name);
+            else {
+              await this.feishuLongConnHandler.refreshThreadSwitchButtons(selection.cardId, pending.deviceId, target.id).catch(() => {});
+              const life = this.store.getBindingLifetime(pending.openId, pending.deviceId, 'schedule');
+              if (life) await this.display.recordRecent(life, target.id).catch(() => {});
+              selection.resolve(`${this.deviceLabel(pending.openId, pending.deviceId)} / ${target.name}. Confirmed at ${new Date().toISOString()}`);
+            }
           } else {
             if (selected !== 'selected') throw new Error('This selection was superseded or the device changed.');
-            selection.resolve(target.name);
+            selection.resolve(`${this.deviceLabel(pending.openId, pending.deviceId)} / ${target.name}. Confirmed at ${new Date().toISOString()}`);
           }
         } catch (error) {
           if (selection.acknowledgedPending) await this.sendSelectionOutcome(pending.openId,
@@ -1691,7 +1799,7 @@ export class RouterServer {
         const reconciled = await this.selections.observeCatalog(pending.openId, pending.deviceId, pending.fence, threads, current);
         if (reconciled === 'stale' || reconciled === 'failed' || !current()) return;
         const cardId = await this.feishuLongConnHandler.sendStreamingStart(pending.openId,
-          '🗂️ Thread controls refreshed. Choose a thread for future top-level messages.');
+          '🗂️ Thread controls refreshed. Choose a thread for future top-level messages.', undefined, undefined, undefined, undefined, pending.deviceId);
         if (!cardId || !current()) return;
         const finalized = await this.feishuLongConnHandler.finalizeStreamingMessage(cardId, [], undefined,
           pending.openId, undefined, 'Thread selection', threads, defaultThread.id, undefined, undefined, true,
@@ -1708,22 +1816,24 @@ export class RouterServer {
         if (current()) await this.feishuLongConnHandler.sendMessage(pending.openId, 'Could not create thread controls. Retry /thread list.');
       }
     } finally {
+      if (pending.catalog) await this.catalogs.accept(pending.catalog, message.status?.threads).catch(() => false);
       clearTimeout(pending.timer);
       if (this.threadInventoryRequests.get(message.messageId) === pending) this.threadInventoryRequests.delete(message.messageId);
+      this.threadManager.resumeProbes();
     }
   }
 
   private matchesActivityStream(message: any, deviceId: string | null): boolean {
     if (!deviceId || typeof message.messageId !== 'string' || typeof message.openId !== 'string'
       || typeof message.threadId !== 'string' || !message.threadId) return false;
-    const stream = this.streamingMessages.get(message.messageId);
+    const stream = this.streamingMessages.get(executionKey(deviceId, message.messageId));
     return !!stream && !stream.finalizing && stream.deviceId === deviceId
       && stream.openId === message.openId && stream.threadId === message.threadId;
   }
 
-  private async handleActivityProgress(message: any): Promise<void> {
+  private async handleActivityProgress(deviceId: string, message: any): Promise<void> {
     const activity = parseActivityProgress(message.activity);
-    const stream = this.streamingMessages.get(message.messageId);
+    const stream = this.streamingMessages.get(executionKey(deviceId, message.messageId));
     if (!activity || !stream || stream.finalizing) return;
     if (stream.activity?.source === activity.source && stream.activity.text === activity.text) return;
     stream.activity = activity;
@@ -1738,17 +1848,17 @@ export class RouterServer {
       || typeof threadId !== 'string' || !threadId || threadId.length > 200
       || typeof threadName !== 'string' || !threadName.trim() || threadName.length > 100
       || typeof cwd !== 'string' || cwd.length > 4096) return;
-    const stream = this.streamingMessages.get(messageId);
-    if (!stream || stream.finalizing || stream.deviceId !== deviceId || stream.openId !== openId
+    const stream = this.streamingMessages.get(executionKey(deviceId, messageId));
+    if (!stream || stream.finalizing || stream.pendingNewThread || stream.deviceId !== deviceId || stream.openId !== openId
       || (stream.threadId && stream.threadId !== threadId)) return;
     if (stream.threadId === threadId && stream.threadName === threadName && stream.cwd === cwd) return;
     stream.threadId = threadId;
     stream.threadName = threadName;
     stream.cwd = cwd;
-    if (stream.feishuMessageId) {
+    if (stream.feishuMessageId && !stream.managementReceipt) {
       await this.registerCardThread(stream.feishuMessageId, {
         threadId, deviceId, openId: stream.openId, epoch: stream.selectionFence?.epoch ?? this.selections.capture(stream.openId, deviceId).epoch, expiresAt: Date.now() + this.CARD_THREAD_MAP_TTL_MS,
-      }, () => this.streamingMessages.get(messageId) === stream);
+      }, () => this.streamingMessages.get(executionKey(deviceId, messageId)) === stream);
       await this.updateStreamingText(messageId, openId, stream);
     }
   }
@@ -1756,9 +1866,9 @@ export class RouterServer {
   /**
    * Handle text streaming chunk
    */
-  private async handleTextChunk(messageId: string, openId: string, chunk: string): Promise<void> {
+  private async handleTextChunk(deviceId: string, messageId: string, openId: string, chunk: string): Promise<void> {
     console.log(`[RouterServer] Received text chunk for ${messageId}, chunk length: ${chunk.length}`);
-    const streamData = this.streamingMessages.get(messageId);
+    const streamData = this.streamingMessages.get(executionKey(deviceId, messageId));
 
     // If no streaming session exists, ignore the chunk
     if (!streamData) {
@@ -1773,7 +1883,7 @@ export class RouterServer {
 
     // Determine if we should update the card now
     const now = Date.now();
-    const lastUpdate = this.lastStreamUpdateTime.get(messageId) || 0;
+    const lastUpdate = this.lastStreamUpdateTime.get(executionKey(deviceId, messageId)) || 0;
     const timeSinceLastUpdate = now - lastUpdate;
     const contentLength = streamData.currentTextContent.length;
     const pendingLength = contentLength - streamData.lastRenderedTextLength;
@@ -1826,7 +1936,7 @@ export class RouterServer {
   ): Promise<void> {
     do {
       streamData.updatePending = false;
-      if (streamData.finalizing || this.streamingMessages.get(messageId) !== streamData || !streamData.feishuMessageId) {
+      if (streamData.finalizing || this.streamingMessages.get(executionKey(streamData.deviceId, messageId)) !== streamData || !streamData.feishuMessageId) {
         return;
       }
 
@@ -1839,7 +1949,7 @@ export class RouterServer {
       // A metadata-only patch must not delay the first actual text token.
       if (elements.length > 0) streamData.hasUpdated = true;
       else elements.push(createMarkdownElement('🤔 Processing...'));
-      this.lastStreamUpdateTime.set(messageId, Date.now());
+      this.lastStreamUpdateTime.set(executionKey(streamData.deviceId, messageId), Date.now());
       await this.feishuLongConnHandler.updateStreamingMessage(
         streamData.feishuMessageId,
         elements,
@@ -1854,9 +1964,9 @@ export class RouterServer {
   /**
    * Handle tool use event
    */
-  private async handleToolUse(messageId: string, openId: string, toolUse: ToolUseInfo): Promise<void> {
+  private async handleToolUse(deviceId: string, messageId: string, openId: string, toolUse: ToolUseInfo): Promise<void> {
     console.log(`[RouterServer] Received tool_use for ${messageId}: ${toolUse.name}`);
-    const streamData = this.streamingMessages.get(messageId);
+    const streamData = this.streamingMessages.get(executionKey(deviceId, messageId));
 
     if (!streamData || streamData.finalizing) {
       console.log(`[RouterServer] No streaming session found for ${messageId}`);
@@ -1902,9 +2012,9 @@ export class RouterServer {
   /**
    * Handle tool result event
    */
-  private async handleToolResult(messageId: string, openId: string, toolResult: ToolResultInfo): Promise<void> {
+  private async handleToolResult(deviceId: string, messageId: string, openId: string, toolResult: ToolResultInfo): Promise<void> {
     console.log(`[RouterServer] Received tool_result for ${messageId}: ${toolResult.tool_use_id}`);
-    const streamData = this.streamingMessages.get(messageId);
+    const streamData = this.streamingMessages.get(executionKey(deviceId, messageId));
 
     if (!streamData || streamData.finalizing) {
       console.log(`[RouterServer] No streaming session found for ${messageId}`);
@@ -2045,7 +2155,7 @@ export class RouterServer {
     streamData: StreamingMessageState,
     state: DelegationProgressState,
   ): boolean {
-    return this.streamingMessages.get(messageId) === streamData
+    return this.streamingMessages.get(executionKey(streamData.deviceId, messageId)) === streamData
       && !streamData.finalizing
       && !!streamData.feishuMessageId
       && !state.terminal
@@ -2087,14 +2197,14 @@ export class RouterServer {
   }
 
   /** Update one bounded, nested worker panel rather than flattening child tool cards. */
-  private async handleDelegationProgress(messageId: string, openId: string, value: unknown, allowText = false,
+  private async handleDelegationProgress(deviceId: string, messageId: string, openId: string, value: unknown, allowText = false,
     contextDeviceId?: string, allowActivity = false): Promise<void> {
     const progress = this.normalizeDelegationProgress(value, allowText, allowActivity);
     if (!progress) {
       console.log(`[RouterServer] Ignoring malformed delegation progress for ${messageId}`);
       return;
     }
-    const streamData = this.streamingMessages.get(messageId);
+    const streamData = this.streamingMessages.get(executionKey(deviceId, messageId));
     if (!streamData || streamData.finalizing) return;
 
     let state = streamData.delegationProgress.get(progress.taskId);
@@ -2225,10 +2335,10 @@ export class RouterServer {
    * Handle redacted thinking event
    * This occurs when AI reasoning is filtered by safety systems (Claude 3.7 Sonnet, Gemini)
    */
-  private async handleRedactedThinking(messageId: string, openId: string): Promise<void> {
+  private async handleRedactedThinking(deviceId: string, messageId: string, openId: string): Promise<void> {
     console.log(`[RouterServer] Received redacted_thinking for ${messageId}`);
 
-    const streamData = this.streamingMessages.get(messageId);
+    const streamData = this.streamingMessages.get(executionKey(deviceId, messageId));
     if (!streamData || streamData.finalizing) {
       console.log(`[RouterServer] No streaming session found for ${messageId}`);
       return;
@@ -2266,10 +2376,10 @@ export class RouterServer {
    * Fired when Claude completes its plan between EnterPlanMode and ExitPlanMode.
    * Execution is auto-approved; this handler renders the plan for user visibility.
    */
-  private async handlePlanMode(messageId: string, openId: string, planContent: string): Promise<void> {
+  private async handlePlanMode(deviceId: string, messageId: string, openId: string, planContent: string): Promise<void> {
     console.log(`[RouterServer] Received plan_mode for ${messageId}, plan length=${planContent.length}`);
 
-    const streamData = this.streamingMessages.get(messageId);
+    const streamData = this.streamingMessages.get(executionKey(deviceId, messageId));
     if (!streamData || streamData.finalizing) {
       console.log(`[RouterServer] No streaming session found for ${messageId}`);
       return;
@@ -2305,17 +2415,17 @@ export class RouterServer {
     stream.imageDrainDeadline ??= deadline;
   }
 
-  private cancelImageReply(messageId: string): void {
-    const route = this.imageReplies.get(messageId);
+  private cancelImageReply(key: string): void {
+    const route = this.imageReplies.get(key);
     if (route) {
-      const stream = this.streamingMessages.get(messageId);
+      const stream = this.streamingMessages.get(key);
       if (stream && stream === route.stream) {
         stream.imageAttempts = route.reply.attempts;
         stream.imageHashes = route.reply.hashes;
       }
       this.images.cancel(route.reply);
     }
-    this.imageReplies.delete(messageId);
+    this.imageReplies.delete(key);
   }
 
   private cancelDeviceImages(deviceId: string): void {
@@ -2327,10 +2437,10 @@ export class RouterServer {
     if (typeof messageId !== 'string' || !messageId || messageId.length > 200
       || typeof openId !== 'string' || !openId || openId.length > 200
       || (threadId !== undefined && (typeof threadId !== 'string' || threadId.length > 200))) return;
-    const stream = this.streamingMessages.get(messageId);
+    const stream = this.streamingMessages.get(executionKey(deviceId, messageId));
     if (stream && (stream.openId !== openId || stream.deviceId !== deviceId
       || (stream.threadId && threadId && stream.threadId !== threadId))) return;
-    const existing = this.imageReplies.get(messageId);
+    const existing = this.imageReplies.get(executionKey(deviceId, messageId));
     if (existing) {
       if (existing.openId !== openId || existing.deviceId !== deviceId
         || (existing.threadId && threadId && existing.threadId !== threadId)) return;
@@ -2343,12 +2453,12 @@ export class RouterServer {
     reply.hashes = stream?.imageHashes ?? new Set();
     const route = { reply, openId, deviceId, threadId, current,
       stream: pendingCard ? undefined : stream, createdAt: Date.now() };
-    this.imageReplies.set(messageId, route);
+    this.imageReplies.set(executionKey(deviceId, messageId), route);
     return route;
   }
 
   private noteImageFailure(messageId: string, stream: StreamingMessageState): void {
-    if (stream.imageFailureHinted || stream.finalizing || this.streamingMessages.get(messageId) !== stream) return;
+    if (stream.imageFailureHinted || stream.finalizing || this.streamingMessages.get(executionKey(stream.deviceId, messageId)) !== stream) return;
     stream.imageFailureHinted = true;
     stream.elements.push(createMarkdownElement('⚠️ Generated image could not be uploaded to Feishu.'));
     void this.refreshStreamCard(messageId, stream);
@@ -2363,10 +2473,10 @@ export class RouterServer {
     connectionCurrent: () => boolean): Promise<void> {
     const route = this.prepareImageReply(messageId, openId, deviceId, connectionCurrent);
     if (!route || !route.current()) return Promise.resolve();
-    const previous = this.queueMessageOperations.get(messageId);
+    const previous = this.queueMessageOperations.get(executionKey(deviceId, messageId));
     const current = () => {
-      const stream = this.streamingMessages.get(messageId);
-      return this.imageReplies.get(messageId) === route && route.current() && !!stream
+      const stream = this.streamingMessages.get(executionKey(deviceId, messageId));
+      return this.imageReplies.get(executionKey(deviceId, messageId)) === route && route.current() && !!stream
         && stream === route.stream && !stream.finalizing && stream.openId === route.openId
         && stream.deviceId === route.deviceId;
     };
@@ -2394,9 +2504,9 @@ export class RouterServer {
   }
 
   /** Bind pre-card admissions only to the card produced by their original route. */
-  private bindImageStream(messageId: string): void {
-    const route = this.imageReplies.get(messageId);
-    const stream = this.streamingMessages.get(messageId);
+  private bindImageStream(deviceId: string, messageId: string): void {
+    const route = this.imageReplies.get(executionKey(deviceId, messageId));
+    const stream = this.streamingMessages.get(executionKey(deviceId, messageId));
     if (!route || !stream || !route.current() || stream.deviceId !== route.deviceId || stream.openId !== route.openId) return;
     route.stream = stream;
     if (route.reply.closed) this.closeImageIntake(stream, route.reply.deadline);
@@ -2404,7 +2514,7 @@ export class RouterServer {
   }
 
   private rememberCompletedTask(messageId: string, deviceId: string, scheduleRoute?: string): void {
-    this.completedTasks.set(messageId, { deviceId, completedAt: Date.now(), scheduleRoute });
+    this.completedTasks.set(executionKey(deviceId, messageId), { deviceId, completedAt: Date.now(), scheduleRoute });
     for (const [id, receipt] of this.completedTasks) {
       if (Date.now() - receipt.completedAt > 24 * 60 * 60 * 1000 || this.completedTasks.size > 1000) {
         this.completedTasks.delete(id);
@@ -2413,7 +2523,7 @@ export class RouterServer {
   }
 
   private isCompletedTask(messageId: string, deviceId: string): boolean {
-    const receipt = this.completedTasks.get(messageId);
+    const receipt = this.completedTasks.get(executionKey(deviceId, messageId));
     return receipt?.deviceId === deviceId && Date.now() - receipt.completedAt <= 24 * 60 * 60 * 1000;
   }
 
@@ -2445,7 +2555,7 @@ export class RouterServer {
       || (info.error !== undefined && (typeof info.error !== 'string' || info.error.length > 500))) return false;
     if (this.isCompletedTask(messageId, deviceId)) return true;
     const selectionFence = this.selections.capture(openId, deviceId);
-    const previous = this.streamingMessages.get(messageId);
+    const previous = this.streamingMessages.get(executionKey(deviceId, messageId));
     if (previous && (previous.deviceId !== deviceId || previous.openId !== openId
       || (previous.threadId && previous.threadId !== threadId))) return false;
 
@@ -2473,7 +2583,7 @@ export class RouterServer {
         reason: previous.finalizing ? 'same_recovery_terminal_retry' : 'existing_active_card' });
       if (previous.recoveryId !== info.recoveryId) {
         await previous.updateInFlight;
-        if (!isCurrent() || this.streamingMessages.get(messageId) !== previous || previous.finalizing) return false;
+        if (!isCurrent() || this.streamingMessages.get(executionKey(deviceId, messageId)) !== previous || previous.finalizing) return false;
         // Seal the old Markdown component before adding the gap notice. Later
         // output may begin inside a lost code fence or table and stays plain.
         if (previous.currentTextContent.trim()) previous.elements.push(...this.renderCurrentText(previous));
@@ -2496,30 +2606,30 @@ export class RouterServer {
         const updated = await this.feishuLongConnHandler.updateStreamingMessage(
           previous.feishuMessageId!, elements, openId, previous.threadName, previous.cwd
         );
-        if (!updated || !isCurrent() || this.streamingMessages.get(messageId) !== previous) return false;
+        if (!updated || !isCurrent() || this.streamingMessages.get(executionKey(deviceId, messageId)) !== previous) return false;
         // Keep the staged recovery notice on failure so the same round can retry
         // without appending a duplicate notice or acknowledging a failed patch.
         previous.recoveryCardPending = false;
         previous.hasUpdated = true;
         previous.lastRenderedTextLength = textLength;
-        this.lastStreamUpdateTime.set(messageId, Date.now());
+        this.lastStreamUpdateTime.set(executionKey(deviceId, messageId), Date.now());
       }
       await this.registerCardThread(previous.feishuMessageId!, { threadId, deviceId, openId, epoch: previous.selectionFence?.epoch ?? this.selections.capture(openId, deviceId).epoch, expiresAt: Date.now() + this.CARD_THREAD_MAP_TTL_MS },
-        () => isCurrent() && this.streamingMessages.get(messageId) === previous);
+        () => isCurrent() && this.streamingMessages.get(executionKey(deviceId, messageId)) === previous);
     } else {
       const escape = (value: string) => value.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
       const intro = `🔄 **${info.state === 'running' ? 'Connection restored — task continues' : 'Task status recovered'}**\n\n`
         + `Output before this card, including output during disconnection, was not retained.\n\n`
         + `**Thread:** <raw>${escape(info.threadName)}</raw> · **Backend:** <raw>${escape(info.backend)}</raw>\n`
         + `**Working directory:** <raw>${escape(info.cwd)}</raw>\n**Task:** <raw>${escape(info.preview)}</raw>`;
-      const cardId = await this.feishuLongConnHandler.sendStreamingStart(openId, intro, info.threadName, info.cwd, messageId);
+      const cardId = await this.feishuLongConnHandler.sendStreamingStart(openId, intro, info.threadName, info.cwd, messageId, undefined, deviceId);
       if (!cardId || !isCurrent()) return false;
       this.feishuLongConnHandler.bindDiagnosticTask?.(cardId, messageId);
       deliveryEvent('resume_card_created', { task: taskCorrelation(messageId), card: taskCorrelation(cardId),
         reason: previous?.finalizing ? 'previous_card_finalizing' : previous ? 'previous_card_missing' : 'no_previous_stream' });
       if (previous) this.clearDelegationProgressTimers(previous);
-      this.streamingMessages.set(messageId, {
-        openId, deviceId, threadId, threadName: info.threadName, cwd: info.cwd, feishuMessageId: cardId,
+      this.streamingMessages.set(executionKey(deviceId, messageId), {
+        messageId, openId, deviceId, threadId, threadName: info.threadName, cwd: info.cwd, feishuMessageId: cardId,
         elements: [createMarkdownElement(intro)], currentTextContent: '', hasUpdated: false,
         createdAt: Date.now(), updatePending: false, finalizing: false, lastRenderedTextLength: 0,
         delegationProgress: new Map(),
@@ -2528,13 +2638,13 @@ export class RouterServer {
       });
       await this.registerCardThread(cardId, { threadId, deviceId, openId, epoch: selectionFence.epoch, expiresAt: Date.now() + this.CARD_THREAD_MAP_TTL_MS }, isCurrent);
     }
-    const recoveredStream = this.streamingMessages.get(messageId);
+    const recoveredStream = this.streamingMessages.get(executionKey(deviceId, messageId));
     if (recoveredStream) recoveredStream.inlineRecoveryHeld = holdInline;
-    this.bindImageStream(messageId);
-    await this.admitInlineParent(messageId, true).catch(() => {});
+    this.bindImageStream(deviceId, messageId);
+    await this.admitInlineParent(deviceId, messageId, true).catch(() => {});
     if (hints) await this.inlineFileCards.hints(deviceId, { ...hints, messageId, threadId }, this.attachmentHintStatus.get(deviceId)!).catch(() => {});
     if (info.state !== 'running') {
-      const delivered = await this.finalizeStreamingMessage(messageId, info.state === 'completed', undefined, info.error, undefined, info.cwd,
+      const delivered = await this.finalizeStreamingMessage(deviceId, messageId, info.state === 'completed', undefined, info.error, undefined, info.cwd,
         undefined, parseExecutionMetadata(info.executionMetadata));
       if (!delivered || !isCurrent()) return false;
       this.rememberCompletedTask(messageId, deviceId);
@@ -2568,7 +2678,7 @@ export class RouterServer {
     const selectionFence = this.selections.capture(openId, deviceId);
     if (info.bindingEpoch !== undefined && info.source === 'schedule'
       && info.bindingEpoch !== this.bindingManager.getCardThreadEpoch(openId, deviceId, 'schedule')) return;
-    const previous = this.streamingMessages.get(messageId);
+    const previous = this.streamingMessages.get(executionKey(deviceId, messageId));
     if (previous && (previous.deviceId !== deviceId || previous.openId !== openId
       || (previous.threadId && previous.threadId !== threadId))) return;
     if (previous?.queueCardId && previous.selectionFence?.epoch !== selectionFence.epoch) return;
@@ -2576,14 +2686,14 @@ export class RouterServer {
       && (previous.queueStarted?.source !== info.source || previous.queueStarted?.scheduleId !== info.scheduleId
         || previous.queueStarted?.backend !== info.backend || previous.cwd !== info.cwd
         || previous.selectionFence?.epoch !== selectionFence.epoch)) return;
-    const pending = this.queueMessageOperations.get(messageId);
+    const pending = this.queueMessageOperations.get(executionKey(deviceId, messageId));
     if (pending) return pending;
     // Disconnect cleanup removes unfinished sessions. A persisted schedule outbox
     // may recreate those cards; completed results are fenced by the receipt cache above.
-    if (this.startedQueueMessages.has(messageId) && (info.source !== 'schedule' || previous?.feishuMessageId)) return;
+    if (this.startedQueueMessages.has(executionKey(deviceId, messageId)) && (info.source !== 'schedule' || previous?.feishuMessageId)) return;
 
-    this.startedQueueMessages.set(messageId, Date.now());
-    this.cancelImageReply(messageId);
+    this.startedQueueMessages.set(executionKey(deviceId, messageId), Date.now());
+    this.cancelImageReply(executionKey(deviceId, messageId));
     const imageRoute = this.prepareImageReply(messageId, openId, deviceId, isCurrent, threadId, true);
     const operation = Promise.resolve().then(async () => {
       const escape = (value: string) => value.replace(/[\x00-\x1f\x7f]/g, ' ').replace(/[\\`*_{}\[\]()<>!#|]/g, '\\$&');
@@ -2603,25 +2713,25 @@ Directory: \`${escape(info.cwd)}\` · Remaining: ${info.remainingCount}</font>`;
       if (info.source === 'schedule' && !await owned()) return;
       try {
         cardId = await this.feishuLongConnHandler.sendStreamingStart(openId, intro, info.threadName, info.cwd, messageId,
-          info.source === 'schedule' ? scheduledResultIntro(info.backend, preview) : undefined);
+          info.source === 'schedule' ? scheduledResultIntro(info.backend, preview, { openId, deviceId, deviceLabel: this.deviceLabel }) : undefined, deviceId);
         if (cardId) this.feishuLongConnHandler.bindDiagnosticTask?.(cardId, messageId);
       } catch (error) {
         deliveryEvent('queued_card_create_failed', { task: taskCorrelation(messageId), ...safeCardError(error) });
       }
       if (info.source === 'schedule' && !await owned()) return;
-      if (!isCurrent() || (previous?.queueCardId && !current()) || (imageRoute && this.imageReplies.get(messageId) !== imageRoute)) return;
+      if (!isCurrent() || (previous?.queueCardId && !current()) || (imageRoute && this.imageReplies.get(executionKey(deviceId, messageId)) !== imageRoute)) return;
       const fallbackCardId = previous?.feishuMessageId || previous?.queueCardId || null;
-      if (previous && this.streamingMessages.get(messageId) === previous) {
+      if (previous && this.streamingMessages.get(executionKey(deviceId, messageId)) === previous) {
         this.clearDelegationProgressTimers(previous);
       }
-      this.streamingMessages.set(messageId, {
-        openId,
+      this.streamingMessages.set(executionKey(deviceId, messageId), {
+        messageId, openId,
         deviceId,
         threadId,
         threadName: info.threadName,
         cwd: info.cwd,
         feishuMessageId: cardId || fallbackCardId,
-        elements: info.source === 'schedule' ? scheduledResultIntro(info.backend, preview) : [createMarkdownElement(intro)],
+        elements: info.source === 'schedule' ? scheduledResultIntro(info.backend, preview, { openId, deviceId, deviceLabel: this.deviceLabel }) : [createMarkdownElement(intro)],
         currentTextContent: '',
         hasUpdated: false,
         createdAt: Date.now(),
@@ -2634,7 +2744,7 @@ Directory: \`${escape(info.cwd)}\` · Remaining: ${info.remainingCount}</font>`;
         selectionFence,
         threads: Array.isArray(message.threads) ? message.threads : undefined,
       });
-      this.bindImageStream(messageId);
+      this.bindImageStream(deviceId, messageId);
       if (cardId || fallbackCardId) {
         await this.registerCardThread((cardId || fallbackCardId)!, {
           threadId, deviceId, openId, epoch: selectionFence.epoch, expiresAt: Date.now() + this.CARD_THREAD_MAP_TTL_MS,
@@ -2654,12 +2764,12 @@ Directory: \`${escape(info.cwd)}\` · Remaining: ${info.remainingCount}</font>`;
         }
       }
     });
-    this.queueMessageOperations.set(messageId, operation);
+    this.queueMessageOperations.set(executionKey(deviceId, messageId), operation);
     try {
       await operation;
     } finally {
-      if (this.queueMessageOperations.get(messageId) === operation) {
-        this.queueMessageOperations.delete(messageId);
+      if (this.queueMessageOperations.get(executionKey(deviceId, messageId)) === operation) {
+        this.queueMessageOperations.delete(executionKey(deviceId, messageId));
       }
     }
   }
@@ -2674,7 +2784,7 @@ Directory: \`${escape(info.cwd)}\` · Remaining: ${info.remainingCount}</font>`;
         this.preparedOutputParents.delete(id); continue;
       }
       // A failed presentation update must not consume the original-task preparation permit.
-      await this.inlineFileCards.refresh(id).catch(() => {});
+      await this.inlineFileCards.refresh(owner.deviceId, owner.messageId).catch(() => {});
       if (this.outputSessions.get(deviceId)?.id !== session.id || !this.pendingOutputDevices.has(deviceId)
         || this.preparedOutputParents.get(id) !== owner
         || !this.selections.isOwnershipCurrent(owner.openId, deviceId, owner.epoch)) continue;
@@ -2684,8 +2794,8 @@ Directory: \`${escape(info.cwd)}\` · Remaining: ${info.remainingCount}</font>`;
     }
   }
 
-  private async admitInlineParent(messageId: string, replacePending = false): Promise<void> {
-    const stream = this.streamingMessages.get(messageId);
+  private async admitInlineParent(deviceId: string, messageId: string, replacePending = false): Promise<void> {
+    const stream = this.streamingMessages.get(executionKey(deviceId, messageId));
     if (!stream?.feishuMessageId || !stream.threadId || stream.inlineRecoveryHeld
       || (!this.outputSessions.has(stream.deviceId) && !this.attachmentHintStatus.has(stream.deviceId))) return;
     const owner = { messageId, rootId: stream.feishuMessageId, openId: stream.openId,
@@ -2713,7 +2823,7 @@ Directory: \`${escape(info.cwd)}\` · Remaining: ${info.remainingCount}</font>`;
     }
     // Capture the admitted foreground source before yielding. Finalizing its answer
     // may remove that stream while this separate management card is being sent.
-    const parent = this.streamingMessages.get(message.parentMessageId);
+    const parent = this.streamingMessages.get(executionKey(deviceId, message.parentMessageId));
     if (!parent || parent.deviceId !== deviceId || parent.openId !== message.openId || parent.threadId !== message.threadId) return false;
     const epoch = parent.selectionFence?.epoch ?? this.selections.capture(message.openId, deviceId).epoch;
     const owned = this.scheduleOwnerCheck(message.openId, deviceId, epoch, current);
@@ -2741,12 +2851,12 @@ Directory: \`${escape(info.cwd)}\` · Remaining: ${info.remainingCount}</font>`;
 
   private async registerDeliveredThreadCards(messageId: string, streamData: StreamingMessageState, cardIds: string[],
     queueCardId?: string, queueId?: string): Promise<void> {
-    if (!streamData.threadId || this.streamingMessages.get(messageId) !== streamData) return;
+    if (streamData.managementReceipt || !streamData.threadId || this.streamingMessages.get(executionKey(streamData.deviceId, messageId)) !== streamData) return;
     const fence = streamData.selectionFence;
     if (streamData.currentConnection && !streamData.currentConnection()) return;
     const epoch = fence?.epoch ?? this.selections.capture(streamData.openId, streamData.deviceId).epoch;
     if (!this.selections.isOwnershipCurrent(streamData.openId, streamData.deviceId, epoch)) return;
-    await this.admitInlineParent(messageId).catch(() => {});
+    await this.admitInlineParent(streamData.deviceId, messageId).catch(() => {});
     const delivered = cardIds.filter(id => typeof id === 'string' && id.length > 0);
     streamData.deliveredCardIds ??= new Set();
     // Track the whole batch before disk I/O so interruption revokes pending writes too.
@@ -2755,7 +2865,7 @@ Directory: \`${escape(info.cwd)}\` · Remaining: ${info.remainingCount}</font>`;
       await this.registerCardThread(cardId, { threadId: streamData.threadId, deviceId: streamData.deviceId,
         openId: streamData.openId, epoch, expiresAt: Date.now() + this.CARD_THREAD_MAP_TTL_MS,
         ...(cardId === queueCardId && queueId ? { queueId } : {}) },
-        () => this.streamingMessages.get(messageId) === streamData && (!streamData.currentConnection || streamData.currentConnection()));
+        () => this.streamingMessages.get(executionKey(streamData.deviceId, messageId)) === streamData && (!streamData.currentConnection || streamData.currentConnection()));
     }
   }
 
@@ -2767,30 +2877,30 @@ Directory: \`${escape(info.cwd)}\` · Remaining: ${info.remainingCount}</font>`;
     return async () => current() && (await this.bindingManager.getDeviceBinding(deviceId))?.openId === openId && current();
   }
 
-  private async finalizeStreamingMessage(messageId: string, success: boolean, output?: string, error?: string, sessionAbbr?: string, cwd?: string, queueConfirmation?: QueueConfirmationInfo, executionMetadata?: ExecutionMetadata, settingsMenu?: unknown, scheduleMenu?: unknown, deliveryCurrent?: () => Promise<boolean>, skippedBeforeAdmission = false): Promise<boolean> {
-    const streamData = this.streamingMessages.get(messageId);
+  private async finalizeStreamingMessage(deviceId: string, messageId: string, success: boolean, output?: string, error?: string, sessionAbbr?: string, cwd?: string, queueConfirmation?: QueueConfirmationInfo, executionMetadata?: ExecutionMetadata, settingsMenu?: unknown, scheduleMenu?: unknown, deliveryCurrent?: () => Promise<boolean>, skippedBeforeAdmission = false): Promise<boolean> {
+    const streamData = this.streamingMessages.get(executionKey(deviceId, messageId));
     if (!streamData) return false;
     const task = taskCorrelation(messageId);
     deliveryEvent('task_finalization_started', { task, card: taskCorrelation(streamData.feishuMessageId) });
     try {
 
-      const route = this.imageReplies.get(messageId);
+      const route = this.imageReplies.get(executionKey(deviceId, messageId));
       if (route) this.images.close(route.reply);
       this.closeImageIntake(streamData, route?.reply.deadline);
       // Snapshot accepted work before awaiting; intake is already closed.
       const accepted = route?.reply.tail;
       if (accepted) await accepted;
-      if (this.streamingMessages.get(messageId) !== streamData
-        || (route && (this.imageReplies.get(messageId) !== route || !route.current()))) return false;
+      if (this.streamingMessages.get(executionKey(deviceId, messageId)) !== streamData
+        || (route && (this.imageReplies.get(executionKey(deviceId, messageId)) !== route || !route.current()))) return false;
       if (route?.reply.failed) this.noteImageFailure(messageId, streamData);
-      this.cancelImageReply(messageId);
+      this.cancelImageReply(executionKey(deviceId, messageId));
       streamData.finalizing = true;
       streamData.updatePending = false;
       this.clearDelegationProgressTimers(streamData);
       await streamData.updateInFlight;
       if (!await this.canDispatchStreamOutput(messageId, streamData)) return false;
 
-      await this.admitInlineParent(messageId).catch(() => {});
+      await this.admitInlineParent(deviceId, messageId).catch(() => {});
       if (deliveryCurrent && !await deliveryCurrent()) return false;
       const { feishuMessageId, openId } = streamData;
 
@@ -2845,7 +2955,7 @@ Directory: \`${escape(info.cwd)}\` · Remaining: ${info.remainingCount}</font>`;
           if (!finalized) {
             prepared.discard();
             if (!await this.canDispatchStreamOutput(messageId, streamData) || (deliveryCurrent && !await deliveryCurrent())) return false;
-            const delivered = await this.feishuLongConnHandler.sendMessage(openId, output || '⚙️ Settings are unavailable as a card. Use the text command.');
+            const delivered = await this.feishuLongConnHandler.sendMessage(openId, `${this.deviceLabel(openId, streamData.deviceId)} / ${streamData.threadName ?? streamData.threadId ?? 'unknown thread'}\n\n${output || '⚙️ Settings are unavailable as a card. Use the text command.'}`);
             if (delivered === false) throw new Error('Failed to deliver settings result');
           }
         } else if (success) {
@@ -2856,7 +2966,7 @@ Directory: \`${escape(info.cwd)}\` · Remaining: ${info.remainingCount}</font>`;
             openId,
             cwd,
             streamData.threadName,
-            streamData.threads,
+            streamData.managementReceipt ? undefined : streamData.threads,
             streamData.threadId,
             queueConfirmation,
             executionMetadata,
@@ -2879,7 +2989,7 @@ Directory: \`${escape(info.cwd)}\` · Remaining: ${info.remainingCount}</font>`;
             openId,
             cwd,
             streamData.threadName,
-            streamData.threads,
+            streamData.managementReceipt ? undefined : streamData.threads,
             streamData.threadId,
             queueConfirmation,
             executionMetadata,
@@ -2904,13 +3014,13 @@ Directory: \`${escape(info.cwd)}\` · Remaining: ${info.remainingCount}</font>`;
         if (output && !parts.includes(output)) parts.push(output);
         if (!await this.canDispatchStreamOutput(messageId, streamData)) return false;
         const receipt = streamData.fallbackReceipt ??= this.feishuLongConnHandler.sendMessageWithReceipt(openId,
-          [...parts, success ? '✅ Completed' : `❌ Error: ${error || 'Command failed'}`].join('\n\n'));
+          [`Device: ${this.deviceLabel(openId, streamData.deviceId)} / ${streamData.threadName ?? streamData.threadId ?? 'unknown thread'}`, ...parts, success ? '✅ Completed' : `❌ Error: ${error || 'Command failed'}`].join('\n\n'));
         const deliveredId = await receipt;
         if (!deliveredId) {
           if (streamData.fallbackReceipt === receipt) streamData.fallbackReceipt = undefined;
           return false;
         }
-        if (streamData.threadId) {
+        if (streamData.threadId && !streamData.managementReceipt) {
           await this.registerDeliveredThreadCards(messageId, streamData, [deliveredId]);
           const route = this.store.getCardThread(deliveredId);
           if (route?.threadId !== streamData.threadId || route.deviceId !== streamData.deviceId || route.openId !== openId
@@ -2921,9 +3031,9 @@ Directory: \`${escape(info.cwd)}\` · Remaining: ${info.remainingCount}</font>`;
 
       deliveryEvent('task_finalization_complete', { task });
       // Keep durable card associations after removing the completed streaming session.
-      if (this.streamingMessages.get(messageId) === streamData) {
-        this.streamingMessages.delete(messageId);
-        this.lastStreamUpdateTime.delete(messageId);
+      if (this.streamingMessages.get(executionKey(deviceId, messageId)) === streamData) {
+        this.streamingMessages.delete(executionKey(deviceId, messageId));
+        this.lastStreamUpdateTime.delete(executionKey(deviceId, messageId));
       }
       return true;
     } catch (failure) {
@@ -2943,28 +3053,28 @@ Directory: \`${escape(info.cwd)}\` · Remaining: ${info.remainingCount}</font>`;
     const now = Date.now();
     let cleanedCount = 0;
     const removals: Promise<void>[] = [];
-    for (const [messageId, route] of this.imageReplies) {
-      if (!route.current() || (!this.streamingMessages.has(messageId)
-        && now - route.createdAt > this.STREAMING_SESSION_TIMEOUT_MS)) this.cancelImageReply(messageId);
+    for (const [key, route] of this.imageReplies) {
+      if (!route.current() || (!this.streamingMessages.has(key)
+        && now - route.createdAt > this.STREAMING_SESSION_TIMEOUT_MS)) this.cancelImageReply(key);
     }
 
-    for (const [messageId, session] of this.streamingMessages.entries()) {
+    for (const [key, session] of this.streamingMessages.entries()) {
       if (now - session.createdAt > this.STREAMING_SESSION_TIMEOUT_MS) {
-        console.log(`[RouterServer] Cleaning up stale streaming session: ${messageId}`);
+        console.log(`[RouterServer] Cleaning up stale streaming session: ${key}`);
         // Stale in-flight sessions lose their card association;
         // completed sessions deliberately keep theirs (see finalizeStreamingMessage).
-        this.streamingMessages.delete(messageId);
+        this.streamingMessages.delete(key);
         removals.push(...this.removeActiveCardRoutes(session));
         this.clearDelegationProgressTimers(session);
-        this.cancelImageReply(messageId);
-        this.lastStreamUpdateTime.delete(messageId);
+        this.cancelImageReply(key);
+        this.lastStreamUpdateTime.delete(key);
         cleanedCount++;
       }
     }
 
-    for (const [messageId, startedAt] of this.startedQueueMessages) {
-      if (now - startedAt > this.CARD_THREAD_MAP_TTL_MS && !this.streamingMessages.has(messageId)) {
-        this.startedQueueMessages.delete(messageId);
+    for (const [key, startedAt] of this.startedQueueMessages) {
+      if (now - startedAt > this.CARD_THREAD_MAP_TTL_MS && !this.streamingMessages.has(key)) {
+        this.startedQueueMessages.delete(key);
       }
     }
 
@@ -2987,15 +3097,15 @@ Directory: \`${escape(info.cwd)}\` · Remaining: ${info.remainingCount}</font>`;
     let cleanedCount = 0;
     const removals: Promise<void>[] = [];
 
-    for (const [messageId, session] of this.streamingMessages.entries()) {
+    for (const [key, session] of this.streamingMessages.entries()) {
       if (session.deviceId === deviceId) {
-        console.log(`[RouterServer] Cleaning up streaming session for disconnected device: ${messageId}`);
+        console.log(`[RouterServer] Cleaning up streaming session for disconnected device: ${key}`);
         // Remove the session identity before awaiting durable card removal.
-        this.streamingMessages.delete(messageId);
+        this.streamingMessages.delete(key);
         removals.push(...this.removeActiveCardRoutes(session));
         this.clearDelegationProgressTimers(session);
-        this.cancelImageReply(messageId);
-        this.lastStreamUpdateTime.delete(messageId);
+        this.cancelImageReply(key);
+        this.lastStreamUpdateTime.delete(key);
         cleanedCount++;
       }
     }
@@ -3033,6 +3143,7 @@ Directory: \`${escape(info.cwd)}\` · Remaining: ${info.remainingCount}</font>`;
     for (const id of this.threadInventoryRequests.keys()) {
       this.cancelThreadInventory(id, new Error('Router is stopping. Retry the thread selection.'));
     }
+    await attempt('Error stopping thread manager', () => this.threadManager.stop());
     await attempt('Error flushing bindings during shutdown', () => this.store.flush());
     await attempt('Error stopping Tips scheduler', () => this.tips.stop());
     for (const id of this.imageReplies.keys()) this.cancelImageReply(id);
@@ -3056,17 +3167,17 @@ Directory: \`${escape(info.cwd)}\` · Remaining: ${info.remainingCount}</font>`;
       this.cleanupInterval = null;
     }
 
-    for (const [messageId, session] of Array.from(this.streamingMessages.entries())) {
+    for (const session of Array.from(this.streamingMessages.values())) {
       this.clearDelegationProgressTimers(session);
       if (session.finalizing) continue;
       try {
         await this.finalizeStreamingMessage(
-          messageId, false, undefined, 'Router server is restarting — task was interrupted.'
+          session.deviceId, session.messageId, false, undefined, 'Router server is restarting — task was interrupted.'
         );
       } catch (error) {
         failed = true;
         firstError ??= error;
-        deliveryEvent('shutdown_card_finalize_failed', { task: taskCorrelation(messageId), ...safeCardError(error) });
+        deliveryEvent('shutdown_card_finalize_failed', { task: taskCorrelation(session.messageId), ...safeCardError(error) });
       }
     }
     this.streamingMessages.clear();

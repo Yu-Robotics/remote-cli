@@ -148,6 +148,31 @@ describe('WebSocketClient', () => {
       expect(mockWs.send.mock.calls.filter((call: any[]) => JSON.parse(call[0]).type === 'automatic_file_enrollment')).toHaveLength(1);
     });
 
+    it('adds optional hostname without requiring new peer capabilities', async () => {
+      const hostname = vi.spyOn(os, 'hostname').mockReturnValue('synthetic-host');
+      try {
+        const connected = client.connect();
+        mockWs.on.mock.calls.find((call: any) => call[0] === 'open')[1](); await connected;
+        const registration = JSON.parse(mockWs.send.mock.calls[0][0]);
+        expect(registration.data).toMatchObject({ deviceId, hostname: 'synthetic-host', protocolVersion: 1,
+          capabilities: { explicitThreadAdmissionV1: true } });
+        const message = mockWs.on.mock.calls.find((call: any) => call[0] === 'message')[1];
+        expect(() => message(Buffer.from(JSON.stringify({ type: 'binding_confirm', data: { success: true } })))).not.toThrow();
+      } finally { hostname.mockRestore(); }
+    });
+
+    it('still registers when optional hostname lookup fails', async () => {
+      const hostname = vi.spyOn(os, 'hostname').mockImplementation(() => { throw new Error('Synthetic hostname failure'); });
+      try {
+        const connected = client.connect();
+        mockWs.on.mock.calls.find((call: any) => call[0] === 'open')[1](); await connected;
+        const registration = JSON.parse(mockWs.send.mock.calls[0][0]);
+        expect(registration.data.deviceId).toBe(deviceId);
+        expect(registration.data.hostname).toBeUndefined();
+        expect(client.isConnected()).toBe(true);
+      } finally { hostname.mockRestore(); }
+    });
+
     it.each([false, true])('advertises delayed recovery only with native support and enrollment integration (%s)', async integrated => {
       client = new WebSocketClient(serverUrl, deviceId, integrated ? { automaticFileEnrollment: { prepare: vi.fn() } as any } : {});
       const connect = client.connect(); mockWs.on.mock.calls.find((c: any) => c[0] === 'open')[1](); await connect;

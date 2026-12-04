@@ -1,3 +1,4 @@
+import { executionKey } from '../src/utils/ExecutionKey';
 import { cardThreadStorage } from './helpers/cardThreadStorage';
 import { EventEmitter } from 'events';
 import fs from 'fs/promises';
@@ -9,7 +10,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { WebSocket, WebSocketServer } from 'ws';
 import { RouterServer } from '../src/server';
 import type { ConfigManager } from '../src/config/ConfigManager';
-import type { JsonStore } from '../src/storage/JsonStore';
+import { JsonStore } from '../src/storage/JsonStore';
 import { FeishuLongConnHandler } from '../src/feishu/FeishuLongConnHandler';
 
 vi.mock('ws');
@@ -79,8 +80,8 @@ describe.each(['claude', 'dsh', 'agy', 'codex', 'opencode', 'kimi', 'zcode', 'pi
     await socket.listeners('message')[0](Buffer.from(JSON.stringify(message)));
   }
 
-  async function register(socket: TestSocket, capabilities?: Record<string, boolean>): Promise<void> {
-    await receive(socket, { type: 'binding_request', data: { deviceId: 'device-1', ...(capabilities ? { capabilities } : {}) } });
+  async function register(socket: TestSocket, capabilities?: Record<string, boolean>, deviceId = 'device-1'): Promise<void> {
+    await receive(socket, { type: 'binding_request', data: { deviceId, ...(capabilities ? { capabilities } : {}) } });
   }
 
   function replies(socket: TestSocket): any[] {
@@ -98,6 +99,84 @@ describe.each(['claude', 'dsh', 'agy', 'codex', 'opencode', 'kimi', 'zcode', 'pi
     return { ...start(), type: 'response', success: true, output: 'Scheduled output', ...overrides };
   }
   function acks(socket: TestSocket) { return replies(socket).filter(message => message.type === 'task_result_ack'); }
+
+  it('does not serialize or deduplicate identical schedule occurrences from different devices', async () => {
+    owners.set('device-2', 'owner');
+    const first = connect(), second = connect();
+    await register(first, capabilities); await register(second, capabilities, 'device-2');
+    let release!: (card: string) => void;
+    feishu.sendStreamingStart.mockImplementationOnce(() => new Promise(resolve => { release = resolve; }))
+      .mockResolvedValueOnce('second-card');
+    const pending = receive(first, start());
+    try {
+      await vi.waitFor(() => expect(feishu.sendStreamingStart).toHaveBeenCalledOnce());
+      await receive(second, start());
+      expect(feishu.sendStreamingStart).toHaveBeenCalledTimes(2);
+      await receive(second, response({ output: 'Second device output' }));
+      expect(acks(second).map(ack => ack.messageId)).toEqual(['scheduled-result']);
+      expect(acks(first)).toHaveLength(0);
+      expect((server as any).isCompletedTask('scheduled-result', 'device-1')).toBe(false);
+      expect((server as any).queueMessageOperations.has(executionKey('device-1', 'scheduled-result'))).toBe(true);
+    } finally { release('first-card'); await pending; }
+    await receive(first, response({ output: 'First device output' }));
+    expect(feishu.finalizeStreamingMessage.mock.calls.map((call: any[]) => call[0])).toEqual(['second-card', 'first-card']);
+    expect(JSON.stringify(feishu.finalizeStreamingMessage.mock.calls[0][1])).not.toContain('First device output');
+    expect(JSON.stringify(feishu.finalizeStreamingMessage.mock.calls[1][1])).not.toContain('Second device output');
+    await receive(second, start()); await receive(first, start());
+    await receive(second, response()); await receive(first, response());
+    expect(feishu.sendStreamingStart).toHaveBeenCalledTimes(2);
+    expect(feishu.finalizeStreamingMessage).toHaveBeenCalledTimes(2);
+    expect(acks(first).map(ack => ack.messageId)).toEqual(['scheduled-result', 'scheduled-result']);
+    expect(acks(second).map(ack => ack.messageId)).toEqual(['scheduled-result', 'scheduled-result']);
+    expect((server as any).completedTasks.size).toBe(2);
+  });
+
+  it('delivers both devices to the same chat with distinct labels and preserves the complete selected route through retries', async () => {
+    await server.stop(); bindingLookup.mockRestore();
+    wss.removeAllListeners('connection');
+    const actualStore = new JsonStore(path.join(directory, 'bindings.json'), 0); await actualStore.initialize();
+    const config = { getConfigPath: () => path.join(directory, 'config.json'),
+      get: (section: string, key: string) => section === 'files' ? { enabled: false } : section === 'tips' ? { enabled: false } : key === 'heartbeatInterval' ? 30000 : 'test' };
+    server = new RouterServer(config as unknown as ConfigManager, actualStore);
+    const bindings = (server as any).bindingManager;
+    await bindings.bindUser('owner', 'device-1', 'Laptop');
+    await bindings.bindUser('owner', 'device-2', 'Workstation');
+    await bindings.selectDeviceThread('owner', 'device-1', 'selected-on-laptop');
+    await server.start();
+    feishu = vi.mocked(FeishuLongConnHandler).mock.instances.at(-1);
+    feishu.sendStreamingStart.mockImplementation(async (_owner: string, _text: string, _thread: string, _cwd: string,
+      _message: string, _elements: unknown, device: string) => `card-${device}`);
+    feishu.finalizeStreamingMessage.mockResolvedValue(true);
+    const first = connect(), second = connect();
+    await register(first, capabilities); await register(second, capabilities, 'device-2');
+    const before = await fs.readFile(path.join(directory, 'bindings.json'), 'utf8');
+    const frame = (device: string, type: string) => ({ ...start(), type, success: true, output: `${device} output`,
+      threadId: `${device}-scheduled-thread`, queueStarted: { ...start().queueStarted, threadName: `${device} scheduled thread`,
+        bindingEpoch: actualStore.getCardThreadEpoch('owner', device, 'schedule') } });
+    await receive(second, frame('device-2', 'queue_started'));
+    await receive(first, frame('device-1', 'queue_started'));
+    feishu.finalizeStreamingMessage.mockResolvedValueOnce(false);
+    await receive(second, frame('device-2', 'response'));
+    expect(acks(second)).toHaveLength(0);
+    await receive(first, frame('device-1', 'response'));
+    await receive(second, frame('device-2', 'response'));
+    expect(acks(first)).toHaveLength(1); expect(acks(second)).toHaveLength(1);
+    expect(feishu.sendStreamingStart.mock.calls.map((call: any[]) => call[0])).toEqual(['owner', 'owner']);
+    const secondCreate = feishu.sendStreamingStart.mock.calls[0], firstCreate = feishu.sendStreamingStart.mock.calls[1];
+    expect(JSON.stringify(secondCreate[5])).toContain('Workstation'); expect(secondCreate[2]).toBe('device-2 scheduled thread');
+    expect(JSON.stringify(firstCreate[5])).toContain('Laptop'); expect(firstCreate[2]).toBe('device-1 scheduled thread');
+    const finals = feishu.finalizeStreamingMessage.mock.calls;
+    expect(finals.map((call: any[]) => call[3])).toEqual(['owner', 'owner', 'owner']);
+    expect(JSON.stringify(finals[1][1])).toContain('Laptop'); expect(JSON.stringify(finals[2][1])).toContain('Workstation');
+    expect((await bindings.getActiveDevice('owner')).deviceId).toBe('device-1');
+    expect(actualStore.getDeviceThreadSelection('owner', 'device-1')).toEqual({ status: 'valid', threadId: 'selected-on-laptop' });
+    expect(actualStore.getDeviceThreadSelection('owner', 'device-2')).toEqual({ status: 'none' });
+    // Card associations are additive; binding preferences and both epoch scopes remain unchanged.
+    const after = JSON.parse(await fs.readFile(path.join(directory, 'bindings.json'), 'utf8'));
+    expect(after.userBindings).toEqual(JSON.parse(before).userBindings);
+    expect(after.cardThreads.generations).toEqual(JSON.parse(before).cardThreads.generations);
+    await actualStore.flush();
+  });
 
   it.each([
     {}, { hostSchedulesV1: true }, { scheduleResultsV1: true }, { queueStarted: true, scheduleResultsV1: true },
@@ -179,7 +258,7 @@ describe.each(['claude', 'dsh', 'agy', 'codex', 'opencode', 'kimi', 'zcode', 'pi
     });
     await receive(socket, start());
     expect(feishu.sendStreamingStart.mock.calls[0][0]).toBe('owner');
-    expect((server as any).streamingMessages.has('scheduled-result')).toBe(false);
+    expect((server as any).streamingMessages.has(executionKey('device-1', 'scheduled-result'))).toBe(false);
     await receive(socket, response({ openId: 'new-owner' }));
     expect(feishu.finalizeStreamingMessage).not.toHaveBeenCalled();
     expect(acks(socket)).toHaveLength(0);
@@ -289,7 +368,7 @@ describe.each(['claude', 'dsh', 'agy', 'codex', 'opencode', 'kimi', 'zcode', 'pi
   it('recreates an unfinished scheduled card after disconnect cleanup and delivers its outbox retry', async () => {
     const socket = connect(); await register(socket, capabilities); await receive(socket, start());
     socket.emit('close', 1006, Buffer.from(''));
-    await vi.waitFor(() => expect((server as any).streamingMessages.has('scheduled-result')).toBe(false));
+    await vi.waitFor(() => expect((server as any).streamingMessages.has(executionKey('device-1', 'scheduled-result'))).toBe(false));
     const replacement = connect(); await register(replacement, capabilities);
     feishu.sendStreamingStart.mockResolvedValue('replacement-card');
     await receive(replacement, start()); await receive(replacement, response());
@@ -367,7 +446,7 @@ describe.each(['claude', 'dsh', 'agy', 'codex', 'opencode', 'kimi', 'zcode', 'pi
 
   it('does not acknowledge interrupted finalization after an ownership change', async () => {
     const socket = connect(); await register(socket, capabilities); await receive(socket, start());
-    const stream = (server as any).streamingMessages.get('scheduled-result');
+    const stream = (server as any).streamingMessages.get(executionKey('device-1', 'scheduled-result'));
     let release!: () => void;
     stream.updateInFlight = new Promise<void>(resolve => { release = resolve; });
     const result = receive(socket, response()); await vi.waitFor(() => expect(stream.finalizing).toBe(true));

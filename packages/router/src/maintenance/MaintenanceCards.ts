@@ -1,6 +1,7 @@
 import { randomUUID } from 'crypto';
 import { NoticeReceipts, type NoticeReceipt } from './NoticeReceipts';
 import { createMarkdownElement, type FeishuCardElement } from '../utils/ToolFormatter';
+import { cardSourceLabel, deviceSourceElement, escapeCardSource, type CardDeviceLabel } from '../utils/CardSource';
 
 interface Section { version: string; text: string; details?: string }
 interface Overview { groups: { topic: string; title: string; items: string[] }[]; totalGroups: number; totalItems: number }
@@ -20,7 +21,7 @@ interface Reminder {
   reminderId: string; generation: string; expiresAt: number; activationAvailable: false; backend?: ReminderBackend;
   kind?: 'banked_reset_increase'; previousCount?: number; availableCount?: number;
 }
-interface ReminderReceipt extends Reminder { deviceId: string; openId: string; cardId: string }
+interface ReminderReceipt extends Reminder { deviceId: string; openId: string; cardId: string; receivedAt: number }
 interface ReminderCard extends ReminderReceipt { current: () => boolean; dismissed: boolean }
 export interface MaintenanceCardDependencies {
   owner: (deviceId: string) => Promise<string | undefined>;
@@ -28,6 +29,7 @@ export interface MaintenanceCardDependencies {
   create: (openId: string, elements: FeishuCardElement[], header: Record<string, unknown>) => Promise<string | null>;
   update: (cardId: string, elements: FeishuCardElement[], header: Record<string, unknown>) => Promise<void>;
   now?: () => number;
+  deviceLabel?: CardDeviceLabel;
 }
 const UUID = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/i;
 const MAX_BANKED_RECEIPTS = 1000;
@@ -98,12 +100,16 @@ export function updateNoticeElements(notice: Notice, id: string): FeishuCardElem
 function reminderHeader(reminder: Reminder, dismissed = false): Record<string, unknown> {
   return header(reminder.kind === 'banked_reset_increase' ? '🎁 Codex Banked Reset' : REMINDER_COPY[reminder.backend ?? 'codex'].title, dismissed ? 'grey' : 'blue');
 }
-function reminderElements(reminder: Reminder, dismissed = false): FeishuCardElement[] {
+function reminderElements(reminder: Reminder, source: { label: string; receivedAt: number }, dismissed = false): FeishuCardElement[] {
   const copy = REMINDER_COPY[reminder.backend ?? 'codex'];
   const text = reminder.kind === 'banked_reset_increase'
     ? `**Banked Reset balance increased: ${reminder.previousCount} → ${reminder.availableCount} (+${reminder.availableCount! - reminder.previousCount!})**\n\nBackend: Codex CLI\n\nAvailable at the latest check: ${reminder.availableCount}. This reminder does not consume reset credits.`
     : `${copy.summary}\n\n${copy.explanation}`;
-  return [{ tag: 'markdown', content: text },
+  const attribution = `Reported by ${escapeCardSource(source.label)}.\nReceived at: ${new Date(source.receivedAt).toISOString()}\n`
+    + 'Reports from different devices may refer to the same account and are not deduplicated.';
+  const balanceNote = reminder.kind === 'banked_reset_increase'
+    ? '\n\nBalances shown on separate cards must not be added together. This notice does not issue or use reset credits.' : '';
+  return [{ tag: 'markdown', content: `${text}\n\n${attribution}${balanceNote}` },
     ...(dismissed ? [{ tag: 'markdown', content: 'Dismissed.' }] : [])];
 }
 
@@ -131,7 +137,8 @@ export class MaintenanceCards {
       if (receipt && (receipt.openId !== openId || receipt.fromVersion !== message.fromVersion || receipt.toVersion !== message.toVersion)) return;
       if (!receipt) {
         const id = randomUUID();
-        const cardId = await this.deps.create(openId, updateNoticeElements(message, id), header('📦 Remote CLI updated'));
+        const cardId = await this.deps.create(openId,
+          [deviceSourceElement(openId, deviceId, this.deps.deviceLabel), ...updateNoticeElements(message, id)], header('📦 Remote CLI updated'));
         if (!cardId) return;
         receipt = { id, deviceId, openId, noticeKey: message.noticeKey, fromVersion: message.fromVersion, toVersion: message.toVersion, cardId, deliveredAt: this.now() };
         this.deliveredWithoutReceipt.set(key, receipt);
@@ -174,7 +181,9 @@ export class MaintenanceCards {
       || message.fromVersion !== pending.record.fromVersion || message.toVersion !== pending.record.toVersion || message.page.offset !== pending.offset) return;
     this.pageRequests.delete(requestId);
     if (!pending.current() || await this.deps.owner(deviceId) !== pending.record.openId) return;
-    await this.deps.update(pending.record.cardId, updateNoticeElements(message, pending.record.id), header('📦 Remote CLI updated'));
+    await this.deps.update(pending.record.cardId,
+      [deviceSourceElement(pending.record.openId, deviceId, this.deps.deviceLabel), ...updateNoticeElements(message, pending.record.id)],
+      header('📦 Remote CLI updated'));
   }
 
   async receiveReminder(message: any, deviceId: string, current: () => boolean): Promise<void> {
@@ -188,6 +197,7 @@ export class MaintenanceCards {
       || (r.kind === undefined && (r.previousCount !== undefined || r.availableCount !== undefined))
       || r.expiresAt <= this.now() || r.expiresAt > this.now() + 2 * 3600_000) return;
     const key = JSON.stringify([deviceId, r.reminderId]);
+    const receivedAt = this.now();
     const existing = this.flights.get(key);
     if (existing) { await existing; return; }
     const operation = (async () => {
@@ -202,9 +212,10 @@ export class MaintenanceCards {
         if (banked && this.bankedReceipts.size + this.bankedDeliveries >= MAX_BANKED_RECEIPTS) return;
         if (banked) this.bankedDeliveries++;
         try {
-          const cardId = await this.deps.create(openId, reminderElements(r), reminderHeader(r));
+          const cardId = await this.deps.create(openId,
+            reminderElements(r, { label: cardSourceLabel(openId, deviceId, this.deps.deviceLabel), receivedAt }), reminderHeader(r));
           if (!cardId) return;
-          const receipt: ReminderReceipt = { ...r, deviceId, openId, cardId };
+          const receipt: ReminderReceipt = { ...r, deviceId, openId, cardId, receivedAt };
           // A definite delivery must be remembered even if the creating connection just closed.
           if (banked) this.bankedReceipts.set(key, receipt);
           if (!current()) return;
@@ -230,7 +241,8 @@ export class MaintenanceCards {
     if (decision === 'not_now') return 'This notice will not be repeated. No model request was sent.';
     record.dismissed = true;
     await this.deps.send(record.deviceId, { type: 'subscription_action', reminderId: id, generation: record.generation, decision: 'dismiss' });
-    await this.deps.update(cardId, reminderElements(record, true), reminderHeader(record, true));
+    await this.deps.update(cardId, reminderElements(record,
+      { label: cardSourceLabel(record.openId, record.deviceId, this.deps.deviceLabel), receivedAt: record.receivedAt }, true), reminderHeader(record, true));
     return 'Dismissed. No model request was sent.';
   }
 

@@ -1,3 +1,4 @@
+import { executionKey } from '../src/utils/ExecutionKey';
 import { cardThreadStorage } from './helpers/cardThreadStorage';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import Koa from 'koa';
@@ -157,6 +158,8 @@ describe('RouterServer - generated image lifecycle', () => {
     }));
 
     mockFeishuHandler = {
+      setCardSource: vi.fn(),
+      refreshThreadSwitchButtons: vi.fn().mockResolvedValue(undefined),
       start: vi.fn().mockResolvedValue(undefined),
       stop: vi.fn().mockResolvedValue(undefined),
       setConnectionHub: vi.fn(),
@@ -176,6 +179,7 @@ describe('RouterServer - generated image lifecycle', () => {
 
     const connections = new Map<string, unknown>();
     const mockConnectionHub = {
+      getRegisteredConnection: vi.fn(),
       registerConnection: vi.fn((id, ws) => connections.set(id, ws)),
       unregisterConnection: vi.fn((id, ws) => connections.get(id) === ws && connections.delete(id)),
       isCurrentConnection: vi.fn((id, ws) => connections.get(id) === ws),
@@ -375,7 +379,7 @@ describe('RouterServer - generated image lifecycle', () => {
     const receivedAt = Date.now();
     const response = sendResponse(onMessage, 'pending');
     await vi.advanceTimersByTimeAsync(0);
-    const route = (server as any).imageReplies.get('pending');
+    const route = (server as any).imageReplies.get(executionKey('device-1', 'pending'));
     expect(route.reply.closed).toBe(true);
     expect(route.reply.deadline).toBe(receivedAt + IMAGE_LIMITS.drainMs);
     await sendImage(onMessage, 'pending', pngBytes(72));
@@ -403,7 +407,7 @@ describe('RouterServer - generated image lifecycle', () => {
     const image = sendImage(onMessage, 'pending', pngBytes(73));
     const response = sendResponse(onMessage, 'pending');
     await vi.advanceTimersByTimeAsync(0);
-    const deadline = (server as any).imageReplies.get('pending').reply.deadline;
+    const deadline = (server as any).imageReplies.get(executionKey('device-1', 'pending')).reply.deadline;
     await vi.advanceTimersByTimeAsync(31_000);
     await image;
     expect((server as any).images.retainedBytes).toBe(0);
@@ -447,7 +451,7 @@ describe('RouterServer - generated image lifecycle', () => {
   it.each(['disconnect', 'rebind', 'owner'])('fences an actual late upload after %s, including a surviving stream object', async kind => {
     const onMessage = await connectAndBind('device-1');
     await startSession('owned');
-    const stream = (server as any).streamingMessages.get('owned');
+    const stream = (server as any).streamingMessages.get(executionKey('device-1', 'owned'));
     let upload!: (key: string) => void;
     mockFeishuHandler.uploadImage.mockReturnValueOnce(new Promise(done => { upload = done; }));
     const old = sendImage(onMessage, 'owned', pngBytes(77));
@@ -455,7 +459,7 @@ describe('RouterServer - generated image lifecycle', () => {
     if (kind === 'disconnect') sockets[0].on.mock.calls.find(call => call[0] === 'close')[1]();
     if (kind === 'rebind') {
       await connectAndBind('device-1');
-      expect((server as any).streamingMessages.get('owned')).toBe(stream);
+      expect((server as any).streamingMessages.get(executionKey('device-1', 'owned'))).toBe(stream);
     }
     if (kind === 'owner') stream.openId = 'different-owner';
     expect((server as any).images.retainedBytes).toBeGreaterThan(0);
@@ -470,15 +474,15 @@ describe('RouterServer - generated image lifecycle', () => {
   it('preserves reply admission and deduplication budgets when rebind keeps the same card', async () => {
     let onMessage = await connectAndBind('device-1');
     await startSession('budget');
-    const stream = (server as any).streamingMessages.get('budget');
+    const stream = (server as any).streamingMessages.get(executionKey('device-1', 'budget'));
     for (let index = 0; index < 4; index++) await sendImage(onMessage, 'budget', pngBytes(80 + index));
     onMessage = await connectAndBind('device-1');
-    expect((server as any).streamingMessages.get('budget')).toBe(stream);
+    expect((server as any).streamingMessages.get(executionKey('device-1', 'budget'))).toBe(stream);
     await sendImage(onMessage, 'budget', pngBytes(80));
     for (let index = 4; index < 9; index++) await sendImage(onMessage, 'budget', pngBytes(80 + index));
     expect(mockFeishuHandler.uploadImage).toHaveBeenCalledTimes(8);
     expect(stream.elements.filter(element => element.tag === 'img')).toHaveLength(8);
-    expect((server as any).imageReplies.get('budget').reply.attempts).toBe(10);
+    expect((server as any).imageReplies.get(executionKey('device-1', 'budget')).reply.attempts).toBe(10);
     await sendResponse(onMessage, 'budget');
   });
 
