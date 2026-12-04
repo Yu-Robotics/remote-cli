@@ -601,6 +601,14 @@ existing header identifies the thread and working directory. Complete standalone
 `<details><summary>...</summary>` output blocks use native collapsed panels.
 Nested, incomplete, attributed, and code-example markup stays literal. This
 presentation does not retrieve the full task prompt or change task execution.
+From CLI 1.6.313, archived AGY background-command completion notices accept the
+native truncation-preview banner while retaining exact sender and final task-log
+checks. Referenced preview files are never opened. Recovery still requires a
+verified context prefix, a verified live terminal suffix and a fully idle native
+Stop; this fix does not reset an already-latched unsafe host or establish why an
+earlier timer was missed. Updating only the Router does not enable this CLI fix.
+The restored 1.6.310 Router rendering and full stored-prompt lookup are unchanged.
+
 Router 1.6.312 restores the scheduled-result renderer from 1.6.310, removing
 1.6.311's label/value table groups and heading separation. Pipe tables remain
 ordinary Markdown for native rendering; native table cells may still clip long

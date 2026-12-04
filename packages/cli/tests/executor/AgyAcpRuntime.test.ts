@@ -17,7 +17,7 @@ import { NOTIFICATION_PREFIX, parseTranscript } from '../../src/scheduling/agy/t
 import { createExecutor } from '../../src/executor';
 import { AgyExecutor } from '../../src/executor/AgyExecutor';
 import { crashAgyOverlay } from '../scheduling/agyHookCrashFixture';
-import { completedManagementHistory, unknownToolHistory, created, syntheticHistory } from './agyRecoveredHistoryFixture';
+import { previewManagementHistory, completedManagementHistory, unknownToolHistory, created, syntheticHistory } from './agyRecoveredHistoryFixture';
 import { DirectoryGuard } from '../../src/security/DirectoryGuard';
 import { MessageHandler } from '../../src/client/MessageHandler';
 import { ThreadExecutorPool } from '../../src/thread/ThreadExecutorPool';
@@ -3107,7 +3107,8 @@ describe('AGY production fresh-session entry (synthetic native records)', () => 
   });
 
   /** Recover the original chat over a realistic settled history with a live parallel batch. */
-  async function recoverVerifiedHistory(history = syntheticHistory(), liveTool = 'read_file') {
+  async function recoverVerifiedHistory(history = syntheticHistory(), liveTool = 'read_file',
+    recoveryProof: { stop?: 'idle' | 'nonidle' | 'missing'; validSuffix?: boolean } = {}) {
     const { id, threadHome, pointer } = await savedManualChat();
     native.loadedRows = structuredClone(history);
     await fs.writeFile(transcriptPath(threadHome, id), history.map(row => JSON.stringify(row)).join('\n'));
@@ -3123,11 +3124,19 @@ describe('AGY production fresh-session entry (synthetic native records)', () => 
     expect(client.hook('PreToolUse', first).decision).toBe('allow');
     expect(client.hook('PreToolUse', second).decision).toBe('allow');
     client.hook('PostToolUse', first);
-    client.row('GENERIC', 'Command exited with code 0.\n\nCommand output:\nlive\n', 'MODEL', 'DONE', first.stepIdx);
+    client.row('GENERIC', recoveryProof.validSuffix === false ? 'Unverified live command output'
+      : 'Command exited with code 0.\n\nCommand output:\nlive\n', 'MODEL', 'DONE', first.stepIdx);
     client.hook('PostToolUse', second);
     client.row('GENERIC', 'Synthetic file content', 'MODEL', 'DONE', second.stepIdx);
     client.hook('PostInvocation'); client.hook('PreInvocation', { initialNumSteps: client.cursor });
-    client.finish(); client.release({ stopReason: 'end_turn' });
+    if (!recoveryProof.stop || recoveryProof.stop === 'idle') client.finish();
+    else {
+      client.row('PLANNER_RESPONSE', 'Synthetic result'); client.hook('PostInvocation');
+      if (recoveryProof.stop === 'nonidle') client.hook('Stop', {
+        terminationReason: 'NO_TOOL_CALL', error: '', fullyIdle: false, continuationActive: true,
+      });
+    }
+    client.release({ stopReason: 'end_turn' });
     await expect(recovery).resolves.toMatchObject({ success: true });
     return { id, threadHome, pointer, client };
   }
@@ -3260,6 +3269,26 @@ describe('AGY production fresh-session entry (synthetic native records)', () => 
     await expect(executor.execute('new occurrence', { hostScheduleSessionId: id })).resolves.toMatchObject({ success: true });
     expect(client.prompts).toEqual(['hold', 'new occurrence']);
   });
+
+  it.each(['valid', 'invalid prefix', 'invalid suffix', 'nonidle Stop', 'missing Stop'] as const)(
+    'requires complete live recovery proof after an archived background preview: %s', async scenario => {
+      const history = previewManagementHistory(native.sessionId);
+      if (scenario === 'invalid prefix') history[4].content = history[4].content!.replace('too long.', 'too long!');
+      const { id, client } = await recoverVerifiedHistory(history, 'read_file', {
+        validSuffix: scenario !== 'invalid suffix',
+        stop: scenario === 'nonidle Stop' ? 'nonidle' : scenario === 'missing Stop' ? 'missing' : 'idle',
+      });
+      expect(client.session).toBe(id);
+      expect(client.tasks.size).toBe(0);
+      if (scenario === 'valid') {
+        expect(() => executor.checkHostScheduleSession(id)).not.toThrow();
+        await expect(executor.execute('verified bound occurrence', { hostScheduleSessionId: id })).resolves.toMatchObject({ success: true });
+        expect(client.prompts).toEqual(['hold', 'verified bound occurrence']);
+      } else {
+        expect(() => executor.checkHostScheduleSession(id)).toThrow();
+        expect(client.prompts).toEqual(['hold']);
+      }
+    });
 
   it.each(['status', 'kill', 'send_input', 'unknown MCP'])(
     'recovers archived %s on the original session and admits a real bound timer', async action => {

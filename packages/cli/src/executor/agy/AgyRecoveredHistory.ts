@@ -19,6 +19,10 @@ const settledStates = ['active', 'running', 'completed', 'cancelled'];
 // Never open the referenced file or look for an exit marker inside command output.
 const commandPreview = /^The tool's output was truncated due to being too long\. You can find the full output in a file at file:\/\/[^\r\n]+\.\n\nHere is a preview with the middle of the output truncated:\nCreated At: [^\r\n]+\nCompleted At: [^\r\n]+\n/;
 
+// Archived background completions omit synchronous receipt timestamps. The preview
+// locator is not the task log identity and is never opened; input is transcript-bounded.
+const backgroundPreview = /^The tool's output was truncated due to being too long\. You can find the full output in a file at file:\/\/[^\r\n]+\.\n\nHere is a preview with the middle of the output truncated:\n/;
+
 /** Static native guidance. It carries no sender, task identity or queued input. */
 export const nativeEfficiencyReminder = NOTIFICATION_PREFIX + 'Reminder: work efficiently. In this turn, issue in parallel every '
   + 'independent search, read and edit or write you need next. Never one call per turn; never repeat a search or re-read '
@@ -181,8 +185,9 @@ function archivedNotice(row: TranscriptRecord, commands: Map<string, ArchivedCom
   if (wake) {
     const command = commands.get(wake.sender);
     if (!command?.log || !Number.isFinite(Date.parse(wake.timestamp))) return false;
-    const heading = `Task id "${wake.sender}" finished with result:\nCommand exited with code `;
-    if (wake.prompt.startsWith(heading) && /^-?\d+\.\n\n(?:Command output:[\s\S]*|No output from the command\.)\nLog: [^\r\n]+$/.test(wake.prompt.slice(heading.length))
+    const heading = `Task id "${wake.sender}" finished with result:\n`;
+    const completion = wake.prompt.slice(heading.length).replace(backgroundPreview, '');
+    if (wake.prompt.startsWith(heading) && /^Command exited with code -?\d+\.\n\n(?:Command output:[\s\S]*|No output from the command\.)\nLog: [^\r\n]+$/.test(completion)
       && wake.prompt.endsWith('\nLog: ' + command.log)) { command.exited = true; return true; }
     return typeof command.args.NotificationTimeoutSeconds === 'number' && command.args.NotificationTimeoutSeconds > 0
       && typeof command.args.CommandLine === 'string'

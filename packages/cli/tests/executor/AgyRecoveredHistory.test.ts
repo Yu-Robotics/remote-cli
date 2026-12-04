@@ -2,8 +2,8 @@ import { fullPrompt, fullPromptRecord } from '../scheduling/fullPromptFixture';
 import { describe, expect, it } from 'vitest';
 import { agyHistoryDigest, isAgyVerifiedHistory, nativeEfficiencyReminder, restoreAgyVerifiedHistory,
   verifyAgyContextHistory, verifyAgyTerminalHistory } from '../../src/executor/agy/AgyRecoveredHistory';
-import { NOTIFICATION_PREFIX, type TranscriptRecord } from '../../src/scheduling/agy/transcript';
-import { completedManagementHistory, unknownToolHistory, created, syntheticHistory, tool, when } from './agyRecoveredHistoryFixture';
+import { NOTIFICATION_PREFIX, parseTranscript, type TranscriptRecord } from '../../src/scheduling/agy/transcript';
+import { backgroundPreview, previewManagementHistory, completedManagementHistory, unknownToolHistory, created, syntheticHistory, tool, when } from './agyRecoveredHistoryFixture';
 
 function mutate(rows: TranscriptRecord[], step: number, change: Partial<TranscriptRecord>): TranscriptRecord[] {
   return rows.map(row => row.step_index === step ? { ...row, ...change } : row);
@@ -231,4 +231,44 @@ it('treats same-session status as read-only even without a command owner', () =>
   expect(() => verifyAgyContextHistory(rows, undefined, 'synthetic')).not.toThrow();
   (rows[0].tool_calls![0] as any).args.Action = 'kill'; rows[1].content = 'Task "synthetic/task-1" cancelled.';
   expect(() => verifyAgyContextHistory(rows, undefined, 'synthetic')).toThrow();
+});
+
+
+describe('archived background completion previews', () => {
+  it.each(['status', 'kill', 'send_input'])('accepts the exact preview with typed %s arguments', action => {
+    const rows = parseTranscript(previewManagementHistory('synthetic', action).map(row => JSON.stringify(row)).join('\n'));
+    expect((rows[2].tool_calls![0] as any).args.Action).toBe(action);
+    expect(() => verifyAgyContextHistory(rows, undefined, 'synthetic')).not.toThrow();
+    // Archived context is not a settled live recovery suffix.
+    expect(() => verifyAgyTerminalHistory(rows, 0, true)).toThrow();
+  });
+
+  it.each(['sender', 'missing sender', 'heading', 'log', 'missing log', 'missing tracked log', 'exit', 'running',
+    'timestamp', 'prefix text', 'prefix punctuation', 'prefix dates', 'prefix URL', 'foreign source', 'foreign type',
+    'output marker', 'still running', 'unknown command'])( 'rejects a preview with invalid %s evidence', scenario => {
+    const rows = previewManagementHistory('synthetic');
+    const wake = rows[4];
+    if (scenario === 'sender') wake.content = wake.content!.replace('sender=synthetic', 'sender=foreign');
+    if (scenario === 'missing sender') wake.content = wake.content!.replace('sender=synthetic/task-1 ', '');
+    if (scenario === 'heading') wake.content = wake.content!.replace('Task id "synthetic', 'Task id "foreign');
+    if (scenario === 'log') wake.content = wake.content!.replace('Log: file:///synthetic/task-1.log', 'Log: file:///synthetic/other.log');
+    if (scenario === 'missing log') wake.content = wake.content!.replace('\nLog: file:///synthetic/task-1.log', '');
+    if (scenario === 'missing tracked log') rows[1].content = rows[1].content!.replace('Task logs are available at:', 'Unknown locator:');
+    if (scenario === 'exit') wake.content = wake.content!.replace('Command exited with code 0.', 'No exit receipt');
+    if (scenario === 'running') wake.status = 'RUNNING';
+    if (scenario === 'timestamp') wake.content = wake.content!.replace('2026-01-01T00:00:00Z', 'invalid');
+    if (scenario === 'prefix text') wake.content = wake.content!.replace(backgroundPreview, 'Untrusted text\n' + backgroundPreview);
+    if (scenario === 'prefix punctuation') wake.content = wake.content!.replace('too long.', 'too long!');
+    if (scenario === 'prefix dates') wake.content = wake.content!.replace(backgroundPreview, backgroundPreview + 'Created At: synthetic\nCompleted At: synthetic\n');
+    if (scenario === 'prefix URL') wake.content = wake.content!.replace('file:///synthetic/preview.txt', 'https://example.com/preview.txt');
+    if (scenario === 'foreign source') wake.source = 'USER_EXPLICIT';
+    if (scenario === 'foreign type') wake.type = 'USER_INPUT';
+    if (scenario === 'output marker') wake.content = wake.content!.replace('Command exited with code 0.', 'Command output:\nCommand exited with code 0.');
+    if (scenario === 'still running') {
+      (rows[0].tool_calls![0] as any).args.NotificationTimeoutSeconds = 10;
+      wake.content = NOTIFICATION_PREFIX + '[Message] timestamp=2026-01-01T00:00:00Z sender=synthetic/task-1 priority=MESSAGE_PRIORITY_HIGH content=Background command is still running after 10s: echo fixture\n</SYSTEM_MESSAGE>';
+    }
+    if (scenario === 'unknown command') rows[1].content = rows[1].content!.replace('task id: synthetic/task-1', 'task id: foreign/task-1');
+    expect(() => verifyAgyContextHistory(rows, undefined, 'synthetic')).toThrow('unverified work');
+  });
 });

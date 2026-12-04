@@ -13,6 +13,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 - Corrected deployment, protocol, security, backend-switching, and release instructions; marked superseded plans and test reports as historical.
 
+## [1.6.313] - 2026-12-04
+
+### Fixed
+- Accept AGY's exact truncation-preview banner in archived background-command completion notices, including native typed management arguments. Preserve sender, timestamp, terminal receipt and final task-log identity checks without reading referenced files.
+- Keep recovery admission dependent on a verified context prefix, a verified live terminal suffix and a fully idle native Stop. This CLI fix does not reset an already-latched unsafe host, establish the cause of an earlier missed timer, or change other backends, scheduling APIs or the restored 1.6.310 Router renderer.
+
 ## [1.6.312] - 2026-12-03
 
 ### Changed

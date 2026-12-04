@@ -63,3 +63,13 @@ export function completedManagementHistory(session: string, action = 'status'): 
     { step_index: 5, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', content: 'Finished' },
   ];
 }
+
+// Background completion previews omit the synchronous Created At / Completed At lines.
+export const backgroundPreview = "The tool's output was truncated due to being too long. You can find the full output in a file at file:///synthetic/preview.txt."
+  + '\n\nHere is a preview with the middle of the output truncated:\n';
+
+export function previewManagementHistory(session: string, action = 'send_input'): TranscriptRecord[] {
+  const rows = completedManagementHistory(session, action);
+  rows[4].content = rows[4].content!.replace('finished with result:\n', 'finished with result:\n' + backgroundPreview);
+  return rows;
+}
