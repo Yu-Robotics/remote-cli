@@ -219,13 +219,14 @@ export class LinuxServiceManager extends BaseServiceManager {
       && /[1-9]/.test(duration);
     if (values.KillMode !== 'mixed' || values.KillSignal !== '15' || values.SendSIGKILL !== 'yes'
       || values.FinalKillSignal !== '9' || values.SendSIGHUP !== 'no' || !finiteTimeout
-      || values.ExecStop !== '' || values.ExecStopPost !== '') {
+      || (values.ExecStop ?? '') !== '' || (values.ExecStopPost ?? '') !== '') {
       throw new Error('Effective systemd shutdown policy is incompatible with owned-process shutdown. Review unit overrides; no start or stop was requested.');
     }
   }
 
   private async properties(): Promise<Record<string, string>> {
-    // Empty stop-command properties are omitted unless --all is requested.
+    // Some systemd versions omit empty command arrays even with --all.
+    // Only stop hooks may be absent; required scalar policy checks stay strict.
     const result = await this.runner('systemctl', ['--user', 'show', SERVICE_NAME, '--no-page', '--all']);
     return parseKeyValueOutput(result.stdout);
   }

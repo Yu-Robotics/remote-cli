@@ -12,6 +12,8 @@ From CLI 1.6.204, Claude Code model aliases show the alias name followed by the 
 
 ![Remote CLI architecture](../../docs/images/remote-cli-architecture.png)
 
+From CLI 1.6.314, Linux service commands accept systemd output that omits empty stop-command lists, avoiding false shutdown-policy errors on generated units. Custom stop commands and incompatible signal or timeout settings still block the operation. Update the CLI to receive this fix; a Router-only update does not activate it.
+
 ## Features
 
 - **Remote Control**: Control your local development environment from anywhere via mobile

@@ -131,6 +131,71 @@ describe('ServiceManager', () => {
     return { manager, runner, unitPath, unit, setProperties: (value: string) => { properties = value; } };
   }
 
+  describe.each(['start', 'stop', 'install', 'uninstall'] as const)('Linux %s effective policy', action => {
+    it.each(['both', 'ExecStop', 'ExecStopPost'] as const)('accepts omitted empty hooks: %s', async omitted => {
+      const f = await linuxFixture();
+      const policy = stopPolicy.replace(/^ExecStop(?:Post)?=\n/gm, line =>
+        omitted === 'both' || line === `${omitted}=\n` ? '' : line);
+      f.setProperties(policy + 'ActiveState=inactive\nResult=success\n');
+
+      await f.manager[action]();
+
+      const operation = action === 'install' ? ['enable', '--now'] : [action === 'uninstall' ? 'stop' : action];
+      const calls = f.runner.mock.calls.map(([, args]) => args);
+      expect(calls.slice(0, 3)).toEqual([
+        ['--user', 'daemon-reload'],
+        ['--user', 'show', 'remote-cli', '--no-page', '--all'],
+        ['--user', ...operation, 'remote-cli'],
+      ]);
+      if (action === 'uninstall') {
+        expect(calls).toContainEqual(['--user', 'disable', 'remote-cli']);
+        await expect(fs.access(f.unitPath)).rejects.toMatchObject({ code: 'ENOENT' });
+      } else expect(await fs.readFile(f.unitPath, 'utf8')).toBe(f.unit);
+    });
+
+    it.each(['ExecStop', 'ExecStopPost'] as const)('refuses nonempty %s even with its sibling omitted', async hook => {
+      const f = await linuxFixture();
+      f.setProperties(stopPolicy.replace(/^ExecStop(?:Post)?=\n/gm, '')
+        + `${hook}={ path=/synthetic/stop-hook ; argv[]=/synthetic/stop-hook ; }\n`);
+
+      await expect(f.manager[action]()).rejects.toThrow('Effective systemd shutdown policy');
+
+      expect(f.runner.mock.calls.map(([, args]) => args)).toEqual([
+        ['--user', 'daemon-reload'], ['--user', 'show', 'remote-cli', '--no-page', '--all'],
+      ]);
+      expect(await fs.readFile(f.unitPath, 'utf8')).toBe(f.unit);
+    });
+
+    it.each(['KillMode', 'KillSignal', 'FinalKillSignal', 'SendSIGHUP', 'SendSIGKILL', 'TimeoutStopUSec'])(
+      'still requires scalar property %s when hooks are omitted', async missing => {
+        const f = await linuxFixture();
+        f.setProperties(stopPolicy.split('\n').filter(line =>
+          !line.startsWith(`${missing}=`) && !line.startsWith('ExecStop')).join('\n'));
+
+        await expect(f.manager[action]()).rejects.toThrow('Effective systemd shutdown policy');
+
+        expect(f.runner.mock.calls.map(([, args]) => args)).toEqual([
+          ['--user', 'daemon-reload'], ['--user', 'show', 'remote-cli', '--no-page', '--all'],
+        ]);
+      });
+
+    it.each(['exit failure', 'output overflow'] as const)('propagates show %s despite safe partial stdout', async failure => {
+      const f = await linuxFixture();
+      const error = Object.assign(new Error(`Synthetic show ${failure}`), {
+        code: failure === 'output overflow' ? 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER' : 1,
+        stdout: stopPolicy.replace(/^ExecStop(?:Post)?=\n/gm, ''), stderr: '',
+      });
+      f.runner.mockResolvedValueOnce({ stdout: '', stderr: '' }).mockRejectedValueOnce(error);
+
+      await expect(f.manager[action]()).rejects.toBe(error);
+
+      expect(f.runner.mock.calls.map(([, args]) => args)).toEqual([
+        ['--user', 'daemon-reload'], ['--user', 'show', 'remote-cli', '--no-page', '--all'],
+      ]);
+      expect(await fs.readFile(f.unitPath, 'utf8')).toBe(f.unit);
+    });
+  });
+
   it.each(['start', 'stop', 'install'] as const)('migrates an exact legacy unit before %s without rewriting its captured environment on start/stop', async action => {
     const f = await linuxFixture();
     const legacy = f.unit.replace('KillMode=mixed\nTimeoutStopSec=90s\n', '')

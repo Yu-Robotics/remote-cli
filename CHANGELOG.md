@@ -13,6 +13,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 - Corrected deployment, protocol, security, backend-switching, and release instructions; marked superseded plans and test reports as historical.
 
+## [1.6.314] - 2026-12-04
+
+### Fixed
+- Accept omitted empty `ExecStop` and `ExecStopPost` command lists in successful systemd property output, including output requested with `--all`, so generated Linux user services can start, stop, install and uninstall without a false shutdown-policy rejection. Continue rejecting nonempty stop hooks, missing required scalar properties, incompatible signal or timeout settings, and failed property queries.
+
 ## [1.6.313] - 2026-12-04
 
 ### Fixed
