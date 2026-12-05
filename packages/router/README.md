@@ -447,10 +447,14 @@ Inspection, ready-lane admission, and idle closure reconcile only that thread's
 owned lanes; safe file-reclamation checks remain independent. This is local CLI
 behavior, not a Router-side merge, content comparison, or new protocol requirement.
 From CLI 1.6.136, the CLI checks durable artifact disposition before successful
-coordinator completion and can resume the same session for at most two closeout
-rounds. Missing, invalid, pending, or unretained recovery state fails the final
-response if unresolved, with task IDs and available output commits, while preserving
-artifacts. A deliberate retain settles the decision without claiming delivery.
+coordinator completion. From CLI 1.6.317, each unresolved artifact permits at most
+two offered closeout rounds, with a request-wide safety cap of 26 closeout continuations.
+Sequential disposed stages leave fresh artifacts their own allowance; spent attempts
+remain keyed by task ID across status changes, reappearance, and new workers.
+Result-only continuations and model retries do not spend attempts. Checks repeat after
+backoff. Exhaustion identifies exhausted versus blocked artifacts while preserving
+files; manual recovery and quarantine retain their separate stops. A deliberate retain
+settles the decision without claiming delivery.
 The Router renders existing progress/error messages; no new protocol, automatic
 merge, or old-request replay is introduced. Older CLIs keep their current behavior.
 

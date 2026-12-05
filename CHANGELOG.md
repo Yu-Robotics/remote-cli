@@ -13,6 +13,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 - Corrected deployment, protocol, security, backend-switching, and release instructions; marked superseded plans and test reports as historical.
 
+## [1.6.317] - 2026-12-05
+
+### Fixed
+- Count automatic delegated-artifact closeout attempts per immutable task ID, allowing sequential implemented, reviewed, and fixed stages to continue after earlier artifacts are disposed. Each unresolved artifact retains its two-attempt allowance across status changes, reappearance, and new worker launches.
+- Recheck quarantine, manual recovery, and exhausted obligations after backoff. Report exhausted artifacts separately from fresh blocked artifacts, without charging execution retries or result-only continuations. Preserve launch/tool limits and bound each request to 26 offered closeout continuations.
+
 ## [1.6.316] - 2026-12-05
 
 ### Added

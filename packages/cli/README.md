@@ -659,13 +659,15 @@ From CLI 1.6.136, a code-enforced final check reads validated durable artifacts
 for current Git workers and durable unresolved artifacts from the matching thread
 and workspace generation. No-change, applied, and explicitly
 retained outcomes pass; unread results and unresolved artifacts are separate checks.
-Actionable pending, missing, invalid, or unretained recovery state continues in
-at most two additional coordinator closeout rounds per request from CLI 1.6.306,
-without replaying the request or attachments. New workers and partial progress do
-not reset this limit. Remaining obligations end the request with a failure and are
-preserved for explicit later handling. Preserved non-retryable recovery holds end
-the request with a failure.
-From CLI 1.6.305, unconfirmed worker cleanup that quarantines the delivery workspace ends automatic closeout immediately with a failure and the affected task IDs. No further model rounds or artifact actions are attempted in that request. Files, pending artifacts, recovery evidence, and workspace guards remain intact. From CLI 1.6.308, supported executors re-probe the same owned handle in the background (and on `/abort` or execution checks) to resume finalization and release slots/leases once exit confirms without requiring a CLI restart, while historical pre-collect missing-artifact lanes are silently retired via a durable metadata-only sidecar without removing files or relaxing the two-round closeout limit for real pending/recovery artifacts. Live foreign writers and uncertain ownership metadata remain fenced.
+From CLI 1.6.317, each actionable pending, missing, invalid, or unretained recovery
+artifact permits at most two offered closeout rounds, with a request-wide safety cap
+of 26 closeout continuations. Sequential disposed stages leave fresh artifacts their
+own allowance. Attempts remain keyed by task ID across status changes, reappearance,
+new workers, and partial progress. Result-only continuations and model retries do not
+spend attempts; the original request and attachments are not replayed. Checks repeat
+after backoff. Exhaustion identifies exhausted versus blocked artifacts and preserves
+all files for later handling. Manual recovery and quarantine retain separate stops.
+From CLI 1.6.305, unconfirmed worker cleanup that quarantines the delivery workspace ends automatic closeout immediately with a failure and the affected task IDs. No further model rounds or artifact actions are attempted in that request. Files, pending artifacts, recovery evidence, and workspace guards remain intact. From CLI 1.6.308, supported executors re-probe the same owned handle in the background (and on `/abort` or execution checks) to resume finalization and release slots/leases once exit confirms without requiring a CLI restart, while historical pre-collect missing-artifact lanes are silently retired via a durable metadata-only sidecar without removing files or bypassing the closeout allowance for real pending/recovery artifacts. Live foreign writers and uncertain ownership metadata remain fenced.
 Coordinator errors, abort, and shutdown do not start more closeout rounds. This
 does not guarantee functional correctness or replay old tasks. Retained artifacts
 survive disposable checkout removal.

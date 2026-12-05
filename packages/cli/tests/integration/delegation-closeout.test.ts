@@ -147,6 +147,187 @@ describe('code-enforced delegated artifact closeout', { timeout: 30_000 }, () =>
     }
   });
 
+  const dispose = async (id: string, action: 'apply' | 'retain') => {
+    const view = await call('remote_cli_integrate', { taskId: id, action: 'inspect' });
+    return call('remote_cli_integrate', { taskId: id, action, expectedRevision: view.revision });
+  };
+  const offers = (prompt: string) => JSON.parse(prompt.slice(prompt.lastIndexOf('\n\n') + 2)) as Array<{
+    taskId: string; closeoutAttempt: number; maxCloseoutAttempts: number;
+  }>;
+
+  it.each(['apply', 'retain'] as const)('finishes three sequential stages with real %s and an unread final result', async action => {
+    const ids: string[] = [];
+    workerWork = async cwd => {
+      await fs.writeFile(path.join(cwd, `stage-${workerExecutions}.txt`), `stage ${workerExecutions}\n`);
+      return { success: true, output: `Stage ${workerExecutions} completed` };
+    };
+    main.execute.mockReset().mockImplementation(async (prompt: string) => {
+      if (ids.length) {
+        expect(offers(prompt)).toEqual([expect.objectContaining({ taskId: ids.at(-1), closeoutAttempt: 1, maxCloseoutAttempts: 2 })]);
+        expect(prompt).not.toContain('round 3 of 2');
+        if (ids.length === 3) expect(prompt).toContain('Stage 3 completed');
+        await dispose(ids.at(-1)!, action);
+      }
+      if (ids.length < 3) ids.push(await delegate(ids.length !== 2));
+      return { success: true };
+    });
+    await run();
+    expect(main.execute).toHaveBeenCalledTimes(4);
+    expect(response()).toMatchObject({ success: true });
+    for (let i = 0; i < ids.length; i++) {
+      expect(await artifact(ids[i])).toMatchObject({ disposition: action === 'apply' ? 'applied' : 'retained' });
+      if (action === 'apply') expect(await fs.readFile(path.join(fixture.root, `stage-${i + 1}.txt`), 'utf8')).toBe(`stage ${i + 1}\n`);
+    }
+    expect(main.execute.mock.calls.filter(([prompt]: [string]) => prompt.includes('Stage 3 completed'))).toHaveLength(1);
+    expect(JSON.stringify(frames('parent'))).not.toContain('The coordinator could not finish its reply');
+  });
+
+  it.each([true, false])('bounds overlapping artifacts independently (resolve final=%s)', async resolveFinal => {
+    const ids: string[] = [];
+    vi.spyOn(closeout, 'waitForArtifactCloseout').mockResolvedValue(undefined);
+    main.execute.mockReset()
+      .mockImplementationOnce(async () => { ids.push(await delegate(), await delegate()); return { success: true }; })
+      .mockImplementationOnce(async (prompt: string) => {
+        expect(offers(prompt).map(item => item.closeoutAttempt)).toEqual([1, 1]);
+        await retain(ids[0]); ids.push(await delegate()); return { success: true };
+      })
+      .mockImplementationOnce(async (prompt: string) => {
+        expect(offers(prompt)).toEqual([
+          expect.objectContaining({ taskId: ids[1], closeoutAttempt: 2 }),
+          expect.objectContaining({ taskId: ids[2], closeoutAttempt: 1 }),
+        ]);
+        await retain(ids[1]); return { success: true };
+      })
+      .mockImplementationOnce(async (prompt: string) => {
+        expect(offers(prompt)).toEqual([expect.objectContaining({ taskId: ids[2], closeoutAttempt: 2 })]);
+        if (resolveFinal) await retain(ids[2]);
+        return { success: true };
+      });
+    await run();
+    expect(main.execute).toHaveBeenCalledTimes(4);
+    expect(response().success).toBe(resolveFinal);
+    if (!resolveFinal) expect(response().error).toContain(`${ids[2]} (claude): pending (2/2 attempts exhausted)`);
+  });
+
+  it('keeps stuck artifact debt despite resolved siblings and preserves fresh unread output', async () => {
+    let stuck = '', sibling = '', fresh = '';
+    main.execute.mockReset()
+      .mockImplementationOnce(async () => { stuck = await delegate(); sibling = await delegate(); return { success: true }; })
+      .mockImplementationOnce(async () => { await retain(sibling); sibling = await delegate(); return { success: true }; })
+      .mockImplementationOnce(async () => { await retain(sibling); fresh = await delegate(false); return { success: true }; });
+    await run();
+    expect(main.execute).toHaveBeenCalledTimes(3);
+    expect(response()).toMatchObject({ success: false });
+    expect(response().error).toContain(`${stuck} (claude): pending (2/2 attempts exhausted)`);
+    expect(response().error).toContain(`${fresh} (claude): pending (0/2 attempts; blocked by exhausted obligation)`);
+    expect(await artifact(stuck)).toMatchObject({ disposition: 'pending' });
+    expect(await artifact(fresh)).toMatchObject({ disposition: 'pending' });
+    expect(frames('parent').filter((frame: any) => typeof frame.chunk === 'string'
+      && frame.chunk.includes('The coordinator could not finish its reply'))).toHaveLength(1);
+  });
+
+  it.each(['workspace-quarantined', 'manual-recovery'] as const)('rechecks %s revealed during backoff', async status => {
+    const begin = (handler as any).delegation.begin.bind((handler as any).delegation);
+    let afterWait = false;
+    vi.spyOn((handler as any).delegation, 'begin').mockImplementation((parent: any) => {
+      const scope = begin(parent);
+      const check = scope.checkArtifactCloseout.bind(scope);
+      scope.checkArtifactCloseout = async () => {
+        const issues = await check();
+        return afterWait ? issues.map((issue: any) => ({ ...issue, status })) : issues;
+      };
+      return scope;
+    });
+    const offered = vi.spyOn(closeout.ArtifactCloseoutContinuation.prototype, 'recordOffered');
+    vi.spyOn(closeout, 'waitForArtifactCloseout').mockImplementation(async () => { afterWait = true; });
+    await run();
+    expect(main.execute).toHaveBeenCalledTimes(2);
+    expect(offered).toHaveBeenCalledOnce();
+    expect(response()).toMatchObject({ success: false, error: expect.stringContaining(
+      status === 'workspace-quarantined' ? 'Worker cleanup could not be confirmed' : 'requires manual recovery') });
+    expect(await artifact()).toMatchObject({ disposition: 'pending' });
+  });
+
+  it('rejects an exhausted identity that reappears during a later backoff', async () => {
+    const begin = (handler as any).delegation.begin.bind((handler as any).delegation);
+    let checks = 0;
+    vi.spyOn((handler as any).delegation, 'begin').mockImplementation((parent: any) => {
+      const scope = begin(parent);
+      scope.checkArtifactCloseout = async () => {
+        checks++;
+        // Offer A twice, then briefly observe only B; A returns during B's backoff.
+        const id = checks <= 3 || checks >= 6 ? 'artifact-a' : 'artifact-b';
+        return [{ taskId: id, backend: 'claude', status: checks === 3 ? 'unavailable' : 'pending' }];
+      };
+      return scope;
+    });
+    vi.spyOn(closeout, 'waitForArtifactCloseout').mockResolvedValue(undefined);
+    await run();
+    expect(main.execute).toHaveBeenCalledTimes(4);
+    expect(response()).toMatchObject({ success: false, error: expect.stringContaining('artifact-a (claude): pending (2/2 attempts exhausted)') });
+    expect(await artifact()).toMatchObject({ disposition: 'pending' });
+  });
+
+  it('bounds fresh externally observed obligations by the total continuation safety limit', async () => {
+    const begin = (handler as any).delegation.begin.bind((handler as any).delegation);
+    let checks = 0;
+    vi.spyOn((handler as any).delegation, 'begin').mockImplementation((parent: any) => {
+      const scope = begin(parent);
+      scope.checkArtifactCloseout = async () => [{ taskId: `external-${++checks}`, backend: 'claude', status: 'pending' }];
+      return scope;
+    });
+    await run();
+    expect(main.execute).toHaveBeenCalledTimes(27);
+    expect(workerExecutions).toBe(1);
+    expect(response()).toMatchObject({ success: false, error: expect.stringContaining('stopped after 26 closeout continuations') });
+    expect(response().error).toContain('external-27 (claude): pending (0/2 attempts; request safety limit reached)');
+    expect(await artifact()).toMatchObject({ disposition: 'pending' });
+  });
+
+  it('does not charge manual recovery alongside an exhausted actionable artifact', async () => {
+    const begin = (handler as any).delegation.begin.bind((handler as any).delegation);
+    vi.spyOn((handler as any).delegation, 'begin').mockImplementation((parent: any) => {
+      const scope = begin(parent);
+      const check = scope.checkArtifactCloseout.bind(scope);
+      scope.checkArtifactCloseout = async () => [...await check(), { taskId: 'manual-artifact', backend: 'claude', status: 'manual-recovery' }];
+      return scope;
+    });
+    vi.spyOn(closeout, 'waitForArtifactCloseout').mockResolvedValue(undefined);
+    await run();
+    expect(main.execute).toHaveBeenCalledTimes(3);
+    expect(main.execute.mock.calls[1][0]).not.toContain('manual-artifact');
+    expect(main.execute.mock.calls[2][0]).not.toContain('manual-artifact');
+    expect(response().error).toContain('2/2 attempts exhausted');
+    expect(response().error).toContain('manual-artifact (claude): manual-recovery (manual recovery required)');
+  });
+
+  it('delivers unread results without spending attempts when backoff resolves all artifacts', async () => {
+    const ids: string[] = [];
+    const offered = vi.spyOn(closeout.ArtifactCloseoutContinuation.prototype, 'recordOffered');
+    main.execute.mockReset()
+      .mockImplementationOnce(async () => { ids.push(await delegate()); return { success: true }; })
+      .mockImplementationOnce(async () => { ids.push(await delegate(false)); return { success: true }; })
+      .mockImplementationOnce(async (prompt: string) => {
+        expect(prompt).toContain('Fixture worker result');
+        expect(prompt).not.toContain('artifact closeout requires attention');
+        expect(prompt).toContain(ids[1]);
+        return { success: true };
+      });
+    vi.spyOn(closeout, 'waitForArtifactCloseout').mockImplementation(async () => {
+      const manager = new DelegatedWorkspaceManager();
+      const owner = { threadId: threads.getDefaultThread().id, cwd: fixture.root, workspaceGeneration: 0 };
+      for (const id of ids) {
+        const view = await manager.integrate(owner, id, 'inspect', undefined) as { revision: string };
+        await manager.integrate(owner, id, 'retain', view.revision);
+      }
+    });
+    await run();
+    expect(response()).toMatchObject({ success: true });
+    expect(main.execute).toHaveBeenCalledTimes(3);
+    expect(offered).toHaveBeenCalledOnce();
+    for (const id of ids) expect(await artifact(id)).toMatchObject({ disposition: 'retained' });
+  });
+
   it('stops after two unresolved closeout rounds without applying or discarding work', async () => {
     const wait = vi.spyOn(closeout, 'waitForArtifactCloseout').mockResolvedValue(undefined);
     await run();
@@ -560,6 +741,7 @@ describe('code-enforced delegated artifact closeout', { timeout: 30_000 }, () =>
     expect(await artifact()).toMatchObject({ disposition: 'pending' });
     const request = 'Keep the previous worker changes without applying them.';
     main.execute.mockImplementationOnce(async (_prompt: string, options: ExecuteOptions) => {
+      await expect(call('remote_cli_result', { taskId, waitSeconds: 0 })).rejects.toThrow('Task does not belong to this parent request');
       const result = await retain(taskId);
       options.onStream?.(`Worker output: ${result.disposition} (${result.taskId})`);
       return { success: true };

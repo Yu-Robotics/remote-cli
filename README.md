@@ -1628,17 +1628,21 @@ waits for tool calls and worker cleanup, recognizes historical delivery, and rea
 validated durable receipts; reading a result or claiming completion is not enough.
 No-change, applied, and explicitly retained artifacts pass. Pending changes,
 failed collection, unavailable records, and unretained recovery state remain
-unresolved until verified closeout. From CLI 1.6.306, each request permits at most
-two additional artifact closeout rounds, restoring the limit removed in 1.6.241.
-Completed worker work, the original request, and attachments are not replayed.
-The first continuation is immediate; an unchanged obligation waits one second before
-the second. New workers and partial progress do not reset the round limit.
-If obligations remain after round two, the request ends with a failure listing them.
+unresolved until verified closeout. From CLI 1.6.317, each unresolved artifact permits
+at most two offered automatic closeout rounds, with a request-wide safety cap of 26
+closeout continuations. Disposed stages do not consume a fresh artifact's allowance.
+Attempts are keyed by task ID and never reset within the request, including status
+changes, reappearance, new workers, or partial progress. Result-only continuations
+and model retries do not spend closeout attempts. Completed worker work, the original
+request, and attachments are not replayed. The first continuation is immediate;
+unchanged obligations use bounded backoff. Checks run again after waiting.
+An exhausted obligation stops the request and identifies both exhausted and blocked
+artifacts; manual recovery and quarantined workspaces keep their separate safety stops.
 Files, artifacts, and recovery evidence remain preserved for explicit later handling. From CLI 1.6.298, when the only remaining
 obligations are missing artifacts whose checkouts are explicitly preserved for manual
 recovery, the request ends with an error identifying those tasks. Review them locally
 with `remote-cli delegation storage scan`. Other actionable artifacts are handled first.
-From CLI 1.6.305, unconfirmed worker cleanup that quarantines the delivery workspace ends automatic closeout immediately with a failure and the affected task IDs. No further model rounds or artifact actions are attempted in that request. Files, pending artifacts, recovery evidence, and workspace guards remain intact. From CLI 1.6.308, when the executor supports managed process-group exit confirmation, the CLI performs bounded background exit re-probes on the same owned executor handle (also triggerable via `/abort` or a subsequent execution check on that workspace, without ever signaling a raw stored PID); once exit confirms, post-exit finalization resumes once, global capacity and workspace leases are released, and queued tasks proceed without requiring a CLI restart. Backends without process-group confirmation, unconfirmable OS hangs, live foreign writers (which block execution host-wide), and uncertain ownership metadata (such as legacy placeholders, corrupted records, interrupted reservations, or Windows pre-reboot child journals) remain fenced until resolved or rebooted. Also from CLI 1.6.308, historical pre-collect missing-artifact lanes from prior CLI lifetimes (strict `ENOENT` with an existing `artifacts/` directory, dirty lane state, no holds or live ownership) are silently retired via a durable metadata-only sidecar bound to `(laneId, taskId)` without deleting files or changing the fixed two-round closeout limit for real pending or recovery artifacts.
+From CLI 1.6.305, unconfirmed worker cleanup that quarantines the delivery workspace ends automatic closeout immediately with a failure and the affected task IDs. No further model rounds or artifact actions are attempted in that request. Files, pending artifacts, recovery evidence, and workspace guards remain intact. From CLI 1.6.308, when the executor supports managed process-group exit confirmation, the CLI performs bounded background exit re-probes on the same owned executor handle (also triggerable via `/abort` or a subsequent execution check on that workspace, without ever signaling a raw stored PID); once exit confirms, post-exit finalization resumes once, global capacity and workspace leases are released, and queued tasks proceed without requiring a CLI restart. Backends without process-group confirmation, unconfirmable OS hangs, live foreign writers (which block execution host-wide), and uncertain ownership metadata (such as legacy placeholders, corrupted records, interrupted reservations, or Windows pre-reboot child journals) remain fenced until resolved or rebooted. Also from CLI 1.6.308, historical pre-collect missing-artifact lanes from prior CLI lifetimes (strict `ENOENT` with an existing `artifacts/` directory, dirty lane state, no holds or live ownership) are silently retired via a durable metadata-only sidecar bound to `(laneId, taskId)` without deleting files or bypassing the closeout allowance for real pending or recovery artifacts.
 During automatic retries the request stays busy and queued work
 waits. Use `/abort` to stop, or `/clear` to retire the conversation; shutdown also
 cancels a pending wait without another model turn. Unrelated backend failures keep
