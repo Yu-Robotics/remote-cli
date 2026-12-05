@@ -465,6 +465,129 @@ describe('FeishuLongConnHandler', () => {
     return { manager, threads, notify, binding, offer };
   }
 
+  it('retains the source controls and opener when adaptive admission has no room', async () => {
+    const { manager, threads } = adaptiveFixture(2);
+    vi.spyOn(manager, 'responseControls').mockReturnValue(undefined);
+    try {
+      expect(await handler.finalizeStreamingMessage('fallback-source', [], undefined, 'owner', undefined, 'default', threads, 'thread-0')).toBe(true);
+      const wire = mockClient.im.message.patch.mock.calls.at(-1)[0].data.content;
+      expect(wire).toContain('switch_thread');
+      expect(wire).toContain('new_thread');
+      expect(wire).toContain('thread_manager_open');
+      expect(manager.hasResponse('fallback-source')).toBe(false);
+    } finally { await manager.stop(); }
+  });
+
+  it('uses identical thread rows for source, remote reply groups and the manager overview', async () => {
+    const { manager, threads, binding } = adaptiveFixture(2);
+    const summaries = [
+      { id: 'default', name: 'default', workspaceName: 'Workshop', backend: 'codex', status: 'idle' },
+      { id: 'ten', name: 'thread-10', workspaceName: 'Workshop', backend: 'codex', status: 'idle' },
+      { id: 'custom', name: 'Review', workspaceName: 'Studio', backend: 'agy', status: 'idle' },
+      { id: 'two', name: 'thread-2', workspaceName: 'Studio', backend: 'claude', status: 'idle' },
+    ];
+    threads.splice(0, threads.length, ...summaries as any);
+    binding.activeDeviceId = 'device-1';
+    mockBindingManager.getThreadSelection.mockReturnValue({ status: 'valid', threadId: 'two' });
+    const rows = (elements: any[]) => elements.filter(element => element.tag === 'column_set');
+    const buttons = (elements: any[]) => rows(elements).flatMap(row => row.columns.flatMap((column: any) => column.elements));
+    const presentation = (controls: any[]) => controls.map(({ text, type, disabled }) => ({ text, type, disabled }));
+    const expected = (handler as any).createThreadSwitchElements(summaries, 'two', undefined, [], false);
+    const expectedButtons = buttons(expected);
+    expect(expectedButtons.map(button => button.text.content)).toEqual([
+      'default · Workshop · Codex', '✓ 2 · Studio · Claude', 'Review · Studio · AGY', '10 · Workshop · Codex', '+ New',
+    ]);
+    try {
+      const response = manager.responseControls('owner', 'device-0', () => [])!;
+      await manager.open('owner');
+      const overview: any = [...(manager as any).cards.values()][0];
+      const overviewElements = await (manager as any).render(overview);
+      for (const [card, elements] of [[(manager as any).responses.get(response.token), response.elements], [overview, overviewElements]]) {
+        expect(elements.some((element: any) => element.tag === 'button')).toBe(false);
+        const remoteButtons = buttons(elements).filter(button => {
+          const offer = card.offers.get(button.behaviors[0].value.op);
+          return offer?.binding?.deviceId === 'device-1' && ['select', 'new'].includes(offer.op);
+        });
+        expect(presentation(remoteButtons)).toEqual(presentation(expectedButtons));
+        for (const [index, control] of remoteButtons.entries()) {
+          const value = control.behaviors[0].value;
+          expect(value.action).toBe('thread_manager');
+          expect(value).not.toHaveProperty('threadId');
+          const offer = card.offers.get(value.op);
+          expect(offer.binding.deviceId).toBe('device-1');
+          if (index < 4) expect(offer.threadId).toBe(expectedButtons[index].behaviors[0].value.threadId);
+        }
+        const threadRows = rows(elements).filter(row => row.columns.some((column: any) => remoteButtons.includes(column.elements[0])));
+        expect(threadRows.map(row => row.columns.length)).toEqual([3, 2]);
+        expect(threadRows.at(-1).columns.at(-1).elements[0].text.content).toBe('+ New');
+        for (const row of rows(elements)) {
+          expect(row.flex_mode).toBe('stretch');
+          expect(row.columns.length).toBeLessThanOrEqual(3);
+          expect(row.columns.every((column: any) => column.width === 'auto')).toBe(true);
+        }
+        const refreshRow = rows(elements).find(row => row.columns.some((column: any) => column.elements[0].text.content === 'Refresh threads'));
+        expect(refreshRow.columns.map((column: any) => column.elements[0].text.content)).toEqual(['Refresh threads', 'Threads & device']);
+        expect(JSON.stringify(elements)).not.toContain('Inventory received:');
+      }
+    } finally { await manager.stop(); }
+  });
+
+  it('keeps packed controls interactive with inline files, worker decoration and a large multibyte result', async () => {
+    const { manager, threads, notify } = adaptiveFixture(2);
+    const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'packed-file-worker-')));
+    const delivered = new Map<string, string>();
+    let sequence = 0;
+    mockClient.im.message.patch.mockImplementation(async ({ path: target, data }) => {
+      delivered.set(target.message_id, data.content); return { code: 0 };
+    });
+    mockClient.im.message.create.mockImplementation(async ({ data }) => {
+      const id = `packed-${++sequence}`; delivered.set(id, data.content); return { code: 0, data: { message_id: id } };
+    });
+    const inline = new InlineFileCards(path.join(root, 'journal'), { owns: async () => true,
+      rows: identity => [{ ...identity, id: 'file', name: 'result.txt', generation: 1, status: 'ready', op: 'get' as const, size: 1, expiresAt: Date.now() + 60000 }],
+      patch: async (id, content) => { delivered.set(id, content); } });
+    handler.inlineFiles = inline;
+    const send = vi.fn(async () => true);
+    const workers = new WorkerContextCards({ ownsDevice: async () => true, available: () => true, send,
+      refresh: (card, root) => handler.refreshWorkerContextCard(card, root) });
+    handler.workerContexts = workers;
+    const workerId = workers.register({ openId: 'owner', deviceId: 'device-0', threadId: 'thread-0', laneId: 'lane', generation: 0 })!;
+    const content = '\u{1f680}'.repeat(720000);
+    try {
+      await inline.admit({ rootId: 'packed-root', messageId: 'request', openId: 'owner', deviceId: 'device-0', epoch: 'binding', threadId: 'thread-0' });
+      expect(await handler.finalizeStreamingMessage('packed-root', [{ tag: 'markdown', content }, workerContextControl(workerId)],
+        undefined, 'owner', undefined, 'default', threads, 'thread-0')).toBe(true);
+      const card: any = [...(manager as any).responses.values()][0];
+      expect(delivered.size).toBeGreaterThan(1);
+      await manager.refreshResponse(card.cardId);
+      expect(manager.hasResponse(card.cardId)).toBe(true); expect(notify).not.toHaveBeenCalled();
+      const last = JSON.parse(delivered.get(card.cardId)!).body.elements;
+      expect(JSON.stringify(last)).toContain('assistant_threads');
+      expect(JSON.stringify(last)).toContain('thread_manager_open');
+      expect(JSON.stringify(last)).toContain('result.txt');
+      expect(JSON.stringify(last)).toContain(workerId);
+      const controls = last.filter((element: any) => element.tag === 'column_set');
+      expect(controls.length).toBeGreaterThan(0);
+      const rendered = controls.flatMap((row: any) => row.columns.flatMap((column: any) => column.elements))
+        .map((button: any) => button.behaviors?.[0]?.value).filter((value: any) => value?.action === 'thread_manager');
+      expect(new Set(rendered.map((value: any) => value.op))).toEqual(new Set(card.offers.keys()));
+      for (const wire of delivered.values()) {
+        const elements = JSON.parse(wire).body.elements;
+        expect(Buffer.byteLength(wire)).toBeLessThanOrEqual(2_900_000);
+        expect((handler as any).countTaggedNodes(elements, true)).toBeLessThanOrEqual(180);
+        expect((handler as any).countTaggedNodes(elements.filter((element: any) => element.element_id !== 'output_files_inline'), true)).toBeLessThanOrEqual(140);
+      }
+      const body = [...delivered.values()].flatMap(wire => JSON.parse(wire).body.elements)
+        .filter((element: any) => element.content?.startsWith('\u{1f680}')).map((element: any) => element.content).join('');
+      expect(body === content).toBe(true);
+      await workers.click('owner', workerId, card.cardId);
+      expect(send).toHaveBeenCalledOnce();
+      await workers.resolve('device-0', { messageId: send.mock.calls[0][1].messageId, success: true });
+      await manager.refreshResponse(card.cardId);
+      expect(delivered.get(card.cardId)).toContain('Context cleared');
+    } finally { await manager.stop(); await inline.destroy(); await fs.rm(root, { recursive: true, force: true }); }
+  });
+
   it.each([165, 168, 169, 177, 180])('keeps %i-node delivered adaptive cards usable at the actual boundary', async nodes => {
     const { manager, threads, notify } = adaptiveFixture(1);
     try {

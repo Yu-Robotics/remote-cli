@@ -1,3 +1,4 @@
+import { buttonRows, packButtonRuns, threadButtonLabel, orderThreadsForDisplay, newThreadPresentation } from '../feishu/ThreadButtonLayout';
 import { adaptiveDeviceLayout, withinCardBudget } from './AdaptiveDeviceLayout';
 import { randomUUID } from 'crypto';
 import type { WebSocket } from 'ws';
@@ -217,7 +218,7 @@ export class UnifiedThreadManager {
   /** Prepare only cached display state. Bind to the actual delivered card before accepting callbacks. */
   responseControls(owner: string, sourceDevice: string, sourceElements: () => any[], nodes = 100, bytes = 48000): { token: string; elements: any[] } | undefined {
     const source = this.deps.store.getBindingLifetime(owner, sourceDevice, 'card');
-    if (!source) return;
+    if (!source || !withinCardBudget([...sourceElements(), managerOpener()], nodes, bytes)) return;
     const card: ManagerCard = { owner, token: randomUUID(), expires: Date.now() + TTL, offers: new Map(),
       page: 0, revision: 0, expanded: new Set(), visible: [], response: { source, sourceElements, nodes, bytes } };
     this.responses.set(card.token, card); this.trim(this.responses, 2500, 50);
@@ -247,24 +248,27 @@ export class UnifiedThreadManager {
   private group(card: ManagerCard, device: string, expanded: boolean): any[] {
     const binding = this.deps.store.getBindingLifetime(card.owner, device, 'card'); if (!binding) return [];
     const view = this.view(card.owner, device), online = this.online(card.owner, device);
-    const elements = [markdown(`**${this.deps.display.label(card.owner, device)}** · ${online ? `online · ${view.state}` : 'offline'}${view.stale ? ' · stale/unknown' : ''}${view.observedAt ? `\nInventory received: ${new Date(view.observedAt).toISOString()}` : '\nInventory not yet known.'}`)];
-    if (!expanded) return [...elements, this.offer(card, online ? 'Expand' : 'Threads & device', { op: online ? 'expand' : 'detail', binding })];
+    const state = !online ? 'offline' : view.state === 'complete' && !view.stale ? 'online' : `online · ${view.state}`;
+    const elements = [markdown(`**${this.deps.display.label(card.owner, device)}** · ${state}${view.stale ? ' · stale/unknown' : ''}`)];
+    if (!expanded) return [...elements, ...buttonRows([this.offer(card, online ? 'Expand' : 'Threads & device', { op: online ? 'expand' : 'detail', binding })])];
     const active = this.deps.store.getUserBinding(card.owner)?.activeDeviceId;
     const selected = this.deps.bindings.getThreadSelection(card.owner, device);
-    for (const thread of (view.threads ?? []).slice(0, 10)) {
+    const threads: any[] = [];
+    for (const thread of orderThreadsForDisplay(view.threads ?? []).slice(0, 10)) {
       const chosen = active === device && (selected.status === 'valid' ? selected.threadId === thread.id : selected.status === 'none' && thread.name === 'default');
-      elements.push({ ...this.offer(card, `${chosen ? '✓ ' : ''}${thread.name}`, { op: 'select', binding, threadId: thread.id }, !online), type: chosen ? 'primary' : 'default' });
+      threads.push({ ...this.offer(card, threadButtonLabel(thread, chosen), { op: 'select', binding, threadId: thread.id }, !online), type: chosen ? 'primary' : 'default' });
     }
-    elements.push(this.offer(card, '+ New', { op: 'new', binding }, !online || !view.stale && (view.threads?.length ?? 0) >= MAX_THREADS),
-      this.offer(card, 'Refresh threads', { op: 'refresh', binding }),
+    const next = newThreadPresentation(view.threads?.length ?? 0, !online, view.stale);
+    elements.push(...buttonRows([...threads, this.offer(card, next.label, { op: 'new', binding }, next.disabled)]));
+    elements.push(this.offer(card, 'Refresh threads', { op: 'refresh', binding }),
       this.offer(card, (view.threads?.length ?? 0) > 10 ? 'More threads' : 'Threads & device', { op: 'detail', binding }));
     if (card.expanded.has(device)) elements.push(this.offer(card, 'Collapse', { op: 'collapse', binding }));
-    return elements;
+    return packButtonRuns(elements);
   }
   private renderResponse(card: ManagerCard): any[] {
     card.offers.clear(); card.visible = [];
     const response = card.response!, layout = this.layout(card); card.page = layout.page;
-    const source = response.sourceElements(), tail = [managerOpener()];
+    const source = response.sourceElements(), navigation = [managerOpener()];
     if (!this.online(card.owner, response.source.deviceId)) {
       const disable = (value: any) => {
         if (!value || typeof value !== 'object') return;
@@ -273,9 +277,19 @@ export class UnifiedThreadManager {
       };
       disable(source);
     }
-    if (card.offline) tail.unshift(this.offer(card, 'Online devices', { op: 'overview', page: 0 }));
-    else if (layout.offlineCount) tail.unshift(this.offer(card, `Offline devices (${layout.offlineCount})`, { op: 'offline', page: 0 }));
-    if (layout.pages > 1) this.pages(card, tail, layout.pages);
+    if (card.offline) navigation.unshift(this.offer(card, 'Online devices', { op: 'overview', page: 0 }));
+    else if (layout.offlineCount) navigation.unshift(this.offer(card, `Offline devices (${layout.offlineCount})`, { op: 'offline', page: 0 }));
+    if (layout.pages > 1) this.pages(card, navigation, layout.pages);
+    let tail = packButtonRuns(navigation);
+    if (!withinCardBudget([...source, ...tail], response.nodes, response.bytes)) {
+      // Optional navigation cannot displace the original source or required manager entry.
+      card.offers.clear();
+      tail = buttonRows([managerOpener()]);
+      if (!withinCardBudget([...source, ...tail], response.nodes, response.bytes)) tail = [managerOpener()];
+    }
+    if (!withinCardBudget([...source, ...tail], response.nodes, response.bytes)) {
+      throw new Error('Thread controls exceed the available card space. Reopen /thread.');
+    }
     const elements = [...source];
     for (const item of layout.devices) {
       if (item.deviceId === response.source.deviceId) continue;
@@ -307,7 +321,7 @@ export class UnifiedThreadManager {
     const selectedName = active && selected?.status === 'valid'
       ? this.view(card.owner, active.deviceId).threads?.find(thread => thread.id === selected.threadId)?.name ?? selected.threadId : undefined;
     const target = active ? `${this.deps.display.label(card.owner, active.deviceId)} / ${escapeDeviceLabel(selectedName ?? (selected?.status === 'invalid' ? 'Invalid selection' : 'default'))}` : 'No device selected';
-    const elements = [markdown(`**Devices & threads**\nSend next to: ${target}\nObserved at: ${new Date().toISOString()}`)];
+    const elements = [markdown(`Send next to: ${target}`)];
     if (card.device) {
       const binding = this.deps.store.getBindingLifetime(card.owner, card.device, 'card');
       if (!binding) { card.device = undefined; return this.render(card); }
@@ -315,14 +329,15 @@ export class UnifiedThreadManager {
       card.visible = route ? [card.device] : [];
       const view = this.view(card.owner, card.device);
       elements.push(markdown(`**${this.deps.display.label(card.owner, card.device)}**\nSelector: ${escapeDeviceLabel(this.deps.display.get(card.owner, card.device)?.suffix ?? card.device)}\n${view.state === 'offline' ? 'offline' : `online · ${view.state}`}${view.stale ? ' · cached inventory is stale' : ''}${view.observedAt ? `\nInventory received: ${new Date(view.observedAt).toISOString()}` : '\nInventory not yet known.'}`));
+      const next = newThreadPresentation(view.threads?.length ?? 0, !route, view.stale);
       elements.push(this.offer(card, 'All devices', { op: 'overview', page: 0 }), this.offer(card, 'Refresh', { op: 'refresh', binding }),
-        this.offer(card, '+ New', { op: 'new', binding }, !route || !view.stale && (view.threads?.length ?? 0) >= MAX_THREADS),
+        this.offer(card, next.label, { op: 'new', binding }, next.disabled),
         this.offer(card, 'Edit alias', { op: 'alias', binding }), this.offer(card, 'Clear alias', { op: 'alias-clear', binding }));
-      const threads = view.threads ?? [], pages = Math.max(1, Math.ceil(threads.length / 10));
+      const threads = orderThreadsForDisplay(view.threads ?? []), pages = Math.max(1, Math.ceil(threads.length / 10));
       card.page = Math.min(card.page, pages - 1);
       for (const thread of threads.slice(card.page * 10, card.page * 10 + 10)) {
         const chosen = active?.deviceId === card.device && (selected?.status === 'valid' ? selected.threadId === thread.id : selected?.status === 'none' && thread.name === 'default');
-        elements.push(markdown(`${chosen ? '✓ ' : ''}${escapeDeviceLabel(thread.name)} · ${thread.status}`),
+        elements.push(markdown(`${escapeDeviceLabel(threadButtonLabel(thread, chosen))} · ${thread.status}`),
           this.offer(card, 'Select', { op: 'select', binding, threadId: thread.id }, !route),
           this.offer(card, 'Manage', { op: 'manage', binding, threadId: thread.id }, !route));
       }
@@ -331,17 +346,37 @@ export class UnifiedThreadManager {
       const layout = this.layout(card); card.page = layout.page;
       if (!devices.length) elements.push(markdown('No bound devices. Use /bind with a CLI binding code.'));
       else if (!layout.onlineCount && !card.offline) elements.push(markdown('No online devices. Offline devices remain available below.'));
-      for (const item of layout.devices) {
-        elements.push(...this.group(card, item.deviceId, item.expanded));
-        if (item.expanded) card.visible.push(item.deviceId);
+      // Reserve every device entry and navigation before expanding whole groups.
+      // Five explicitly expanded devices can exceed the node limit after adding columns.
+      const groups = layout.devices.map(item => {
+        const before = new Set(card.offers.keys());
+        const elements = this.group(card, item.deviceId, false);
+        return { elements, offers: [...card.offers.keys()].filter(id => !before.has(id)) };
+      });
+      const navigation: any[] = [];
+      if (card.offline) navigation.push(this.offer(card, 'Online devices', { op: 'overview', page: 0 }));
+      else if (layout.offlineCount) navigation.push(this.offer(card, `Offline devices (${layout.offlineCount})`, { op: 'offline', page: 0 }));
+      navigation.push(this.offer(card, 'Refresh', { op: 'refresh' })); this.pages(card, navigation, layout.pages);
+      const tail = packButtonRuns(navigation);
+      for (const [index, item] of layout.devices.entries()) {
+        if (!item.expanded) continue;
+        const before = new Set(card.offers.keys());
+        const expanded = this.group(card, item.deviceId, true);
+        const candidate = groups.flatMap((group, i) => i === index ? expanded : group.elements);
+        // Leave headroom for the card title/body wrappers and delivery decoration.
+        if (withinCardBudget([...elements, ...candidate, ...tail], 174, 2_800_000)) {
+          for (const id of groups[index].offers) card.offers.delete(id);
+          groups[index].elements = expanded; card.visible.push(item.deviceId);
+        } else {
+          for (const id of card.offers.keys()) if (!before.has(id)) card.offers.delete(id);
+        }
       }
-      if (card.offline) elements.push(this.offer(card, 'Online devices', { op: 'overview', page: 0 }));
-      else if (layout.offlineCount) elements.push(this.offer(card, `Offline devices (${layout.offlineCount})`, { op: 'offline', page: 0 }));
-      elements.push(this.offer(card, 'Refresh', { op: 'refresh' })); this.pages(card, elements, layout.pages);
+      elements.push(...groups.flatMap(group => group.elements), ...tail);
     }
-    return elements;
+    return packButtonRuns(elements);
   }
   private pages(card: ManagerCard, elements: any[], pages: number, binding?: BindingLifetime): void {
+    if (pages <= 1) return;
     elements.push(markdown(`Page ${card.page + 1} / ${pages}`));
     if (card.page > 0) elements.push(this.offer(card, 'Previous', { op: binding ? 'detail' : card.offline ? 'offline' : 'overview', binding, page: card.page - 1 }));
     if (card.page + 1 < pages) elements.push(this.offer(card, 'Next', { op: binding ? 'detail' : card.offline ? 'offline' : 'overview', binding, page: card.page + 1 }));
@@ -469,10 +504,10 @@ export class UnifiedThreadManager {
     }
     if (offer.op === 'alias') {
       if (!nextView()) return 'A newer manager view is open.';
-      await patch([markdown(`Alias for **${this.deps.display.label(card.owner, binding!.deviceId)}** (1–48 plain characters)`),
+      await patch(packButtonRuns([markdown(`Alias for **${this.deps.display.label(card.owner, binding!.deviceId)}** (1–48 plain characters)`),
         { tag: 'form', name: 'alias_form', elements: [{ tag: 'input', name: 'device_alias', placeholder: { tag: 'plain_text', content: 'Device alias' }, required: true },
           { ...this.offer(card, 'Save alias', { op: 'alias-save', binding }), name: 'save', form_action_type: 'submit' }] },
-        this.offer(card, 'Cancel', { op: 'detail', binding, page: card.page })]);
+        this.offer(card, 'Cancel', { op: 'detail', binding, page: card.page })]));
       return 'Enter a device alias.';
     }
     if (['manage', 'clear', 'delete', 'confirm-clear', 'confirm-delete', 'abort', 'menu'].includes(offer.op)) {
@@ -485,14 +520,14 @@ export class UnifiedThreadManager {
         if (!nextView()) return 'A newer manager view is open.';
         const actions: Operation[] = ['clear', 'abort', 'menu'];
         if (this.deps.canDelete(binding!.deviceId) && thread.name !== 'default') actions.push('delete');
-        await patch([markdown(`**${this.deps.display.label(card.owner, binding!.deviceId)} / ${escapeDeviceLabel(thread.name)}**`),
-          ...actions.map(op => this.offer(card, op === 'menu' ? 'Command menu' : op, { op, binding, threadId: thread.id })), this.offer(card, 'Back to threads', { op: 'detail', binding }), managerOpener()]);
+        await patch(packButtonRuns([markdown(`**${this.deps.display.label(card.owner, binding!.deviceId)} / ${escapeDeviceLabel(thread.name)}**`),
+          ...actions.map(op => this.offer(card, op === 'menu' ? 'Command menu' : op, { op, binding, threadId: thread.id })), this.offer(card, 'Back to threads', { op: 'detail', binding }), managerOpener()]));
         return 'Thread management opened.';
       }
       if (offer.op === 'clear' || offer.op === 'delete') {
         if (!nextView()) return 'A newer manager view is open.';
-        await patch([markdown(`Confirm ${offer.op}: **${this.deps.display.label(card.owner, binding!.deviceId)} / ${escapeDeviceLabel(thread.name)}**\n${offer.op === 'clear' ? 'Starts a fresh conversation and clears thread schedules under the CLI safety checks.' : 'Deletes this exact thread only if the CLI ownership, activity and history checks permit it.'}`),
-          this.offer(card, `Confirm ${offer.op}`, { op: offer.op === 'clear' ? 'confirm-clear' : 'confirm-delete', binding, threadId: thread.id }), this.offer(card, 'Back to threads', { op: 'detail', binding }), managerOpener()]);
+        await patch(packButtonRuns([markdown(`Confirm ${offer.op}: **${this.deps.display.label(card.owner, binding!.deviceId)} / ${escapeDeviceLabel(thread.name)}**\n${offer.op === 'clear' ? 'Starts a fresh conversation and clears thread schedules under the CLI safety checks.' : 'Deletes this exact thread only if the CLI ownership, activity and history checks permit it.'}`),
+          this.offer(card, `Confirm ${offer.op}`, { op: offer.op === 'clear' ? 'confirm-clear' : 'confirm-delete', binding, threadId: thread.id }), this.offer(card, 'Back to threads', { op: 'detail', binding }), managerOpener()]));
         return 'Review the target-specific confirmation.';
       }
       if (offer.op === 'menu') { await this.deps.menu(card.owner, binding!.deviceId, thread); return 'Command menu opened.'; }
@@ -511,8 +546,8 @@ export class UnifiedThreadManager {
       card.device = binding!.deviceId; card.page = offer.page ?? 0;
     }
     await patch(await this.render(card));
-    if (card.response && offer.op === 'expand' && !card.visible.includes(binding!.deviceId)) {
-      await this.open(card.owner, binding!.deviceId); return 'Thread details opened; this reply has limited space.';
+    if (offer.op === 'expand' && !card.visible.includes(binding!.deviceId)) {
+      await this.open(card.owner, binding!.deviceId); return 'Thread details opened; this view has limited space.';
     }
     this.refresh(card); return 'Thread manager refreshed.';
   }

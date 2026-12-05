@@ -13,6 +13,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 - Corrected deployment, protocol, security, backend-switching, and release instructions; marked superseded plans and test reports as historical.
 
+## [1.6.318] - 2026-12-05
+
+### Fixed
+- Match multi-device reply and `/thread` controls to the default-device presentation: pack up to three auto-width buttons per row, sort numbered slots numerically, retain workspace/backend labels and selected styling, and place each device's New button with its threads.
+- Pack related navigation and management controls, keep overview status concise, and retain detailed inventory receipt times in device details. Preserve offline, loading, stale and unknown indicators and the existing device expansion policy.
+- Count column wrappers before admitting complete device groups, retain source and manager controls under reply/file/worker budgets, and discard offers for controls that cannot be displayed. Keep every overview device reachable when explicit expansions exceed the card budget.
+
 ## [1.6.317] - 2026-12-05
 
 ### Fixed

@@ -155,6 +155,7 @@ describe('code-enforced delegated artifact closeout', { timeout: 30_000 }, () =>
     taskId: string; closeoutAttempt: number; maxCloseoutAttempts: number;
   }>;
 
+  // Three real Git captures and dispositions need a per-stage budget on native Windows runners.
   it.each(['apply', 'retain'] as const)('finishes three sequential stages with real %s and an unread final result', async action => {
     const ids: string[] = [];
     workerWork = async cwd => {
@@ -180,7 +181,7 @@ describe('code-enforced delegated artifact closeout', { timeout: 30_000 }, () =>
     }
     expect(main.execute.mock.calls.filter(([prompt]: [string]) => prompt.includes('Stage 3 completed'))).toHaveLength(1);
     expect(JSON.stringify(frames('parent'))).not.toContain('The coordinator could not finish its reply');
-  });
+  }, 3 * 30_000);
 
   it.each([true, false])('bounds overlapping artifacts independently (resolve final=%s)', async resolveFinal => {
     const ids: string[] = [];
@@ -209,6 +210,7 @@ describe('code-enforced delegated artifact closeout', { timeout: 30_000 }, () =>
     if (!resolveFinal) expect(response().error).toContain(`${ids[2]} (claude): pending (2/2 attempts exhausted)`);
   });
 
+  // This case captures four workers: the stuck task, two siblings, and the fresh unread task.
   it('keeps stuck artifact debt despite resolved siblings and preserves fresh unread output', async () => {
     let stuck = '', sibling = '', fresh = '';
     main.execute.mockReset()
@@ -224,7 +226,7 @@ describe('code-enforced delegated artifact closeout', { timeout: 30_000 }, () =>
     expect(await artifact(fresh)).toMatchObject({ disposition: 'pending' });
     expect(frames('parent').filter((frame: any) => typeof frame.chunk === 'string'
       && frame.chunk.includes('The coordinator could not finish its reply'))).toHaveLength(1);
-  });
+  }, 4 * 30_000);
 
   it.each(['workspace-quarantined', 'manual-recovery'] as const)('rechecks %s revealed during backoff', async status => {
     const begin = (handler as any).delegation.begin.bind((handler as any).delegation);

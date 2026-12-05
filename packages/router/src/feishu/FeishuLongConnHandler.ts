@@ -1,3 +1,4 @@
+import { buttonRows, packButtonRuns, threadButtonLabel, orderThreadsForDisplay, newThreadPresentation } from './ThreadButtonLayout';
 import { cardNodes } from '../binding/AdaptiveDeviceLayout';
 import { UnifiedThreadManager, managerOpener } from '../binding/UnifiedThreadManager';
 import { cardSourceLabel, deviceSourceElement, escapeCardSource, type CardDeviceLabel } from '../utils/CardSource';
@@ -144,7 +145,6 @@ export class FeishuLongConnHandler {
   private readonly CARD_ELEMENT_LIMIT = 180;
   private readonly CARD_DATA_SIZE_LIMIT = 3000000; // Max 3MB in UTF-8 bytes for the serialized data field
   private readonly CARD_SIZE_BUFFER = 100000; // Safety buffer: use 2.9MB instead of 3MB
-  private readonly THREAD_BUTTONS_PER_ROW = 3;
   // Track message chains: messageId -> [messageId1, messageId2, ...]
   private messageChains: Map<string, string[]> = new Map();
   // Store thread switch card state for re-patching after thread switch.
@@ -2249,14 +2249,15 @@ Examples:
           return this.createThreadSwitchElements(threads, selectedId, replyLabel, [], !source || !this.threadManager);
         };
         if (source && this.threadManager) {
-          const minimum = cardNodes(sourceElements()) + 14;
+          const minimum = cardNodes(sourceElements()) + 18;
           const budget = this.cardNodeLimit(!!this.inlineFiles?.hasRoot(messageId));
           adaptive = this.threadManager.responseControls(source.openId, source.deviceId, sourceElements,
             Math.max(minimum, Math.min(100, budget - cardNodes(finalElements))),
             Math.max(Buffer.byteLength(JSON.stringify(sourceElements())) + 2000,
               Math.min(48000, 2_800_000 - Buffer.byteLength(JSON.stringify(finalElements)))));
         }
-        threadSwitchElements = adaptive?.elements ?? sourceElements();
+        threadSwitchElements = adaptive?.elements ?? [...sourceElements(),
+          ...(source && this.threadManager ? buttonRows([managerOpener()]) : [])];
         finalElements.push(...threadSwitchElements);
       }
       if (!bare && !threadSwitchElements.length && this.threadManager) {
@@ -2335,62 +2336,19 @@ Examples:
    * Button rows remain directly visible and retain their switching callbacks.
    */
   private createThreadSwitchElements(threads: ThreadSummary[], activeThreadId?: string, replyLabel?: string, remote: any[] = [], opener = true): any[] {
-    const orderedThreads = this.orderThreadsForDisplay(threads).slice(0, 10);
-    const threadColumns = orderedThreads.map((t) => ({
-      tag: 'column',
-      width: 'auto',
-      elements: [
-        {
-          tag: 'button',
-          text: { tag: 'plain_text', content: this.threadButtonLabel(t, t.id === activeThreadId) },
-          type: t.id === activeThreadId ? 'primary' : 'default',
-          disabled: false,
-          behaviors: [{ type: 'callback', value: { action: 'switch_thread', threadId: t.id, threadName: t.name } }],
-        },
-      ],
+    const buttons = orderThreadsForDisplay(threads).slice(0, 10).map(thread => ({
+      tag: 'button', text: { tag: 'plain_text', content: threadButtonLabel(thread, thread.id === activeThreadId) },
+      type: thread.id === activeThreadId ? 'primary' : 'default', disabled: false,
+      behaviors: [{ type: 'callback', value: { action: 'switch_thread', threadId: thread.id, threadName: thread.name } }],
     }));
-
-    // Add a "+ New" button; disabled when the thread limit is reached
-    const atLimit = threads.length >= MAX_THREADS;
-    const newThreadColumn = {
-      tag: 'column',
-      width: 'auto',
-      elements: [
-        {
-          tag: 'button',
-          text: { tag: 'plain_text', content: atLimit ? '+ New (max)' : '+ New' },
-          type: 'default',
-          disabled: atLimit,
-          behaviors: [{ type: 'callback', value: { action: 'new_thread' } }],
-        },
-      ],
-    };
-
-    const columns = [...threadColumns, newThreadColumn];
-    const rows: any[] = [];
-    for (let index = 0; index < columns.length; index += this.THREAD_BUTTONS_PER_ROW) {
-      rows.push({
-        tag: 'column_set',
-        flex_mode: 'stretch',
-        columns: columns.slice(index, index + this.THREAD_BUTTONS_PER_ROW),
-      });
-    }
-
+    const next = newThreadPresentation(threads.length);
     return [
       { tag: 'hr', ...(this.inlineFiles || this.threadManager ? { element_id: THREAD_CONTROLS_ID } : {}) },
       ...(replyLabel ? [{ tag: 'markdown', content: `📍 **Reply from:** ${replyLabel}` }] : []),
-      ...rows, ...remote, ...(this.threadManager && opener ? [managerOpener()] : []),
+      ...buttonRows([...buttons, { tag: 'button', text: { tag: 'plain_text', content: next.label },
+        type: 'default', disabled: next.disabled, behaviors: [{ type: 'callback', value: { action: 'new_thread' } }] }]),
+      ...packButtonRuns([...remote, ...(this.threadManager && opener ? [managerOpener()] : [])]),
     ];
-  }
-
-  private threadButtonLabel(thread: ThreadSummary, active: boolean): string {
-    const details = [
-      thread.workspaceName,
-      thread.backend ? this.backendLabel(thread.backend) : undefined,
-    ].filter((detail): detail is string => Boolean(detail));
-    const automaticName = /^thread-(\d+)$/.exec(thread.name);
-    const displayName = automaticName ? automaticName[1] : thread.name;
-    return `${active ? '✓ ' : ''}${displayName}${details.length > 0 ? ` · ${details.join(' · ')}` : ''}`;
   }
 
   private createResponseHeaderElements(threadName?: string, cwd?: string, source?: { openId: string; deviceId: string }): any[] {
@@ -2408,25 +2366,6 @@ Examples:
     return headerParts.length > 0
       ? [{ tag: 'markdown', content: headerParts.join('  ·  ') }, { tag: 'hr' }]
       : [];
-  }
-
-  /**
-   * Sort automatically named threads by their numeric suffix while preserving
-   * the positions and creation order of default and user-named threads.
-   */
-  private orderThreadsForDisplay(threads: ThreadSummary[]): ThreadSummary[] {
-    const numberedThreads = threads
-      .map(thread => {
-        const match = /^thread-(\d+)$/.exec(thread.name);
-        return match ? { thread, sequence: Number(match[1]) } : undefined;
-      })
-      .filter((entry): entry is { thread: ThreadSummary; sequence: number } => entry !== undefined)
-      .sort((a, b) => a.sequence - b.sequence);
-
-    let numberedIndex = 0;
-    return threads.map(thread => /^thread-\d+$/.test(thread.name)
-      ? numberedThreads[numberedIndex++].thread
-      : thread);
   }
 
   private createQueueConfirmationElements(info: QueueConfirmationInfo): any[] {
@@ -2469,19 +2408,6 @@ Examples:
         ],
       },
     ];
-  }
-
-  private backendLabel(backend: NonNullable<ThreadSummary['backend']>): string {
-    switch (backend) {
-      case 'claude': return 'Claude';
-      case 'agy': return 'AGY';
-      case 'codex': return 'Codex';
-      case 'opencode': return 'OpenCode';
-      case 'kimi': return 'Kimi';
-      case 'zcode': return 'ZCode';
-      case 'pi': return 'Pi';
-      case 'dsh': return 'DSH';
-    }
   }
 
   /**

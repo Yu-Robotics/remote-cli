@@ -14,7 +14,7 @@ import { UnifiedThreadManager } from '../src/binding/UnifiedThreadManager';
 const threads = [{ id: 'default-id', name: 'default', status: 'idle' as const },
   { id: 'project-id', name: 'Project', status: 'idle' as const }];
 const actions = (elements: any[]): any[] => elements.flatMap(e => [e.behaviors?.[0]?.value,
-  ...(e.elements ? actions(e.elements) : [])]).filter(Boolean);
+  ...(e.elements ? actions(e.elements) : []), ...(e.columns ? actions(e.columns) : [])]).filter(Boolean);
 
 describe('unified device and thread manager', () => {
   let root: string, store: JsonStore, bindings: BindingManager, selections: ThreadSelectionManager;
@@ -91,12 +91,14 @@ describe('unified device and thread manager', () => {
     await vi.waitFor(() => expect(notify).toHaveBeenCalledWith('owner', expect.stringContaining('could not be refreshed')));
   });
 
-  it('shows the selected thread name and inventory receipt time when known', async () => {
+  it('keeps overview concise and shows inventory receipt time in device details', async () => {
     connect('b'); await manager.inventory('owner', 'b'); await selections.select('owner', 'b', 'project-id');
     await manager.open('owner');
     const content = JSON.stringify(create.mock.calls.at(-1)[1]);
     expect(content).toContain('Send next to: B / Project');
-    expect(content).toContain('Inventory received:');
+    expect(content).not.toContain('Inventory received:');
+    await manager.open('owner', 'b');
+    expect(JSON.stringify(create.mock.calls.at(-1)[1])).toContain('Inventory received:');
   });
 
   it('opens offline bindings with unknown inventories, paginates five devices, and never changes selection', async () => {
@@ -361,6 +363,75 @@ describe('unified device and thread manager', () => {
     expect(store.getUserBinding('owner')).toEqual(before);
   });
 
+  it('keeps every device entry within the overview budget after five explicit expansions', async () => {
+    for (const id of ['a', 'b', 'c', 'd', 'e']) {
+      if (!['a', 'b'].includes(id)) await bindings.bindUser('owner', id, `Computer ${id}`);
+      connect(id, false); await inventory(id, 10);
+    }
+    await manager.open('owner');
+    const card = [...(manager as any).cards.values()][0] as any;
+    for (const id of ['b', 'c', 'd', 'e']) card.expanded.add(id);
+    const elements = await (manager as any).render(card);
+    expect(cardNodes(elements)).toBeLessThanOrEqual(174);
+    expect(card.visible).toContain('a');
+    const visibleActions = actions(elements).filter(value => value.action === 'thread_manager');
+    expect(new Set(visibleActions.map(value => value.op))).toEqual(new Set(card.offers.keys()));
+    for (const id of ['a', 'b', 'c', 'd', 'e']) {
+      expect([...card.offers.values()].some((offer: any) => offer.binding?.deviceId === id)).toBe(true);
+    }
+    const omitted = [...card.offers.entries()].find(([, offer]: any) => offer.op === 'expand');
+    expect(omitted).toBeDefined();
+    const [op, target] = omitted;
+    expect(await manager.action('owner', card.cardId, { token: card.token, op })).toContain('limited space');
+    const detail = [...(manager as any).cards.values()].at(-1) as any;
+    expect(detail.device).toBe(target.binding.deviceId);
+    const detailElements = create.mock.calls.at(-1)[1];
+    expect(cardNodes(detailElements)).toBeLessThanOrEqual(174);
+    expect(detailElements.filter((element: any) => element.tag === 'button')).toHaveLength(0);
+    const selectManageRows = detailElements.filter((element: any) => element.columns?.[0]?.elements?.[0]?.text?.content === 'Select');
+    expect(selectManageRows).toHaveLength(10);
+    expect(selectManageRows.every((row: any) => row.columns.length === 2)).toBe(true);
+  });
+
+  it.each(['nodes', 'bytes'])('keeps whole rows and only rendered offers when constrained by %s', async limit => {
+    connect('a', false); connect('b', false); await inventory('b', 10);
+    const full = manager.responseControls('owner', 'a', sourceElements)!;
+    const bytes = Buffer.byteLength(JSON.stringify(full.elements));
+    const limited = manager.responseControls('owner', 'a', sourceElements,
+      limit === 'nodes' ? cardNodes(full.elements) - 1 : 100, limit === 'bytes' ? bytes - 1 : 48000)!;
+    const card = (manager as any).responses.get(limited.token);
+    expect(cardNodes(limited.elements)).toBeLessThanOrEqual(limit === 'nodes' ? cardNodes(full.elements) - 1 : 100);
+    expect(Buffer.byteLength(JSON.stringify(limited.elements))).toBeLessThanOrEqual(limit === 'bytes' ? bytes - 1 : 48000);
+    expect(actions(limited.elements).filter(value => value.action === 'thread_manager').map(value => value.op).sort())
+      .toEqual([...card.offers.keys()].sort());
+    expect([...card.offers.values()].some((offer: any) => offer.op === 'select')).toBe(false);
+    expect(JSON.stringify(limited.elements)).toContain('Expand');
+  });
+
+  it.each(['fresh', 'stale', 'offline'])('preserves nested New and selection availability for %s inventories', async state => {
+    connect('a', false); connect('b', false); await inventory('b', 10);
+    if (state === 'stale') vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 31000);
+    if (state === 'offline') hub.unregisterConnection('b');
+    await manager.open('owner', 'b');
+    const elements = create.mock.calls.at(-1)[1];
+    const buttons = elements.filter((element: any) => element.tag === 'column_set')
+      .flatMap((row: any) => row.columns.flatMap((column: any) => column.elements));
+    const next = buttons.find((button: any) => button.text.content.startsWith('+ New'));
+    expect(next.text.content).toBe(state === 'fresh' ? '+ New (max)' : '+ New');
+    expect(next.disabled).toBe(state !== 'stale');
+    const select = buttons.filter((button: any) => button.text.content === 'Select');
+    expect(select).toHaveLength(10);
+    expect(select.every((button: any) => button.disabled === (state === 'offline'))).toBe(true);
+    if (state !== 'fresh') expect(JSON.stringify(elements)).toContain('stale');
+  });
+
+  it('refuses impossible budgets before registering any response offers', () => {
+    const count = (manager as any).responses.size;
+    expect(manager.responseControls('owner', 'a', sourceElements, 1, 48000)).toBeUndefined();
+    expect(manager.responseControls('owner', 'a', sourceElements, 100, 1)).toBeUndefined();
+    expect((manager as any).responses.size).toBe(count);
+  });
+
   it('opens an empty manager without a target or model request', async () => {
     await manager.open('unbound');
     expect(JSON.stringify(create.mock.calls[0][1])).toContain('No bound devices');
@@ -374,10 +445,25 @@ describe('unified device and thread manager', () => {
     const before = store.getUserBinding('owner');
     await manager.open('owner'); await vi.waitFor(() => expect(patch).toHaveBeenCalled());
     expect(JSON.stringify(patch.mock.calls.at(-1)[1])).not.toContain('Offline workstation');
-    await click('expand');
+    const renderedAction = (op: string, device?: string) => {
+      const card = [...(manager as any).cards.values()][0] as any;
+      const payload = actions(patch.mock.calls.at(-1)[1]).find(value => {
+        const offer = card.offers.get(value.op);
+        return offer?.op === op && (!device || offer.binding?.deviceId === device);
+      });
+      expect(payload).toBeDefined();
+      return manager.action('owner', card.cardId, payload);
+    };
+    await renderedAction('expand', 'b');
     await vi.waitFor(() => expect(JSON.stringify(patch.mock.calls.at(-1)[1])).toContain('Collapse'));
-    await click('collapse');
-    await click('offline');
+    const expandedRows = patch.mock.calls.at(-1)[1].filter((element: any) => element.tag === 'column_set');
+    expect(expandedRows.some((row: any) => row.columns.map((column: any) => column.elements[0].text.content).join('|')
+      === 'Refresh threads|Threads & device|Collapse')).toBe(true);
+    await renderedAction('refresh', 'b');
+    await vi.waitFor(() => expect(JSON.stringify(patch.mock.calls.at(-1)[1])).toContain('Collapse'));
+    await renderedAction('collapse', 'b');
+    expect(JSON.stringify(patch.mock.calls.at(-1)[1])).not.toContain('Collapse');
+    await renderedAction('offline');
     expect(JSON.stringify(patch.mock.calls.at(-1)[1])).toContain('Offline workstation');
     await click('overview');
     expect(store.getUserBinding('owner')).toEqual(before);
@@ -563,6 +649,8 @@ describe('unified device and thread manager', () => {
     const card = (manager as any).responses.get(small.token);
     expect([...card.offers.values()].filter((offer: any) => offer.binding?.deviceId === 'b')).toHaveLength(0);
     expect(JSON.stringify(small.elements)).toContain('All devices & threads');
+    expect(cardNodes(small.elements)).toBeLessThanOrEqual(cardNodes(sourceElements()) + 2);
+    expect(card.offers.size).toBe(0);
   });
 
   it('does not send a stale pending outcome after another response view supersedes the action', async () => {
