@@ -51,7 +51,7 @@ describe('DevicePicker with real binding persistence', () => {
     const body = JSON.stringify(rendered.get('card-1'));
     expect(body).toContain('Laptop'); expect(body).toContain('Offline'); expect(body).toContain('ID: a');
     expect(body).toContain('✓ Laptop'); expect(body).toContain('Selected');
-    expect(buttons(rendered.get('card-1')).map(b => b.text.content)).toEqual(['Refresh', 'All devices & threads']);
+    expect(buttons(rendered.get('card-1')).map(b => b.text.content)).toEqual(['Refresh', 'Manage threads']);
     expect(value(buttons(rendered.get('card-1'))[1])).toEqual({ action: 'thread_manager_open' });
     const card = [...(picker as any).cards.values()][0] as any;
     expect([...card.offers.values()]).toEqual([{ page: 0 }]);

@@ -407,7 +407,7 @@ describe('FeishuLongConnHandler', () => {
     const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'manager-card-budget-')));
     const inline = new InlineFileCards(path.join(root, 'journal'), { owns: async () => true, rows: () => [], patch: async () => {} });
     handler.inlineFiles = inline;
-    handler.threadManager = { responseControls: (_owner: string, _device: string, source: () => any[]) => ({ token: 'adaptive', elements: [...source(), { tag: 'button', text: { tag: 'plain_text', content: 'All devices & threads' }, behaviors: [{ type: 'callback', value: { action: 'thread_manager_open' } }] }] }), bindResponse: vi.fn() } as any;
+    handler.threadManager = { responseControls: (_owner: string, _device: string, source: () => any[]) => ({ token: 'adaptive', elements: [...source(), { tag: 'button', text: { tag: 'plain_text', content: 'Manage threads' }, behaviors: [{ type: 'callback', value: { action: 'thread_manager_open' } }] }] }), bindResponse: vi.fn() } as any;
     let number = 0;
     const delivered = new Map<string, any[]>();
     mockClient.im.message.create.mockImplementation(async ({ data }) => {
@@ -526,7 +526,13 @@ describe('FeishuLongConnHandler', () => {
           expect(row.columns.every((column: any) => column.width === 'auto')).toBe(true);
         }
         const refreshRow = rows(elements).find(row => row.columns.some((column: any) => column.elements[0].text.content === 'Refresh threads'));
-        expect(refreshRow.columns.map((column: any) => column.elements[0].text.content)).toEqual(['Refresh threads', 'Threads & device']);
+        if (card.response) {
+          expect(refreshRow).toBeUndefined();
+          expect([...card.offers.values()].some((offer: any) => ['refresh', 'detail'].includes(offer.op))).toBe(false);
+          expect(buttons(elements).filter(button => button.text.content === 'Manage threads')).toHaveLength(1);
+        } else {
+          expect(refreshRow.columns.map((column: any) => column.elements[0].text.content)).toEqual(['Refresh threads', 'Threads & device']);
+        }
         expect(JSON.stringify(elements)).not.toContain('Inventory received:');
       }
     } finally { await manager.stop(); }
@@ -667,9 +673,9 @@ describe('FeishuLongConnHandler', () => {
     'delivers one eventual handler outcome for slow $op (failed: $failed)', async ({ op, failed }) => {
       const { manager, threads, notify, binding, offer } = adaptiveFixture();
       try {
-        if (op === 'detail') { await manager.open('owner'); await vi.waitFor(() => expect(mockClient.im.message.patch).toHaveBeenCalled()); }
+        if (op === 'detail' || op === 'refresh') { await manager.open('owner'); await vi.waitFor(() => expect(mockClient.im.message.patch).toHaveBeenCalled()); }
         else await handler.finalizeStreamingMessage('navigation', [], undefined, 'owner', undefined, 'default', threads, 'thread-0');
-        // Refresh is offered on an expanded remote group.
+        // Refresh remains available on an expanded remote group in the full manager.
         if (op === 'refresh') await handler.handleCardAction(offer('expand'));
         await Promise.resolve();
         let settle!: () => void;

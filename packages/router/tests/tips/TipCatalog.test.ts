@@ -153,7 +153,7 @@ describe('reviewed illustrated tip catalog', () => {
 
   it('illustrates each new workflow with its actual operation controls', () => {
     const markers: Record<string, string[]> = {
-      'device-selection': ['/device', 'Device settings', 'Selected', 'All devices &amp; threads', '/thread', 'Offline', 'Refresh'],
+      'device-selection': ['/device', 'Device settings', 'Selected', 'Manage threads', '/thread', 'Offline', 'Refresh'],
       'directory-browser': ['Use this directory', 'Parent', 'website'],
       'named-project-thread': ['/thread new website', '/cd', '+ New'],
       'tool-row-details': ['Input', 'Result', 'npm test'],
@@ -199,12 +199,14 @@ describe('reviewed illustrated tip catalog', () => {
     const svg = (id: string) => fs.readFileSync(path.join(root, 'docs/tips/svg', `${id}.svg`), 'utf8');
     expect(svg('device-selection')).toContain('Device settings');
     expect(svg('device-selection')).not.toContain('Switch');
-    expect(svg('device-selection')).toContain('All devices &amp; threads');
+    expect(svg('device-selection')).toContain('Manage threads');
     expect(svg('device-selection')).not.toContain('Edit alias');
     expect(svg('named-project-thread')).toContain('2 online');
     expect(svg('named-project-thread')).toContain('Workstation');
     expect(svg('reply-in-original-thread')).toContain('3 online');
     expect(svg('reply-in-original-thread')).toContain('Expand');
+    expect(svg('reply-in-original-thread')).toContain('Manage threads');
+    expect(find('reply-in-original-thread').action).toContain('Manage threads');
     expect(svg('reply-in-original-thread')).toContain('Reply from: Laptop / A');
     expect(svg('reply-in-original-thread')).toContain('Workstation / B');
     for (const id of ['codex-weekly-reset-notice', 'codex-banked-reset-notice']) {
@@ -258,7 +260,7 @@ describe('reviewed illustrated tip catalog', () => {
     expect(find('image-with-question').action).toContain('\u540c\u4e00\u6761\u98de\u4e66\u5bcc\u6587\u672c\u6d88\u606f');
     expect(find('image-with-question').detail).toMatch(/DSH.*\u8fde\u63a5\u80fd\u529b\u548c\u6240\u9009\u6a21\u578b/);
     expect(find('device-selection').example).toContain('/device');
-    expect(find('device-selection').example).toContain('All devices & threads');
+    expect(find('device-selection').example).toContain('Manage threads');
     expect(find('device-selection').action).toContain('/thread');
     expect(find('device-selection').detail).toContain('Refresh');
     expect(find('device-selection').detail).toContain('\u6587\u5b57\u5e8f\u53f7\u5207\u6362');

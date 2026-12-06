@@ -2890,7 +2890,7 @@ actual OIDC authorization still requires a configured GitHub Actions run.
 
 ## Interactive device picker
 
-Send `/device` or `/device list` to open a Device settings card on desktop or mobile Feishu. From Router 1.6.319, it shows the current device and selected mark, existing names, stable ID suffixes, full ID details and online/offline status without separate Switch buttons. Use **All devices & threads** or `/thread` to select a device and thread together. **Refresh**, **Next** and **Previous** browse five devices per page without changing selection. A disconnected selected device does not prevent opening the list.
+Send `/device` or `/device list` to open a Device settings card on desktop or mobile Feishu. From Router 1.6.319, it shows the current device and selected mark, existing names, stable ID suffixes, full ID details and online/offline status without separate Switch buttons. Use **Manage threads** or `/thread` to select a device and thread together. **Refresh**, **Next** and **Previous** browse five devices per page without changing selection. A disconnected selected device does not prevent opening the list.
 
 Device-list controls expire after one hour or a Router restart; changed ownership, revocation or an external device/thread selection requires reopening `/device`. Unknown or expired old controls cannot grant a new target. Slow updates acknowledge pending work; unconfirmed card updates require checking a fresh `/device` card. Card creation failure retains the text list and `/thread` guidance.
 
@@ -2898,9 +2898,11 @@ Typed `/device <index|id>` and `/device switch <index|id>` remain compatibility 
 
 ## Unified devices and threads
 
-Use `/thread`, `/thread list`, or **All devices & threads** to open the Router manager, including when the selected device is offline. Browse five devices or ten threads per page. Unknown, stale and unavailable inventories never mean an empty device. Refresh only queries status; it does not start a model task.
+Use `/thread`, `/thread list`, or **Manage threads** to open the Router manager, including when the selected device is offline. Browse five devices or ten threads per page. Unknown, stale and unavailable inventories never mean an empty device. Refresh only queries status; it does not start a model task.
 
-With one or two online devices, reply cards and the manager expand each device's thread group and its own **+ New** control. At three or more online devices, the source/current group stays expanded and other devices offer **Expand**. **Offline devices (N)** opens a separate list. Expand, Refresh and pagination change only the view, never the active device/thread. Long results and file controls take priority: remote details may move behind Expand or **All devices & threads**. A remote **+ New** verifies that device's live inventory and selects its created thread only if no newer selection superseded the request.
+From Router 1.6.321, ordinary reply cards keep thread-selection buttons and **+ New**, with one **Manage threads** entry at the bottom. Per-device refresh and management controls remain in `/thread`; collapsed, offline and overflow navigation stay available.
+
+With one or two online devices, reply cards and the manager expand each device's thread group and its own **+ New** control. At three or more online devices, the source/current group stays expanded and other devices offer **Expand**. **Offline devices (N)** opens a separate list. Expand, Refresh and pagination change only the view, never the active device/thread. Long results and file controls take priority: remote details may move behind Expand or **Manage threads**. A remote **+ New** verifies that device's live inventory and selects its created thread only if no newer selection superseded the request.
 
 From 1.6.318, expanded groups use the same compact layout on reply cards and in `/thread`: up to three auto-width buttons per row, numbered threads in numeric order, workspace/backend labels, and **+ New** beside the threads. Related navigation and management controls share rows. Overviews retain online, offline, loading, stale and unknown status; device details retain the inventory receipt time. If explicit expansions exceed the card budget, open that device's details to browse all its threads.
 

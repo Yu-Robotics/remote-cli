@@ -13,6 +13,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 - Corrected deployment, protocol, security, backend-switching, and release instructions; marked superseded plans and test reports as historical.
 
+## [1.6.321] - 2026-12-06
+
+### Changed
+- Simplify ordinary reply cards to per-device thread selection and New buttons with one **Manage threads** entry. Keep per-device refresh and device details in the full `/thread` manager, while preserving collapsed, offline and overflow navigation and card-budget fallbacks.
+- Use the same **Manage threads** label in device cards and response controls, and update the corresponding documentation and Tips illustrations. Callback targets, selection guards and thread management behavior are unchanged.
+
 ## [1.6.320] - 2026-12-06
 
 ### Fixed

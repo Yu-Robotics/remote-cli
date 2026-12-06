@@ -473,7 +473,7 @@ def reply_scene(c):
     c.button(605, 646, 'Expand')
     c.highlight(596, 554, 180, 147, 2)
     c.button(98, 754, 'Offline devices (1)')
-    c.button(98, 840, 'All devices & threads')
+    c.button(98, 840, 'Manage threads')
 
 
 def adaptive_thread_scene(c):
@@ -508,7 +508,7 @@ def device_scene(c):
     c.text(98, y + 256, 'demo-notebook · Offline · Connect the CLI first', 20, '#646a73')
     c.text(98, y + 322, 'Page 1 / 1 · 3 devices', 20, '#646a73')
     c.button(98, y + 364, 'Refresh')
-    c.button(98, y + 426, 'All devices & threads')
+    c.button(98, y + 426, 'Manage threads')
     c.highlight(92, y + 420, 365, 59, 2)
     c.text(98, y + 514, '/thread → choose a thread on the intended device', 20, '#646a73')
 

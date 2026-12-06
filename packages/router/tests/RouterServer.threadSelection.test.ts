@@ -113,7 +113,7 @@ describe('Router durable selected-thread integration', () => {
     expect(JSON.stringify(original)).toContain('Offline');
     expect(JSON.stringify(original)).toContain('Selected');
     expect(JSON.stringify(original)).not.toContain('Switch');
-    const opener = original.body.elements.find((e: any) => e.text?.content === 'All devices & threads').behaviors[0].value;
+    const opener = original.body.elements.find((e: any) => e.text?.content === 'Manage threads').behaviors[0].value;
     const open = vi.spyOn((context.server as any).threadManager, 'open').mockResolvedValue(undefined);
     await context.feishu.handleCardAction({ operator: { open_id: 'user-a' }, context: { open_message_id: 'picker' }, action: { value: opener } });
     expect(open).toHaveBeenCalledWith('user-a'); expect(intent).not.toHaveBeenCalled();

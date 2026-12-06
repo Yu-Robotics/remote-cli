@@ -45,7 +45,7 @@ const TTL = 3_600_000;
 const markdown = (content: string) => ({ tag: 'markdown', content });
 const button = (text: string, value: object, disabled = false) => ({ tag: 'button', text: { tag: 'plain_text', content: text },
   type: 'default', disabled, behaviors: [{ type: 'callback', value }] });
-export const managerOpener = () => button('All devices & threads', { action: 'thread_manager_open' });
+export const managerOpener = () => button('Manage threads', { action: 'thread_manager_open' });
 
 /** Router-owned navigation. Tokens offer exact targets; catalogs and labels never grant authority. */
 export class UnifiedThreadManager {
@@ -250,7 +250,7 @@ export class UnifiedThreadManager {
     const view = this.view(card.owner, device), online = this.online(card.owner, device);
     const state = !online ? 'offline' : view.state === 'complete' && !view.stale ? 'online' : `online · ${view.state}`;
     const elements = [markdown(`**${this.deps.display.label(card.owner, device)}** · ${state}${view.stale ? ' · stale/unknown' : ''}`)];
-    if (!expanded) return [...elements, ...buttonRows([this.offer(card, online ? 'Expand' : 'Threads & device', { op: online ? 'expand' : 'detail', binding })])];
+    if (!expanded) return [...elements, ...buttonRows([this.offer(card, online ? 'Expand' : card.response ? 'View threads' : 'Threads & device', { op: online ? 'expand' : 'detail', binding })])];
     const active = this.deps.store.getUserBinding(card.owner)?.activeDeviceId;
     const selected = this.deps.bindings.getThreadSelection(card.owner, device);
     const threads: any[] = [];
@@ -260,8 +260,11 @@ export class UnifiedThreadManager {
     }
     const next = newThreadPresentation(view.threads?.length ?? 0, !online, view.stale);
     elements.push(...buttonRows([...threads, this.offer(card, next.label, { op: 'new', binding }, next.disabled)]));
-    elements.push(this.offer(card, 'Refresh threads', { op: 'refresh', binding }),
-      this.offer(card, (view.threads?.length ?? 0) > 10 ? 'More threads' : 'Threads & device', { op: 'detail', binding }));
+    const overflow = (view.threads?.length ?? 0) > 10;
+    if (!card.response) elements.push(this.offer(card, 'Refresh threads', { op: 'refresh', binding }));
+    if (!card.response || overflow) {
+      elements.push(this.offer(card, overflow ? 'More threads' : 'Threads & device', { op: 'detail', binding }));
+    }
     if (card.expanded.has(device)) elements.push(this.offer(card, 'Collapse', { op: 'collapse', binding }));
     return packButtonRuns(elements);
   }
@@ -303,7 +306,7 @@ export class UnifiedThreadManager {
         if (withinCardBudget([...elements, ...compact, ...tail], response.nodes, response.bytes)) elements.push(...compact);
         else {
           for (const id of card.offers.keys()) if (!previousOffers.has(id)) card.offers.delete(id);
-          const notice = markdown('More device threads are available in All devices & threads.');
+          const notice = markdown('More device threads are available in Manage threads.');
           if (withinCardBudget([...elements, notice, ...tail], response.nodes, response.bytes)) elements.push(notice);
           break;
         }

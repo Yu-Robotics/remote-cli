@@ -343,6 +343,55 @@ describe('unified device and thread manager', () => {
     { tag: 'markdown', content: 'Reply from: A / default' },
     { tag: 'button', text: { tag: 'plain_text', content: '+ New' }, behaviors: [{ type: 'callback', value: { action: 'new_thread' } }] }];
 
+  it('keeps response thread rows and one manager entry without redundant management offers', async () => {
+    connect('a', false); connect('b', false); await inventory('b');
+    const controls = manager.responseControls('owner', 'a', sourceElements)!;
+    const response = (manager as any).responses.get(controls.token);
+    expect([...response.offers.values()].map((offer: any) => offer.op)).toEqual(['select', 'select', 'new']);
+    expect(actions(controls.elements).filter(value => value.action === 'thread_manager_open')).toHaveLength(1);
+    expect(JSON.stringify(controls.elements)).toContain('Manage threads');
+    expect(JSON.stringify(controls.elements)).not.toMatch(/Refresh threads|Threads & device/);
+    expect(controls.elements.slice(0, sourceElements().length)).toEqual(sourceElements());
+    const row = controls.elements.find(element => element.columns?.length === 3);
+    expect(row.columns.map((column: any) => column.width)).toEqual(['auto', 'auto', 'auto']);
+    expect(row.columns.map((column: any) => column.elements[0].text.content)).toEqual(['default', 'b Project 1', '+ New']);
+    await manager.open('owner');
+    const overview = [...(manager as any).cards.values()].at(-1) as any;
+    const overviewElements = create.mock.calls.at(-1)[1];
+    const management = [...overview.offers.values()].filter((offer: any) => offer.binding?.deviceId === 'b');
+    expect(management.map((offer: any) => offer.op)).toEqual(['select', 'select', 'new', 'refresh', 'detail']);
+    expect(overviewElements).toContainEqual(expect.objectContaining({ columns: expect.arrayContaining([
+      expect.objectContaining({ width: 'auto', elements: [expect.objectContaining({ text: { tag: 'plain_text', content: 'b Project 1' } })] }),
+    ]) }));
+    await click('detail');
+    expect(JSON.stringify(patch.mock.calls.at(-1)[1])).toMatch(/Refresh/);
+    expect(JSON.stringify(patch.mock.calls.at(-1)[1])).toContain('Edit alias');
+    expect(JSON.stringify(patch.mock.calls.at(-1)[1])).toContain('Manage');
+  });
+
+  it('keeps response overflow linked to the exact device with refresh and thread pagination in its manager', async () => {
+    connect('a', false); connect('b', false); await inventory('b', 11); await sourceCard();
+    const controls = manager.responseControls('owner', 'a', sourceElements)!;
+    const response = (manager as any).responses.get(controls.token);
+    expect([...response.offers.values()].filter((offer: any) => offer.op === 'select')).toHaveLength(10);
+    expect([...response.offers.values()].some((offer: any) => offer.op === 'refresh')).toBe(false);
+    expect(JSON.stringify(controls.elements)).toContain('More threads');
+    expect(actions(controls.elements).filter(value => value.action === 'thread_manager_open')).toHaveLength(1);
+    manager.bindResponse(controls.token, 'source-card', async () => {});
+    await manager.action('owner', 'source-card', responseOffer(controls.token, 'detail', 'b'));
+    const detail = [...(manager as any).cards.values()].at(-1) as any;
+    expect(detail.device).toBe('b');
+    const elements = create.mock.calls.at(-1)[1];
+    expect(JSON.stringify(elements)).toContain('Page 1 / 2');
+    expect([...detail.offers.values()].filter((offer: any) => offer.op === 'refresh'))
+      .toEqual([expect.objectContaining({ binding: expect.objectContaining({ deviceId: 'b' }) })]);
+    await click('detail');
+    expect(JSON.stringify(patch.mock.calls.at(-1)[1])).toContain('Page 2 / 2');
+    expect(JSON.stringify(patch.mock.calls.at(-1)[1])).toContain('b Project 10');
+    expect(store.getUserBinding('owner')?.activeDeviceId).toBe('a');
+    expect(command).not.toHaveBeenCalled();
+  });
+
   it.each([0, 1, 2, 3, 4, 7])('renders %i online devices adaptively without probing collapsed groups', async count => {
     for (let i = 0; i < count; i++) {
       const id = String.fromCharCode(97 + i);
@@ -406,6 +455,8 @@ describe('unified device and thread manager', () => {
       .toEqual([...card.offers.keys()].sort());
     expect([...card.offers.values()].some((offer: any) => offer.op === 'select')).toBe(false);
     expect(JSON.stringify(limited.elements)).toContain('Expand');
+    expect(actions(limited.elements).filter(value => value.action === 'thread_manager_open')).toHaveLength(1);
+    expect(JSON.stringify(limited.elements)).not.toMatch(/Refresh threads|Threads & device/);
   });
 
   it.each(['fresh', 'stale', 'offline'])('preserves nested New and selection availability for %s inventories', async state => {
@@ -644,13 +695,20 @@ describe('unified device and thread manager', () => {
     await manager.action('owner', 'source-card', responseOffer(controls.token, 'offline'));
     const rendered = JSON.stringify(update.mock.calls.at(-1));
     expect(rendered).toContain('Online devices'); expect(rendered).not.toContain('Offline devices (');
+    expect(rendered).toContain('View threads');
+    expect(rendered).not.toMatch(/Refresh threads|Threads & device/);
+    expect(actions(update.mock.calls.at(-1)[0]).filter(value => value.action === 'thread_manager_open')).toHaveLength(1);
+    await manager.action('owner', 'source-card', responseOffer(controls.token, 'detail', 'b'));
+    expect(([...(manager as any).cards.values()].at(-1) as any).device).toBe('b');
+    expect(JSON.stringify(create.mock.calls.at(-1)[1])).toContain('Refresh');
     connect('b');
     const small = manager.responseControls('owner', 'a', sourceElements, cardNodes(sourceElements()) + 2, 48000)!;
     const card = (manager as any).responses.get(small.token);
     expect([...card.offers.values()].filter((offer: any) => offer.binding?.deviceId === 'b')).toHaveLength(0);
-    expect(JSON.stringify(small.elements)).toContain('All devices & threads');
+    expect(JSON.stringify(small.elements)).toContain('Manage threads');
     expect(cardNodes(small.elements)).toBeLessThanOrEqual(cardNodes(sourceElements()) + 2);
     expect(card.offers.size).toBe(0);
+    expect(actions(small.elements).filter(value => value.action === 'thread_manager_open')).toHaveLength(1);
   });
 
   it('does not send a stale pending outcome after another response view supersedes the action', async () => {
