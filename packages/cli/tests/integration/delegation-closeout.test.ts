@@ -3,6 +3,7 @@ import fs from 'fs/promises';
 import os from 'os';
 import path from 'path';
 import childProcess from 'child_process';
+import { performance } from 'perf_hooks';
 import { MessageHandler } from '../../src/client/MessageHandler';
 import { ThreadManager } from '../../src/thread/ThreadManager';
 import { ThreadExecutorPool } from '../../src/thread/ThreadExecutorPool';
@@ -377,7 +378,36 @@ describe('code-enforced delegated artifact closeout', { timeout: 30_000 }, () =>
     expect(await fs.readFile(path.join(fixture.root, 'source.txt'), 'utf8')).toBe('first\nsecond\nthird\n');
   });
 
+  // Capture/result collection and inspect/disposition are separate serial Git lifecycles.
+  // Retain also validates a fresh checkpoint and reclaims the real worker checkout.
   it.each(['apply', 'retain'])('finishes after a durable %s without replaying the request or attachments', async action => {
+    const startedAt = performance.now();
+    const phase = async <T>(name: string, operation: () => Promise<T>): Promise<T> => {
+      const started = performance.now();
+      const log = (event: 'start' | 'complete' | 'failed') => console.info('[Closeout phase]', JSON.stringify({
+        action, phase: name, event, elapsedMs: Math.round(performance.now() - startedAt),
+        durationMs: Math.round(performance.now() - started),
+      }));
+      // Emit before awaiting so a native CI timeout identifies the last entered phase.
+      // Fixed labels/timings only: no paths, IDs, request bodies or raw errors.
+      log('start');
+      try {
+        const result = await operation();
+        log('complete');
+        return result;
+      } catch (error) {
+        log('failed');
+        throw error;
+      }
+    };
+    const workspaces = ((handler as any).delegation as DelegationManager).workspaceManager;
+    const prepare = workspaces.prepare.bind(workspaces), collect = workspaces.collect.bind(workspaces);
+    const integrate = workspaces.integrate.bind(workspaces), reclaim = workspaces.reclaim.bind(workspaces);
+    vi.spyOn(workspaces, 'prepare').mockImplementation((...args) => phase('prepare', () => prepare(...args)));
+    vi.spyOn(workspaces, 'collect').mockImplementation((...args) => phase('capture', () => collect(...args)));
+    vi.spyOn(workspaces, 'reclaim').mockImplementation((...args) => phase('reclaim', () => reclaim(...args)));
+    vi.spyOn(workspaces, 'integrate').mockImplementation((...args) =>
+      phase(args[2] === 'inspect' ? 'inspect' : action, () => integrate(...args)));
     main.execute.mockImplementationOnce(async (prompt: string, options: ExecuteOptions) => {
       expect(prompt).toContain(taskId);
       expect(prompt).not.toContain('Original task');
@@ -388,13 +418,14 @@ describe('code-enforced delegated artifact closeout', { timeout: 30_000 }, () =>
       await call('remote_cli_integrate', { taskId, action, expectedRevision: view.revision });
       return { success: true };
     });
-    await handler.handleMessage({ ...message('parent', 'Original task'), attachments: [{ type: 'image', data: 'aW1hZ2U=', mimeType: 'image/png' }] });
+    await phase('request', () => handler.handleMessage({ ...message('parent', 'Original task'),
+      attachments: [{ type: 'image', data: 'aW1hZ2U=', mimeType: 'image/png' }] }));
     expect(main.execute).toHaveBeenCalledTimes(2);
     expect(workerExecutions).toBe(1);
     expect(response(), response()?.error).toMatchObject({ success: true });
     expect(await artifact()).toMatchObject({ disposition: action === 'apply' ? 'applied' : 'retained' });
     expect(await fs.readFile(path.join(fixture.root, 'source.txt'), 'utf8')).toBe(action === 'apply' ? 'worker change\n' : 'first\nsecond\nthird\n');
-  });
+  }, 2 * 30_000);
 
   it('does not require a model decision for a verified no-change artifact', async () => {
     const nativeProbe = vi.spyOn(childProcess, 'execFileSync').mockImplementation(() => {
