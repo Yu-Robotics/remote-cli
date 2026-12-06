@@ -718,7 +718,7 @@ export class FeishuLongConnHandler {
         if (redemption.newDeviceEnrollment) {
           const statusNote = redemption.isFirstDevice
             ? '\n\n📱 This is your first device and will be set as active.'
-            : '\n\n📱 Use /device switch to activate this device.';
+            : '\n\n📱 Use /thread to select a thread on this device.';
           await this.replyToMessage(messageId,
             `🔐 Device key approved. Start the upgraded CLI.${statusNote}\n\nOlder credentialless CLIs cannot connect as this device.`);
         } else {
@@ -731,7 +731,7 @@ export class FeishuLongConnHandler {
 
       const statusNote = redemption.isFirstDevice
         ? '\n\n📱 This is your first device and will be set as active.'
-        : '\n\n📱 Use /device switch to activate this device.';
+        : '\n\n📱 Use /thread to select a thread on this device.';
       await this.replyToMessage(
         messageId,
         `✅ Binding successful!\n\nDevice ID: ${redemption.bindingCode.deviceId}\n\nYou can now control your device through Feishu.${statusNote}\n\nUse /device list to view all your devices.`
@@ -865,8 +865,8 @@ export class FeishuLongConnHandler {
       message += `   Bound: ${new Date(device.boundAt).toLocaleString('en-US')}\n\n`;
     }
 
-    message += `\n💡 Quick switch: /device <index> or /device <device-id>`;
-    message += `\n   Example: /device 1 or /device switch 1`;
+    message += `\n💡 Use /thread to select a device and thread for future messages.`;
+    message += `\n   Typed fallback: /device <index|id> or /device switch <index|id>`;
 
     await this.replyToMessage(messageId, message);
   }
@@ -1078,6 +1078,10 @@ export class FeishuLongConnHandler {
         await this.handleCommand(openId, cardId, content);
         return;
       }
+      if (content === '/thread' && this.threadManager) {
+        await this.threadManager.open(openId);
+        return;
+      }
       if (!state.deviceId) throw new Error('Bind a device and reopen /skills.');
       if (command === '/thread' && content === '/thread list' && state.topLevel
         && await this.onRecoverThreads?.(openId, state.deviceId, cardId, state.fence)) return;
@@ -1095,8 +1099,9 @@ Device management commands:
 /unbind - Unbind all devices
 /device - List all your devices and their connection status
 /device list - List all your devices and their connection status
-/device switch <device-id-or-index> - Switch active device
-/device <device-id-or-index> - Quick switch to device
+/thread - Select a device and thread for future messages
+/device switch <device-id-or-index> - Switch active device (typed fallback)
+/device <device-id-or-index> - Switch active device (typed fallback)
 /device unbind <device-id-or-index> - Unbind a specific device
 /help - Show help information
 /tips - Browse illustrated tips and manage subscriptions or mute
@@ -1128,12 +1133,12 @@ Multi-device support:
 • Only one device is active at a time
 • Commands are sent to the active device
 • Use /device or /device list to see your devices
-• Switch by index: /device 1 or /device switch 2
-• Switch by ID: /device <device-id>
+• Use /thread to select a device and thread together
+• Typed fallback: /device 1, /device switch 2, or /device <device-id>
 
 Examples:
 • "/device" - List all devices
-• "/device 1" - Switch to device #1
+• "/thread" - Browse devices and select a thread
 • "/cd ~/projects/myapp" - Change to project directory
 • "/clear" - Start a fresh Claude conversation
 • "List files in current directory"

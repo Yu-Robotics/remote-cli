@@ -225,7 +225,7 @@ Linux users upgrading from version 1.6.23 or earlier should run `remote-cli serv
 | `/backend default @` | Clear the current thread override and follow the global backend |
 | `/bind <code>` | Bind a new device |
 | `/unbind` | Unbind all devices |
-| `/device` | List and switch between bound devices |
+| `/device` | Browse bound devices; use `/thread` to select a device and thread |
 
 CLI and Router 1.6.152 add standalone settings cards. `/backend` lists all eight stable backend choices, disables missing installations and defaults to Current thread, with All threads on this device opt-in. From Router 1.6.160, clicking a backend submits immediately without Confirm; scope controls only set the next click's target. Scope persists in the same card across backend acknowledgements, while a new card defaults to Current thread. Follow global applies immediately to the original thread and restores Current thread scope after acknowledgement. `/model` and `/effort` submit native options immediately, and show applied state only after a saved-setting acknowledgement. Their target-backend selector configures future worker launches without switching the coordinator. Busy work, expired cards and changed settings require refresh; older peers and parameterized text commands retain their existing behavior. See [Model and Reasoning Effort](../../README.md#model-and-reasoning-effort).
 
@@ -1001,11 +1001,11 @@ CLI and Router 1.6.221 add explicit local Markdown link retrieval using immutabl
 
 ## Interactive device picker
 
-Send `/device` or `/device list` to open a Device settings card on desktop or mobile Feishu. The card shows the selected device, existing names, stable ID suffixes, full ID details and online/offline status. Click **Switch** beside an online device; the original card updates its selected mark. The current device and offline devices cannot be selected from the card. Use **Refresh**, **Next** and **Previous** to browse five devices per page. A disconnected selected device does not prevent opening the list.
+Send `/device` or `/device list` to open a Device settings card on desktop or mobile Feishu. From Router 1.6.319, it shows the current device and selected mark, existing names, stable ID suffixes, full ID details and online/offline status without separate Switch buttons. Use **All devices & threads** or `/thread` to select a device and thread together. **Refresh**, **Next** and **Previous** browse five devices per page without changing selection. A disconnected selected device does not prevent opening the list.
 
-Only the authenticated owner can use an offered target. Controls expire after one hour or a Router restart; changed ownership, revocation or an external device/thread selection requires reopening `/device`. A successful switch allows switching back on the same card. A target disconnect before admission keeps the card available for Refresh; repeated clicks while processing only ask you to wait. Interactive switches save immediately without the background debounce. Slow operations acknowledge pending work; an unconfirmed write or card update requires checking a fresh `/device` card before retrying. Card creation failure retains the text list.
+Device-list controls expire after one hour or a Router restart; changed ownership, revocation or an external device/thread selection requires reopening `/device`. Unknown or expired old controls cannot grant a new target. Slow updates acknowledge pending work; unconfirmed card updates require checking a fresh `/device` card. Card creation failure retains the text list and `/thread` guidance.
 
-Existing `/device <index|id>`, `/device switch`, `/device unbind` and `/skills` commands keep their behavior, including typed selection of offline devices. This Router-only picker requires no CLI upgrade, changes no authentication or storage schema, and does not migrate tasks or sessions. From 1.6.316, switching preserves reply origins; aliases and thread navigation are available separately in the thread manager.
+Typed `/device <index|id>` and `/device switch <index|id>` remain compatibility fallbacks, including selection of offline devices. `/device unbind` and scoped `/skills` retain their behavior; **Devices / Your devices / Unbind one device** still resolves a displayed name to its original device ID. **Devices / Threads** opens the unified manager. This Router-only UI change requires no CLI upgrade, changes no authentication or storage schema, and does not migrate tasks, files or sessions. Switching preserves original reply routes.
 
 ## Unified devices and threads
 

@@ -65,7 +65,7 @@ const groups = {
     choice('/schedule help', 'Schedule reference'),
   ],
   Devices: [
-    choice('/device list', 'My devices'), choice('/device switch', 'Switch device', 'Device ID or index'),
+    choice('/device list', 'My devices'), choice('/thread', 'Threads'),
     choice('/device unbind', 'Unbind one device', 'Device ID or index'), choice('/bind', 'Bind device', 'Binding code'),
     choice('/unbind', 'Unbind all devices', undefined, 'Remove all your device bindings?'),
   ],
@@ -247,7 +247,7 @@ export class CommandMenu {
 }
 
 function isDevicePicker(command: string): boolean {
-  return command === '/device switch' || command === '/device unbind';
+  return command === '/device unbind';
 }
 
 function isScheduleCreation(command: string): boolean {

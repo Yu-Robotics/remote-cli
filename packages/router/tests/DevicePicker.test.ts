@@ -33,21 +33,44 @@ describe('DevicePicker with real binding persistence', () => {
     await picker.stop(); await store.flush().catch(() => {}); vi.restoreAllMocks(); vi.useRealTimers();
     await fs.rm(root, { recursive: true, force: true });
   });
-  const offered = (label: string, id = 'card-1') => value(buttons(rendered.get(id)).find(button => button.text.content === label && !button.disabled));
+  const offered = (label: string, id = 'card-1') => {
+    if (label === 'Switch') {
+      // Model an already offered pre-upgrade control; production render must never create one.
+      const card = [...(picker as any).cards.values()].find((item: any) => item.id === id) as any;
+      const deviceId = store.getUserBinding('owner')?.activeDeviceId === 'a' ? 'b' : 'a';
+      const op = `legacy-${card.revision}-${deviceId}`;
+      card.offers.set(op, { deviceId });
+      return { action: 'device_picker', id: card.token, rev: card.revision, op };
+    }
+    return value(buttons(rendered.get(id)).find(button => button.text.content === label && !button.disabled));
+  };
   const click = (label: string, id = 'card-1') => picker.click('owner', id, offered(label, id));
 
   it('shows offline current selection, safe distinct names and exact ID details without requiring a CLI capability', async () => {
     online.delete('a'); await picker.open('owner');
     const body = JSON.stringify(rendered.get('card-1'));
     expect(body).toContain('Laptop'); expect(body).toContain('Offline'); expect(body).toContain('ID: a');
-    expect(buttons(rendered.get('card-1')).find(b => b.text.content === 'Selected')).toMatchObject({ disabled: true, type: 'primary' });
-    expect(buttons(rendered.get('card-1')).find(b => b.text.content === 'Switch').disabled).toBe(false);
+    expect(body).toContain('✓ Laptop'); expect(body).toContain('Selected');
+    expect(buttons(rendered.get('card-1')).map(b => b.text.content)).toEqual(['Refresh', 'All devices & threads']);
+    expect(value(buttons(rendered.get('card-1'))[1])).toEqual({ action: 'thread_manager_open' });
+    const card = [...(picker as any).cards.values()][0] as any;
+    expect([...card.offers.values()]).toEqual([{ page: 0 }]);
     const base = (await bindings.getUserDevices('owner'))[0];
     const labels = ['Device', 'Unknown Device', '', 'Laptop', 'Laptop'].map((deviceName, i) => devicePickerLabel({ ...base, deviceId: `unique-${i}`, deviceName }));
     expect(new Set(labels).size).toBe(5); expect(labels[0]).toMatch(/^Device · [a-f0-9]{12}$/);
     await bindings.bindUser('markup', 'tag-id', '<at id=all>**Name**\n'); await picker.open('markup');
     const safe = JSON.stringify(create.mock.calls.at(-1)[1]);
     expect(safe).not.toContain('<at id=all>'); expect(safe).toContain('&lt;at');
+  });
+
+  it('does not turn forged device targets or unknown old callbacks into a switch', async () => {
+    await picker.open('owner');
+    const refresh = offered('Refresh');
+    await picker.click('owner', 'card-1', { ...refresh, deviceId: 'b' });
+    await expect(picker.click('owner', 'old-card', { ...refresh, op: 'old-switch' })).rejects.toThrow('expired');
+    expect(store.getUserBinding('owner')?.activeDeviceId).toBe('a');
+    expect(beginSwitch).not.toHaveBeenCalled(); expect(switched).not.toHaveBeenCalled();
+    expect(buttons(rendered.get('card-1')).some(button => ['Switch', 'Selected'].includes(button.text.content))).toBe(false);
   });
 
   it('opens empty and single-device pickers and paginates five rows at a time', async () => {
@@ -57,7 +80,8 @@ describe('DevicePicker with real binding persistence', () => {
     for (let i = 0; i < 10; i++) await bindings.bindUser('owner', `extra-${i}`, 'Device');
     await picker.open('owner');
     expect(JSON.stringify(rendered.get('card-3'))).toContain('Page 1 / 3');
-    expect(buttons(rendered.get('card-3')).filter(b => ['Selected', 'Switch'].includes(b.text.content))).toHaveLength(5);
+    expect(rendered.get('card-3')!.filter(e => e.content?.includes('ID: '))).toHaveLength(5);
+    expect(buttons(rendered.get('card-3')).some(b => ['Selected', 'Switch'].includes(b.text.content))).toBe(false);
     await click('Next', 'card-3'); expect(JSON.stringify(rendered.get('card-3'))).toContain('Page 2 / 3');
     await click('Next', 'card-3'); expect(JSON.stringify(rendered.get('card-3'))).toContain('Page 3 / 3');
     await click('Previous', 'card-3'); expect(JSON.stringify(rendered.get('card-3'))).toContain('Page 2 / 3');
@@ -141,7 +165,8 @@ describe('DevicePicker with real binding persistence', () => {
   it('refreshes online status without changing authority and rejects offline switches', async () => {
     await picker.open('owner'); const original = offered('Switch'); online.delete('b');
     await click('Refresh');
-    expect(buttons(rendered.get('card-1')).find(b => b.text.content === 'Switch').disabled).toBe(true);
+    expect(JSON.stringify(rendered.get('card-1'))).toContain('Offline');
+    expect(buttons(rendered.get('card-1')).some(b => b.text.content === 'Switch')).toBe(false);
     await expect(picker.click('owner', 'card-1', original)).rejects.toThrow('expired');
     online.set('b', {}); await click('Refresh'); const action = offered('Switch'); online.delete('b');
     expect((await picker.callback('owner', 'card-1', action)).toast).toEqual({ type: 'error', content: 'Device is offline. Refresh after reconnecting.' });

@@ -536,7 +536,7 @@ Once connected, use these commands in Feishu:
 
 In Feishu, send `/skills` to open the command card. Quick access opens controls for directories, models, backends, queues, files, and schedules. Select `/schedule` and then `list` to view schedules, `cron` to fill out a recurring task, or `cleanup` then `review` to inspect legacy schedules. Parent buttons open submenus. Back returns one level. Device, thread, queue, and other multi-part commands follow the same pattern. Choose **Settings / Installed backend skills** or send `/skills list` for the backend skill list. The Slides entry requires a backend that provides a `/slides` extension.
 
-Choose **Devices / Your devices / Switch device** to pick a bound device by name. **Settings / Delegated workers** includes per-backend context reset, **Workspace / Saved sessions** includes browsing and confirmation, and **Help and tips** includes topics and subscription controls. Session operations use the tokens shown by the original session list or confirmation.
+Choose **Devices / Threads** to select a device and thread together. **Devices / Your devices / Unbind one device** retains the name-based device picker for unbinding. **Settings / Delegated workers** includes per-backend context reset, **Workspace / Saved sessions** includes browsing and confirmation, and **Help and tips** includes topics and subscription controls. Session operations use the tokens shown by the original session list or confirmation.
 
 A Feishu bot menu that sends `/skills` opens the same card. For an event-based menu, subscribe to `application.bot.menu_v6` and use the event key `skills`. Enable `card.action.trigger` for card controls.
 
@@ -2326,14 +2326,11 @@ The built-in commands (`/help`, `/status`, `/context`, `/clear`, `/new`, `/compa
    /status
    ```
 
-3. **Switch to a specific device:**
+3. **Select a device and thread:**
    ```
-   /device switch dev_darwin_a1b2c3d4
+   /thread
    ```
-   Or use index for quick switch:
-   ```
-   /device 1
-   ```
+   Select the thread on the intended device. Typed `/device switch <index|id>` and `/device <index|id>` remain compatibility fallbacks.
 
 4. **Ask AI to help:**
    ```
@@ -2935,11 +2932,11 @@ See [CHANGELOG.md](CHANGELOG.md) for release notes and user-visible changes.
 
 ## Interactive device picker
 
-Send `/device` or `/device list` to open a Device settings card on desktop or mobile Feishu. The card shows the selected device, existing names, stable ID suffixes, full ID details and online/offline status. Click **Switch** beside an online device; the original card updates its selected mark. The current device and offline devices cannot be selected from the card. Use **Refresh**, **Next** and **Previous** to browse five devices per page. A disconnected selected device does not prevent opening the list.
+Send `/device` or `/device list` to open a Device settings card on desktop or mobile Feishu. From Router 1.6.319, it shows the current device and selected mark, existing names, stable ID suffixes, full ID details and online/offline status without separate Switch buttons. Use **All devices & threads** or `/thread` to select a device and thread together. **Refresh**, **Next** and **Previous** browse five devices per page without changing selection. A disconnected selected device does not prevent opening the list.
 
-Only the authenticated owner can use an offered target. Controls expire after one hour or a Router restart; changed ownership, revocation or an external device/thread selection requires reopening `/device`. A successful switch allows switching back on the same card. A target disconnect before admission keeps the card available for Refresh; repeated clicks while processing only ask you to wait. Interactive switches save immediately without the background debounce. Slow operations acknowledge pending work; an unconfirmed write or card update requires checking a fresh `/device` card before retrying. Card creation failure retains the text list.
+Device-list controls expire after one hour or a Router restart; changed ownership, revocation or an external device/thread selection requires reopening `/device`. Unknown or expired old controls cannot grant a new target. Slow updates acknowledge pending work; unconfirmed card updates require checking a fresh `/device` card. Card creation failure retains the text list and `/thread` guidance.
 
-Existing `/device <index|id>`, `/device switch`, `/device unbind` and `/skills` commands keep their behavior, including typed selection of offline devices. This Router-only picker requires no CLI upgrade, changes no authentication or storage schema, and does not migrate tasks or sessions. From 1.6.316, switching preserves reply origins; aliases and thread navigation are available separately in the thread manager.
+Typed `/device <index|id>` and `/device switch <index|id>` remain compatibility fallbacks, including selection of offline devices. `/device unbind` and scoped `/skills` retain their behavior; **Devices / Your devices / Unbind one device** still resolves a displayed name to its original device ID. **Devices / Threads** opens the unified manager. This Router-only UI change requires no CLI upgrade, changes no authentication or storage schema, and does not migrate tasks, files or sessions. Switching preserves original reply routes.
 
 ## Unified devices and threads
 

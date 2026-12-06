@@ -78,18 +78,39 @@ describe('Feishu command menu', () => {
     await model;
   });
 
-  it('selects a bound device by its displayed name and resolves its original ID', async () => {
+  it('unbinds a bound device by its displayed name and resolves its original ID', async () => {
     const menu = new CommandMenu('Desktop', [{ deviceName: 'Laptop', deviceId: '2-original' }]);
     const run = vi.fn(async (_cmd: string) => {});
     const click = (rev: number, op: string, value?: string, form?: unknown) => menu.click({ rev, op, value }, form, async () => {}, run);
     await click(0, 'group', 'Devices');
     await click(1, 'choose', '/device');
-    await click(2, 'choose', '/device switch');
+    await click(2, 'choose', '/device unbind');
     const picker = menu.render().find(element => element.tag === 'form').elements[0];
     expect(picker).toMatchObject({ tag: 'select_static', options: [{ text: { content: 'Laptop (1)' }, value: '0' }] });
     await expect(click(3, 'run', undefined, { argument: '2-other' })).rejects.toThrow();
     await click(3, 'run', undefined, { argument: '0' });
-    expect(run.mock.calls).toEqual([['/device switch 2-original']]);
+    expect(run.mock.calls).toEqual([['/device unbind 2-original']]);
+  });
+
+  it('offers Threads instead of Switch device and rejects stale switch choices', async () => {
+    const { menu, click, run } = fixture();
+    await click(0, 'group', 'Devices');
+    expect(JSON.stringify(menu.render())).toContain('Threads');
+    expect(JSON.stringify(menu.render())).not.toMatch(/Switch device|device switch/);
+    await click(1, 'choose', '/thread');
+    expect(run.mock.calls).toEqual([['/thread']]);
+    await click(2, 'choose', '/device');
+    expect(JSON.stringify(menu.render())).toContain('/device unbind');
+    expect(JSON.stringify(menu.render())).not.toContain('/device switch');
+    await expect(click(3, 'choose', '/device switch')).rejects.toThrow('Choose an available command');
+    expect(run).toHaveBeenCalledOnce();
+  });
+
+  it('retains the empty device guard for name-based unbinding', async () => {
+    const { click, run } = fixture();
+    await click(0, 'group', 'Devices'); await click(1, 'choose', '/device');
+    await expect(click(2, 'choose', '/device unbind')).rejects.toThrow('No devices to select');
+    expect(run).not.toHaveBeenCalled();
   });
 
   it('browses workspace sessions, worker resets and tips through separate feature groups', async () => {

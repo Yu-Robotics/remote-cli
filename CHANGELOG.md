@@ -13,6 +13,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 - Corrected deployment, protocol, security, backend-switching, and release instructions; marked superseded plans and test reports as historical.
 
+## [1.6.319] - 2026-12-06
+
+### Changed
+- Remove redundant device-switch buttons from device cards and common command menus. Keep the selected-device indicator, device browsing, refresh, pagination and offline status; open the existing unified thread manager to select a device and thread together.
+- Preserve typed `/device switch <index|id>` and `/device <index|id>` compatibility, name-based unbinding, scoped skills menus and callback safety checks. Update binding guidance, command help and the device-selection Tip to prefer `/thread`.
+
 ## [1.6.318] - 2026-12-05
 
 ### Fixed

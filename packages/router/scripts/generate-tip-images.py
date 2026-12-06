@@ -501,17 +501,16 @@ def device_scene(c):
     y = top + 30
     c.text(98, y, 'Device settings', 26, BLUE, True)
     c.text(98, y + 52, 'Current device: demo-laptop', 22, bold=True)
-    c.text(98, y + 102, 'demo-laptop · 91b3c4d5e6f0 · Online', 21)
-    c.button(98, y + 142, 'Selected', selected=True, disabled=True)
-    c.highlight(92, y + 94, 835, 99, 1)
-    c.line(98, y + 212, 966)
-    c.text(98, y + 239, 'demo-workstation · 27a8b9c0d1e2 · Online', 21)
-    c.button(98, y + 283, 'Switch')
-    c.highlight(92, y + 276, 163, 59, 2)
-    c.text(98, y + 362, 'demo-notebook · Offline · Connect the CLI first', 20, '#646a73')
-    c.button(98, y + 402, 'Switch', disabled=True)
-    c.text(98, y + 467, 'Page 1 / 1 · 3 devices', 20, '#646a73')
-    c.button(98, y + 512, 'Refresh')
+    c.text(98, y + 102, 'demo-laptop · 91b3c4d5e6f0 · Online · Selected', 21)
+    c.highlight(92, y + 94, 835, 48, 1)
+    c.line(98, y + 166, 966)
+    c.text(98, y + 197, 'demo-workstation · 27a8b9c0d1e2 · Online', 21)
+    c.text(98, y + 256, 'demo-notebook · Offline · Connect the CLI first', 20, '#646a73')
+    c.text(98, y + 322, 'Page 1 / 1 · 3 devices', 20, '#646a73')
+    c.button(98, y + 364, 'Refresh')
+    c.button(98, y + 426, 'All devices & threads')
+    c.highlight(92, y + 420, 365, 59, 2)
+    c.text(98, y + 514, '/thread → choose a thread on the intended device', 20, '#646a73')
 
 
 def file_scene(c):

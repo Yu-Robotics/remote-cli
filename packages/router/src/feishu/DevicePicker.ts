@@ -1,3 +1,4 @@
+import { managerOpener } from '../binding/UnifiedThreadManager';
 import { createHash, randomUUID } from 'crypto';
 import type { BindingManager } from '../binding/BindingManager';
 import type { DeviceBinding, UserBinding } from '../types';
@@ -96,10 +97,10 @@ export class DevicePicker {
       return false;
     }
   }
-  private button(card: Card, label: string, offer: Offer, disabled = false, primary = false): any {
+  private button(card: Card, label: string, offer: Offer): any {
     const op = randomUUID();
-    if (!disabled) card.offers.set(op, offer);
-    return { tag: 'button', text: { tag: 'plain_text', content: label }, type: primary ? 'primary' : 'default', disabled,
+    card.offers.set(op, offer);
+    return { tag: 'button', text: { tag: 'plain_text', content: label }, type: 'default', disabled: false,
       behaviors: [{ type: 'callback', value: { action: 'device_picker', id: card.token, rev: card.revision, op } }] };
   }
   private label(owner: string, device: DeviceBinding): string {
@@ -109,17 +110,14 @@ export class DevicePicker {
     card.offers.clear();
     const devices = binding?.devices ?? [], active = devices.find(device => device.deviceId === binding?.activeDeviceId);
     const pages = Math.max(1, Math.ceil(devices.length / PAGE_SIZE)); card.page = Math.min(card.page, pages - 1);
-    const elements: any[] = [markdown(`**Current device:** ${active ? escape(this.label(card.owner, active)) : 'None'}\nChoose where future messages are sent. Status is a snapshot; Refresh checks again.`), { tag: 'hr' }];
+    const elements: any[] = [markdown(`**Current device:** ${active ? escape(this.label(card.owner, active)) : 'None'}\nSelect a device and thread in /thread. Status is a snapshot; Refresh checks again.`), { tag: 'hr' }];
     if (!devices.length) elements.push(markdown('No devices bound. Send /bind <binding-code> to add a device.'));
     for (const device of devices.slice(card.page * PAGE_SIZE, (card.page + 1) * PAGE_SIZE)) {
       const selected = device.deviceId === binding?.activeDeviceId, online = !!this.deps.connection(device.deviceId);
-      elements.push(markdown(`**${selected ? '✓ ' : ''}${escape(this.label(card.owner, device))}**\n${online ? 'Online' : 'Offline · Connect the CLI before switching here.'}${selected ? ' · Selected' : ''}\nID: ${escape(plain(device.deviceId, 512))}${device.deviceId.length > 512 ? ' (truncated)' : ''}`),
-        { tag: 'column_set', flex_mode: 'none', background_style: 'default', columns: [
-          { tag: 'column', width: 'weighted', weight: 1, elements: [this.button(card, selected ? 'Selected' : 'Switch', { deviceId: device.deviceId }, selected || !online, selected)] },
-        ] });
+      elements.push(markdown(`**${selected ? '✓ ' : ''}${escape(this.label(card.owner, device))}**\n${online ? 'Online' : 'Offline · Connect the CLI to select a thread.'}${selected ? ' · Selected' : ''}\nID: ${escape(plain(device.deviceId, 512))}${device.deviceId.length > 512 ? ' (truncated)' : ''}`));
     }
     elements.push({ tag: 'hr' }, markdown(`Page ${card.page + 1} / ${pages} · ${devices.length} devices`),
-      this.button(card, 'Refresh', { page: card.page }));
+      this.button(card, 'Refresh', { page: card.page }), managerOpener());
     if (card.page > 0) elements.push(this.button(card, 'Previous', { page: card.page - 1 }));
     if (card.page + 1 < pages) elements.push(this.button(card, 'Next', { page: card.page + 1 }));
     return elements;
@@ -145,6 +143,7 @@ export class DevicePicker {
     try {
       let binding = await this.read(card);
       let label: string | undefined;
+      // Retain validation for already offered legacy callbacks; new cards offer navigation only.
       if (offer.deviceId) {
         const id = offer.deviceId, target = card.targets.get(id)!;
         const connection = this.deps.connection(id);
@@ -209,7 +208,7 @@ export class DevicePicker {
     this.track(result.then(async outcome => {
       if (!this.stopped && !await this.deps.notify(owner, outcome.content)) throw new Error('Device selection follow-up was not delivered.');
     })).catch(() => {});
-    return { toast: { type: 'info', content: 'Device selection is pending. Wait for the outcome or reopen /device to check; do not repeat the switch.' } };
+    return { toast: { type: 'info', content: 'Device card update is pending. Wait for the outcome or reopen /device to check; do not repeat the action.' } };
   }
   async stop(): Promise<void> {
     this.stopped = true; this.cards.clear();

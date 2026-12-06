@@ -99,38 +99,34 @@ describe('Router durable selected-thread integration', () => {
     return socket;
   }
 
-  it('switches a legacy device with the picker while preserving the original reply route', async () => {
+  it.each(['/device switch device-b', '/device 2'])('preserves legacy typed switching and original reply routes with %s', async command => {
     const context = await createRouter();
     await context.bindings.bindUser('user-a', 'device-a', 'Laptop');
     await context.bindings.bindUser('user-a', 'device-b', 'Workstation');
     await register(context, 'old-thread-card');
     await startLegacy(context.server, 'device-b');
     const create = vi.spyOn(context.feishu.client.im.message, 'create').mockResolvedValue({ code: 0, data: { message_id: 'picker' } });
-    const patch = vi.spyOn(context.feishu.client.im.message, 'patch').mockResolvedValue({ code: 0 });
     const intent = vi.spyOn(context.feishu, 'onDeviceSwitchIntent');
     await context.feishu.handleCommand('user-a', 'incoming-picker', '/device');
     const original = JSON.parse((create.mock.calls[0][0] as any).data.content);
-    expect(original.schema).toBe('2.0'); expect(original.header.title.content).toContain('Device settings');
+    expect(original.header.title.content).toContain('Device settings');
     expect(JSON.stringify(original)).toContain('Offline');
-    const findSwitch = (elements: any[]): any => elements.flatMap(e => e.columns?.flatMap((c: any) => c.elements) ?? [])
-      .find(e => e.text?.content === 'Switch' && !e.disabled).behaviors[0].value;
-    const action = findSwitch(original.body.elements);
-    expect(await context.feishu.handleCardAction({ operator: { open_id: 'user-a' }, context: { open_message_id: 'picker' },
-      action: { value: action } })).toMatchObject({ toast: { type: 'success' } });
+    expect(JSON.stringify(original)).toContain('Selected');
+    expect(JSON.stringify(original)).not.toContain('Switch');
+    const opener = original.body.elements.find((e: any) => e.text?.content === 'All devices & threads').behaviors[0].value;
+    const open = vi.spyOn((context.server as any).threadManager, 'open').mockResolvedValue(undefined);
+    await context.feishu.handleCardAction({ operator: { open_id: 'user-a' }, context: { open_message_id: 'picker' }, action: { value: opener } });
+    expect(open).toHaveBeenCalledWith('user-a'); expect(intent).not.toHaveBeenCalled();
+    expect(context.store.getUserBinding('user-a').activeDeviceId).toBe('device-a');
+    await context.feishu.handleCommand('user-a', 'typed-switch', command);
     expect(intent).toHaveBeenCalledWith('user-a', 'device-b');
     expect(context.store.getUserBinding('user-a').activeDeviceId).toBe('device-b');
     expect(context.store.getCardThread('old-thread-card')).toMatchObject({ deviceId: 'device-a', threadId: 'default-id' });
-    expect(JSON.stringify(patch.mock.calls.at(-1))).toContain('✓ Workstation');
     const sourceSocket = await startLegacy(context.server, 'device-a');
     await text(context, 'original reply', 'old-thread-card');
     expect(commands(sourceSocket)).toContainEqual(expect.objectContaining({ content: 'original reply', threadId: 'default-id' }));
     expect(context.store.getUserBinding('user-a').activeDeviceId).toBe('device-b');
-    const body = JSON.parse((patch.mock.calls.at(-1)[0] as any).data.content).body.elements;
-    const refresh = body.find((e: any) => e.text?.content === 'Refresh').behaviors[0].value;
-    await context.feishu.handleCardAction({ operator: { open_id: 'user-a' }, context: { open_message_id: 'picker' }, action: { value: refresh } });
-    const back = findSwitch(JSON.parse((patch.mock.calls.at(-1)[0] as any).data.content).body.elements);
-    expect(await context.feishu.handleCardAction({ operator: { open_id: 'user-a' }, context: { open_message_id: 'picker' },
-      action: { value: back } })).toMatchObject({ toast: { type: 'success' } });
+    await context.feishu.handleCommand('user-a', 'typed-back', '/device device-a');
     expect(context.store.getUserBinding('user-a').activeDeviceId).toBe('device-a');
     expect(context.store.getCardThread('old-thread-card')).toMatchObject({ deviceId: 'device-a', threadId: 'default-id' });
   });

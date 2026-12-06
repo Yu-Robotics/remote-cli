@@ -977,7 +977,7 @@ describe('FeishuLongConnHandler', () => {
     });
     it.each([
       { first: true, guidance: 'first device and will be set as active' },
-      { first: false, guidance: '/device switch to activate this device' },
+      { first: false, guidance: '/thread to select a thread on this device' },
     ])('guides a new secure device through CLI startup with first=$first', async ({ first, guidance }) => {
       mockBindingManager.redeemBindingCode.mockResolvedValue({
         bindingCode: { deviceId: 'device', devicePublicKey: 'test-key' },
@@ -3486,7 +3486,8 @@ describe('FeishuLongConnHandler', () => {
       await (handler as any).handleDeviceCommand('owner', 'event', args);
       const card = JSON.parse(mockClient.im.message.create.mock.calls[0][0].data.content);
       expect(card).toMatchObject({ schema: '2.0', header: { template: 'blue', title: { content: '📱 Device settings' } } });
-      expect(JSON.stringify(card)).toContain('Switch'); expect(JSON.stringify(card)).toContain('Offline');
+      expect(JSON.stringify(card)).not.toContain('Switch'); expect(JSON.stringify(card)).toContain('Offline');
+      expect(JSON.stringify(card)).toContain('thread_manager_open');
       expect(fallback).not.toHaveBeenCalled(); expect(mockConnectionHub.sendToDevice).not.toHaveBeenCalled();
     });
 
@@ -3495,7 +3496,7 @@ describe('FeishuLongConnHandler', () => {
       mockClient.im.message.create.mockResolvedValue(receipt);
       const reply = vi.spyOn(handler as any, 'replyToMessage').mockResolvedValue(undefined);
       await (handler as any).handleDeviceCommand('owner', 'event', []);
-      expect(reply).toHaveBeenCalledWith('event', expect.stringContaining('Quick switch: /device'));
+      expect(reply).toHaveBeenCalledWith('event', expect.stringContaining('Use /thread to select a device and thread'));
     });
 
     it('should handle list subcommand', async () => {
@@ -3731,6 +3732,67 @@ describe('FeishuLongConnHandler', () => {
       expect(pass).toHaveBeenCalledTimes(1);
       await (handler as any).handleCommand('owner', 'incoming', '/skills list');
       expect(pass).toHaveBeenLastCalledWith('owner', 'incoming', '/skills', '/skills', undefined, undefined, undefined, false);
+    });
+
+    it.each([true, false])('opens unified Threads from the Devices menu without changing scoped routing (topLevel=%s)', async topLevel => {
+      const devices = [{ deviceId: 'desktop', deviceName: 'Desktop' }];
+      mockBindingManager.getUserDevices.mockResolvedValue(devices);
+      mockBindingManager.getActiveDevice.mockResolvedValue(devices[0]);
+      mockBindingManager.getCardThreadEpoch.mockReturnValue('binding');
+      const fence = { openId: 'owner', deviceId: 'desktop', revision: 1, epoch: 'binding' };
+      handler.setOnCaptureSelection(() => fence); handler.setOnValidateSelection(() => true);
+      const open = vi.fn(async () => {}); handler.threadManager = { open } as any;
+      mockClient.im.message.create.mockResolvedValue({ code: 0, data: { message_id: 'menu' } });
+      mockClient.im.message.patch.mockResolvedValue({ code: 0 });
+      const pass = vi.spyOn(handler as any, 'handleSlashCommandPassthrough').mockResolvedValue(undefined);
+      await (handler as any).openCommandMenu('owner', 'incoming', 'project', 'Project', 'desktop', topLevel);
+      const click = (rev: number, op: string, value?: string, actor = 'owner') => (handler as any).clickCommandMenu(actor, 'menu', { rev, op, value });
+      await click(0, 'group', 'Devices');
+      await expect(click(1, 'choose', '/thread', 'foreign')).rejects.toThrow('Reopen /skills');
+      await click(1, 'choose', '/thread');
+      expect(open).toHaveBeenCalledWith('owner');
+      expect(pass).not.toHaveBeenCalled(); expect(mockBindingManager.switchActiveDevice).not.toHaveBeenCalled();
+      await click(2, 'back');
+      await click(3, 'choose', '/model');
+      expect(pass).toHaveBeenCalledWith('owner', 'menu', '/model', '/model', topLevel ? undefined : 'project',
+        topLevel ? undefined : 'Project', 'desktop', false, fence, true, undefined, expect.any(Function), false, topLevel ? 'selected' : 'origin');
+      await click(4, 'group', 'Devices');
+      if (topLevel) handler.setOnValidateSelection(() => false); else mockBindingManager.getCardThreadEpoch.mockReturnValue('changed');
+      await expect(click(5, 'choose', '/thread')).rejects.toThrow('Selection changed');
+      expect(open).toHaveBeenCalledOnce();
+    });
+
+    it('opens unified Threads from an unbound menu without issuing a CLI command', async () => {
+      mockBindingManager.getUserDevices.mockResolvedValue([]); mockBindingManager.getActiveDevice.mockResolvedValue(null);
+      mockClient.im.message.create.mockResolvedValue({ code: 0, data: { message_id: 'menu' } });
+      mockClient.im.message.patch.mockResolvedValue({ code: 0 });
+      const open = vi.fn(async () => {}); handler.threadManager = { open } as any;
+      await (handler as any).openCommandMenu('owner');
+      await (handler as any).clickCommandMenu('owner', 'menu', { rev: 0, op: 'group', value: 'Devices' });
+      await (handler as any).clickCommandMenu('owner', 'menu', { rev: 1, op: 'choose', value: '/thread' });
+      expect(open).toHaveBeenCalledWith('owner');
+      expect(mockConnectionHub.sendToDevice).not.toHaveBeenCalled();
+    });
+
+    it.each([false, true])('keeps original-ID and binding-epoch checks for menu unbind (revoked=%s)', async revoked => {
+      const device = { deviceId: '2-original', deviceName: 'Workshop' };
+      mockBindingManager.getUserDevices.mockResolvedValue([device]);
+      mockBindingManager.getUserBinding.mockResolvedValue({ devices: [device] });
+      mockBindingManager.getCardThreadEpoch.mockReturnValue('original-binding');
+      mockClient.im.message.create.mockResolvedValue({ code: 0, data: { message_id: 'menu' } });
+      mockClient.im.message.patch.mockResolvedValue({ code: 0 });
+      const unbind = vi.spyOn(handler as any, 'handleDeviceUnbind').mockResolvedValue(undefined);
+      await (handler as any).openCommandMenu('owner');
+      const click = (rev: number, op: string, value?: string, form?: any) => (handler as any).clickCommandMenu('owner', 'menu', { rev, op, value }, form);
+      await click(0, 'group', 'Devices'); await click(1, 'choose', '/device'); await click(2, 'choose', '/device unbind');
+      if (revoked) mockBindingManager.getCardThreadEpoch.mockReturnValue('replacement-binding');
+      if (revoked) {
+        await expect(click(3, 'run', undefined, { argument: '0' })).rejects.toThrow('Device binding changed');
+        expect(unbind).not.toHaveBeenCalled();
+      } else {
+        await click(3, 'run', undefined, { argument: '0' });
+        expect(unbind).toHaveBeenCalledWith('owner', 'menu', '2-original', { devices: [device] }, 'original-binding');
+      }
     });
 
     it('should send help message', async () => {
