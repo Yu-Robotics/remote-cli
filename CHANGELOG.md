@@ -13,6 +13,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 - Corrected deployment, protocol, security, backend-switching, and release instructions; marked superseded plans and test reports as historical.
 
+## [1.6.320] - 2026-12-06
+
+### Fixed
+- Seal device presentation and thread catalog metadata writes when Router shutdown begins, then await accepted writes and temporary-file cleanup before shutdown completes. Surface persistence failures while continuing other shutdown cleanup; late callbacks cannot restart sidecar writes.
+- Give each three-artifact overlapping closeout integration case a proportional 90-second budget on native runners, preserving all assertions and runtime closeout limits.
+
 ## [1.6.319] - 2026-12-06
 
 ### Changed

@@ -11,6 +11,8 @@ export class DeviceMetadataFile<T> {
   private data?: T;
   private tail: Promise<unknown> = Promise.resolve();
   private failure?: Error;
+  private writeFailure?: Error;
+  private stopped = false;
   constructor(readonly filename: string, private readonly empty: () => T,
     private readonly validate: (value: unknown) => value is T) {}
 
@@ -23,9 +25,17 @@ export class DeviceMetadataFile<T> {
 
   /** Explicit reinitialization reconciles uncertain replacement; corrupt bytes are never overwritten. */
   initialize(): Promise<boolean> {
+    if (this.stopped) return Promise.resolve(false);
     const operation = this.tail.then(() => this.load());
     this.tail = operation.catch(() => undefined);
     return operation;
+  }
+
+  /** Seal admission synchronously, then join accepted writes including temporary-file cleanup. */
+  async stop(): Promise<void> {
+    this.stopped = true;
+    await this.tail;
+    if (this.writeFailure) throw this.writeFailure;
   }
 
   private async load(): Promise<boolean> {
@@ -43,7 +53,7 @@ export class DeviceMetadataFile<T> {
         raw = this.empty();
       }
       if (!this.validate(raw)) throw new Error('Invalid metadata schema.');
-      this.data = raw;
+      this.data = raw; this.writeFailure = undefined;
       return true;
     } catch {
       this.failure = new Error('Device metadata is unavailable; preserve the file and reinitialize after inspection.');
@@ -52,6 +62,7 @@ export class DeviceMetadataFile<T> {
   }
 
   mutate(change: (draft: T) => boolean | void, current = () => true): Promise<boolean> {
+    if (this.stopped) return Promise.resolve(false);
     const operation = this.tail.then(async () => {
       if (!this.available) throw this.failure ?? new Error('Device metadata has not been initialized.');
       if (!current()) return false;
@@ -61,7 +72,7 @@ export class DeviceMetadataFile<T> {
       try { await this.write(draft, current); }
       catch (error) {
         if (error instanceof StaleMetadataMutation) return false;
-        this.failure = new Error('Device metadata write failed or replacement is uncertain; reinitialize before retrying.', { cause: error });
+        this.writeFailure = this.failure = new Error('Device metadata write failed or replacement is uncertain; reinitialize before retrying.', { cause: error });
         throw this.failure;
       }
       this.data = draft;

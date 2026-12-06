@@ -56,6 +56,7 @@ export class DeviceThreadCatalogStore {
   }
   private now(): number { return this.options.now?.() ?? Date.now(); }
   get available(): boolean { return this.file.available; }
+  stop(): Promise<void> { return this.file.stop(); }
   private touch(key: string): void { this.lru.set(key, this.clock = Math.max(this.clock + 1, this.now())); }
   private live(item: BindingLifetime): boolean {
     return sameLifetime(item, this.authority.lifetime(item.openId, item.deviceId, 'card'));

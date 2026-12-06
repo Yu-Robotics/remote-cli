@@ -1,3 +1,4 @@
+import * as durable from '../src/output/Durable';
 import { executionKey } from '../src/utils/ExecutionKey';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import fs from 'fs/promises';
@@ -23,6 +24,7 @@ function deferred<T>() {
 
 describe('automatic file enrollment over the existing connection', () => {
   let root: string;
+  let stopped: boolean;
   let server: RouterServer;
   let url: string;
   let client: WebSocketClient | undefined;
@@ -32,8 +34,9 @@ describe('automatic file enrollment over the existing connection', () => {
 
   beforeEach(async () => {
     root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'auto-enrollment-wire-')));
-    messages = []; listeners = [];
+    messages = []; listeners = []; stopped = false;
     vi.spyOn(os, 'homedir').mockReturnValue(root);
+    vi.spyOn(os, 'hostname').mockReturnValue('synthetic-host');
     vi.spyOn(console, 'log').mockImplementation(() => {});
     vi.spyOn(console, 'info').mockImplementation(() => {});
     vi.spyOn(console, 'error').mockImplementation(() => {});
@@ -43,7 +46,7 @@ describe('automatic file enrollment over the existing connection', () => {
   });
   afterEach(async () => {
     client?.disconnect();
-    await server?.stop();
+    if (!stopped) await server?.stop();
     vi.restoreAllMocks();
     await fs.rm(root, { recursive: true, force: true });
   });
@@ -336,6 +339,48 @@ describe('automatic file enrollment over the existing connection', () => {
     expect(internal.preparedOutputParents.get(executionKey(sibling.deviceId, sibling.messageId))).toEqual(sibling);
     expect(internal.inlineFileCards.refresh).toHaveBeenCalledWith(owner.deviceId, owner.messageId);
     expect(internal.inlineFileCards.refresh).not.toHaveBeenCalledWith(sibling.deviceId, sibling.messageId);
+  });
+
+  it.each(['none', 'metadata', 'other'] as const)('joins registration metadata cleanup before shutdown settles (failure: %s)', async failure => {
+    await start();
+    const saved = await ensureIdentity(root, url, 'device');
+    await (server as any).deviceAuth.enroll('device', 'owner', saved.publicKey);
+    const metadataRoot = path.join(root, 'router');
+    const metadataFile = path.join(metadataRoot, 'device-presentation.json');
+    const entered = deferred<void>(), release = deferred<void>();
+    const sync = durable.syncDirectory;
+    vi.spyOn(durable, 'syncDirectory').mockImplementation(async directory => {
+      if (directory === metadataRoot) {
+        entered.resolve(); await release.promise;
+        if (failure === 'metadata') throw new Error('Synthetic metadata directory sync failure');
+      }
+      await sync(directory);
+    });
+    await connect(false);
+    await entered.promise; // Registration has renamed the sidecar, but durability/cleanup is unfinished.
+    const http = (server as any).httpServer;
+    if (failure === 'other') vi.spyOn((server as any).tips, 'stop').mockRejectedValueOnce(new Error('Synthetic scheduler stop failure'));
+    let settled = false;
+    const stopping = server.stop().then(() => undefined, error => error).finally(() => { settled = true; stopped = true; });
+    let result: unknown;
+    try {
+      await vi.waitFor(() => expect(http.listening).toBe(false));
+      expect(settled).toBe(false);
+      // A producer that resumes after shutdown admission closes cannot enqueue another write.
+      expect(await (server as any).display.allocateBinding('owner', 'device')).toBe(false);
+      expect(await (server as any).catalogs.prune()).toBe(false);
+      expect(settled).toBe(false);
+    } finally { release.resolve(); result = await stopping; }
+    if (failure === 'metadata') expect(result).toMatchObject({ message: expect.stringContaining('write failed') });
+    else if (failure === 'other') expect(result).toMatchObject({ message: 'Synthetic scheduler stop failure' });
+    else expect(result).toBeUndefined();
+    const metadata = JSON.parse(await fs.readFile(metadataFile, 'utf8'));
+    expect(Object.values(metadata.devices)).toContainEqual(expect.objectContaining({ hostname: 'synthetic-host' }));
+    expect((await fs.readdir(metadataRoot)).filter(name => name.endsWith('.tmp'))).toEqual([]);
+    expect(http.listening).toBe(false);
+    // The ordinary fixture removal has no retries and cannot race an accepted metadata writer.
+    await fs.rm(root, { recursive: true, force: true });
+    expect(await fs.stat(root).then(() => true, error => { if (error.code === 'ENOENT') return false; throw error; })).toBe(false);
   });
 
   it.each([true, false])('never prompts an already manually approved device with auto enrollment %s', async autoEnroll => {

@@ -5,6 +5,9 @@ import { cardThreadStorage } from '../helpers/cardThreadStorage';
  */
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { EventEmitter } from 'events';
+import fs from 'fs/promises';
+import os from 'os';
+import path from 'path';
 import type { Server } from 'http';
 import Koa from 'koa';
 import { WebSocket, WebSocketServer } from 'ws';
@@ -18,6 +21,7 @@ vi.mock('ws');
 vi.mock('../../src/feishu/FeishuLongConnHandler');
 
 describe('Router wire compatibility', () => {
+  let root: string;
   let server: RouterServer;
   let wss: EventEmitter;
   let socket: EventEmitter & { send: ReturnType<typeof vi.fn>; close: ReturnType<typeof vi.fn>; readyState: number };
@@ -26,6 +30,8 @@ describe('Router wire compatibility', () => {
   beforeEach(async () => {
     vi.useFakeTimers();
     vi.clearAllMocks();
+    root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'router-wire-compat-')));
+    vi.spyOn(os, 'homedir').mockReturnValue(root);
     vi.spyOn(console, 'log').mockImplementation(() => {});
     vi.spyOn(Koa.prototype, 'listen').mockReturnValue({
       close: (callback: () => void) => callback(),
@@ -33,7 +39,7 @@ describe('Router wire compatibility', () => {
     wss = Object.assign(new EventEmitter(), { close: vi.fn() });
     vi.mocked(WebSocketServer).mockImplementation(() => wss as unknown as WebSocketServer);
     const config = {
-      getConfigPath: () => '/virtual-router-compat/config.json',
+      getConfigPath: () => path.join(root, 'config.json'),
       get: (section: string, key: string) => section === 'files' ? { enabled: false } : key === 'heartbeatInterval' ? 30000 : 'test',
     };
     server = new RouterServer(config as unknown as ConfigManager, { ...cardThreadStorage(), flush: vi.fn().mockResolvedValue(undefined) } as unknown as JsonStore);
@@ -56,6 +62,7 @@ describe('Router wire compatibility', () => {
     vi.clearAllTimers();
     vi.useRealTimers();
     vi.restoreAllMocks();
+    await fs.rm(root, { recursive: true, force: true });
   });
 
   it.each([

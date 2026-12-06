@@ -29,6 +29,7 @@ export class DevicePresentationStore {
     this.file = new DeviceMetadataFile(filename, () => ({ version: 1, devices: {}, recent: {} }), valid);
   }
   get available(): boolean { return this.file.available; }
+  stop(): Promise<void> { return this.file.stop(); }
   async initialize(): Promise<boolean> { return this.file.initialize(); }
   private live(item: BindingLifetime): boolean {
     return sameLifetime(item, this.authority.lifetime(item.openId, item.deviceId, 'schedule'));

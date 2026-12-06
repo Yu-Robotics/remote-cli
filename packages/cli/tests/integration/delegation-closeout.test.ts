@@ -183,6 +183,7 @@ describe('code-enforced delegated artifact closeout', { timeout: 30_000 }, () =>
     expect(JSON.stringify(frames('parent'))).not.toContain('The coordinator could not finish its reply');
   }, 3 * 30_000);
 
+  // Both branches capture three real Git artifacts, just like the sequential three-stage case.
   it.each([true, false])('bounds overlapping artifacts independently (resolve final=%s)', async resolveFinal => {
     const ids: string[] = [];
     vi.spyOn(closeout, 'waitForArtifactCloseout').mockResolvedValue(undefined);
@@ -208,7 +209,7 @@ describe('code-enforced delegated artifact closeout', { timeout: 30_000 }, () =>
     expect(main.execute).toHaveBeenCalledTimes(4);
     expect(response().success).toBe(resolveFinal);
     if (!resolveFinal) expect(response().error).toContain(`${ids[2]} (claude): pending (2/2 attempts exhausted)`);
-  });
+  }, 3 * 30_000);
 
   // This case captures four workers: the stuck task, two siblings, and the fresh unread task.
   it('keeps stuck artifact debt despite resolved siblings and preserves fresh unread output', async () => {

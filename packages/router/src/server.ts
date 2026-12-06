@@ -3140,6 +3140,13 @@ Directory: \`${escape(info.cwd)}\` · Remaining: ${info.remainingCount}</font>`;
       }
     };
 
+    // Seal metadata admission before awaiting other producers. Delayed callbacks cannot enqueue
+    // new sidecar writes; join accepted work even if another shutdown step fails.
+    const metadataStopped = Promise.all([
+      attempt('Error draining device presentation metadata', () => this.display.stop()),
+      attempt('Error draining device thread catalogs', () => this.catalogs.stop()),
+    ]);
+
     // Drain accepted binding writes before any slow card or transfer cleanup.
     // A failure must not skip the remaining resource cleanup or be hidden.
     for (const id of this.threadInventoryRequests.keys()) {
@@ -3217,6 +3224,7 @@ Directory: \`${escape(info.cwd)}\` · Remaining: ${info.remainingCount}</font>`;
     }
 
     await attempt('Error flushing card routes during shutdown', () => this.store.flush());
+    await metadataStopped;
     if (failed) throw firstError;
     console.log('✅ Router server stopped');
   }

@@ -44,6 +44,53 @@ describe('serialized device metadata file', () => {
     expect(JSON.parse(await fs.readFile(filename, 'utf8'))).toEqual({ value: 2 });
   });
 
+  it('seals admission immediately and drains all accepted mutations before cleanup', async () => {
+    await file.initialize();
+    const rename = fs.rename.bind(fs);
+    let entered!: () => void, release!: () => void;
+    const started = new Promise<void>(resolve => { entered = resolve; });
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    vi.spyOn(fs, 'rename').mockImplementationOnce(async (...args) => {
+      entered(); await gate; return rename(...args);
+    });
+    const first = file.mutate(draft => { draft.value++; });
+    const second = file.mutate(draft => { draft.value++; });
+    await started;
+    let stopped = false;
+    const stopping = file.stop().then(() => { stopped = true; });
+    try {
+      const late = vi.fn();
+      expect(await file.mutate(late)).toBe(false);
+      expect(await file.initialize()).toBe(false);
+      expect(late).not.toHaveBeenCalled();
+      await new Promise<void>(resolve => setImmediate(resolve));
+      expect(stopped).toBe(false);
+    } finally { release(); await Promise.all([first, second, stopping]); }
+    await expect(file.stop()).resolves.toBeUndefined();
+    expect(JSON.parse(await fs.readFile(filename, 'utf8'))).toEqual({ value: 2 });
+    expect(await fs.readdir(root)).toEqual(['metadata.json']);
+  });
+
+  it('reports a swallowed persistence failure when stopping, without reopening admission', async () => {
+    await file.initialize();
+    vi.spyOn(fs, 'rename').mockRejectedValueOnce(new Error('Synthetic metadata write failure'));
+    await expect(file.mutate(draft => { draft.value++; })).rejects.toThrow('write failed');
+    vi.spyOn(fs, 'lstat').mockRejectedValueOnce(Object.assign(new Error('Synthetic reconciliation failure'), { code: 'EACCES' }));
+    expect(await file.initialize()).toBe(false);
+    await expect(file.stop()).rejects.toThrow('write failed');
+    await expect(file.stop()).rejects.toThrow('write failed');
+    expect(await file.mutate(draft => { draft.value++; })).toBe(false);
+    expect(await fs.readdir(root)).toEqual([]);
+  });
+
+  it('does not turn a stale accepted mutation into a shutdown failure', async () => {
+    await file.initialize();
+    const writing = file.mutate(draft => { draft.value++; }, () => false);
+    await expect(file.stop()).resolves.toBeUndefined();
+    expect(await writing).toBe(false);
+    expect(await fs.readdir(root)).toEqual([]);
+  });
+
   it('does not overwrite directories or linked files and propagates read failures as unavailable', async () => {
     await fs.mkdir(filename);
     expect(await file.initialize()).toBe(false);
@@ -54,5 +101,6 @@ describe('serialized device metadata file', () => {
     expect(await file.initialize()).toBe(false);
     vi.spyOn(fs, 'lstat').mockRejectedValue(Object.assign(new Error('Synthetic read error'), { code: 'EACCES' }));
     expect(await file.initialize()).toBe(false);
+    await expect(file.stop()).resolves.toBeUndefined();
   });
 });
