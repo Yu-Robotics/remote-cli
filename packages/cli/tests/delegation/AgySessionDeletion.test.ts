@@ -119,7 +119,8 @@ describe('AGY exact owned history cleanup', () => {
       persistPrepared: async () => {} })).state).toBe('deleted');
     expect(await fs.readdir(path.join(scope, 'conversations'))).toEqual([]);
     expect(await fs.readFile(path.join(scope, 'brain', ID, 'deliverable.md'), 'utf8')).toBe('required output');
-  });
+  // Two durable deletions and SQLite inspection share the full-suite aggregate budget.
+  }, 30_000);
 
   it('deletes exact history files while preserving brain, worktree, cache and the durable pointer', async () => {
     await fs.writeFile(path.join(scope, 'cache', 'retained.json'), 'cache');

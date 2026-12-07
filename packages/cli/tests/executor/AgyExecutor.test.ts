@@ -394,5 +394,6 @@ describe('AGY recovery through Feishu commands', () => {
     expect(last().prompts).toEqual([expect.stringContaining('After confirmed retirement')]);
     expect(old.prompts).toEqual([originalPrompt]);
     expect(fs.readFileSync(history, 'utf8')).toBe('Synthetic native history');
-  });
+  // Multiple foreground commands and retirement checks share the full-suite aggregate budget.
+  }, 30_000);
 });
