@@ -11,6 +11,7 @@ import { CodexAppServerExecutor } from '../../src/executor/CodexAppServerExecuto
 import { PiExecutor } from '../../src/executor/PiExecutor';
 import { applySettingsSelection } from '../../src/settings/SettingsSelection';
 import { SettingsPreviewFile } from '../../src/settings/SettingsPreviewFile';
+import { historyIdentity } from '../../src/delegation/NativeHistoryFiles';
 import { ThreadManager } from '../../src/thread/ThreadManager';
 import { MessageHandler } from '../../src/client/MessageHandler';
 
@@ -22,8 +23,10 @@ vi.mock('os', async load => {
 });
 let root: string;
 const owned: Array<{ destroy(): Promise<void> }> = [];
-beforeEach(() => {
-  root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'settings-parity-')));
+beforeEach(async () => {
+  root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'settings-parity-')));
+  // Match the native realpath used by history identity checks on Windows.
+  expect(root).toBe(await fs.promises.realpath(root));
   isolation.home = root; vi.stubEnv('HOME', root); vi.stubEnv('USERPROFILE', root);
 });
 afterEach(async () => {
@@ -259,6 +262,19 @@ it.each(['own', 'changed', 'preexisting', 'hardlink'] as const)('cleans only cap
   await receipt.remove();
   expect(fs.existsSync(file)).toBe(scenario !== 'own');
   if (scenario === 'hardlink') expect(fs.readFileSync(external, 'utf8')).toBe('owned');
+});
+
+it.runIf(process.platform === 'win32')('retains metadata with a noncanonical Windows drive spelling', async () => {
+  const alias = root[0] === root[0].toUpperCase()
+    ? root[0].toLowerCase() + root.slice(1) : root[0].toUpperCase() + root.slice(1);
+  expect(fs.realpathSync(alias)).toBe(alias);
+  expect(await fs.promises.realpath(alias)).toBe(root);
+  const file = path.join(alias, 'metadata.json');
+  const receipt = new SettingsPreviewFile(file);
+  fs.writeFileSync(file, 'retain'); receipt.recordWrite();
+  await expect(historyIdentity(file, 'file')).rejects.toThrow('Native path is redirected');
+  await receipt.remove();
+  expect(fs.readFileSync(path.join(root, 'metadata.json'), 'utf8')).toBe('retain');
 });
 
 it('restores exact Codex preview pointer and sandbox cleanup without touching a sibling', async () => {
