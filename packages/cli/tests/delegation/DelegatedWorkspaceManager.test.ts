@@ -152,7 +152,7 @@ describe('owned worktrees and explicit artifact integration', { timeout: 30_000 
     await runGit(first.workspace.cwd, ['add', '.']);
     await runGit(first.workspace.cwd, ['commit', '-m', 'Worker fixture change']);
     await manager.collect(first.workspace, true);
-    await manager.collect(second, true);
+    await manager.collect(second, true, { exitConfirmed: true });
     await apply(first.workspace);
     const before = await fs.readFile(path.join(source.cwd, 'source.txt'));
     const conflicts = await apply(second);

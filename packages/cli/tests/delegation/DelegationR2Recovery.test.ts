@@ -314,6 +314,17 @@ describe('R2 delegation recovery: Part B sidecar retirement, R6/G1 AGY logical r
       expect(await GitCheckpoint.gitText(fixture.root, ['rev-parse', orphan.workspace.taskRef])).toBe(beforeTaskRef);
     });
 
+    it('retires a persisted missing artifact through startup paging without opening the original conversation', async () => {
+      const orphan = await seedOrphanLane({ threadId: 'startup-retirement', backend: 'agy' });
+      const manager = createManager();
+      const handler = Object.assign(Object.create(MessageHandler.prototype), { delegation: manager });
+      await handler.reconcilePendingDelegatedWorkers();
+      await manager.reconcileWorkspacePage();
+      expect(JSON.parse(await fs.readFile(retiredPath(orphan.taskId), 'utf8'))).toMatchObject({
+        laneId: orphan.laneId, taskId: orphan.taskId, reason: 'no-artifact-record' });
+      expect((await fs.lstat(orphan.workspace.cwd)).isDirectory()).toBe(true);
+    });
+
     it('B2: only strict ENOENT with existing artifacts directory retires; missing artifacts dir and EACCES/EIO keep obligation without throwing', async () => {
       const missingDirOrphan = await seedOrphanLane({
         threadId: 'thread-b2-missing',

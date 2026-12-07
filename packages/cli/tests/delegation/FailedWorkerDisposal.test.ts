@@ -1,3 +1,4 @@
+import * as checkpoints from '../../src/delegation/GitCheckpoint';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import fs from 'fs/promises';
 import path from 'path';
@@ -9,6 +10,8 @@ import { promisify } from 'util';
 import { LegacyWorkspaceCleanup, completedLegacyDiscard } from '../../src/delegation/LegacyWorkspaceCleanup';
 import { ManagedProcessGroups } from '../../src/executor/ManagedProcessGroups';
 import { DelegatedWorkspaceManager } from '../../src/delegation/DelegatedWorkspaceManager';
+import { DelegationManager } from '../../src/delegation/DelegationManager';
+import { DirectoryGuard } from '../../src/security/DirectoryGuard';
 import { DelegationOwnership } from '../../src/delegation/DelegationOwnership';
 import { gitFixture } from './gitFixture';
 import { runGit, gitText } from '../../src/delegation/GitCheckpoint';
@@ -67,6 +70,88 @@ describe.skipIf(process.platform !== 'linux')('targeted terminal failed-worker d
     await fs.rm(fixture.directory, { recursive: true, force: true });
   }, 60_000);
 
+  it.each([['applied', 'failed'], ['retained', 'cancelled'], ['pending', 'timed_out'], ['absent', 'interrupted']] as const)(
+    'reclaims persisted %s capture with terminal %s after upgrade without diagnostics or a conversation', async (disposition, state) => {
+      const workspace = JSON.parse(await fs.readFile(workspaceFile, 'utf8'));
+      await change(workspaceFile, { failedCollection: { taskId: task, state },
+        exitConfirmation: { taskId: task, contextGeneration: 7, confirmedAt: 2 } });
+      await change(workerFile, { createdAt: 1, updatedAt: 2 });
+      await fs.unlink(path.join(root, 'delegation', `${task}.json`));
+      await fs.writeFile(path.join(directory, '.npmrc'), 'synthetic local configuration');
+      await fs.writeFile(path.join(directory, 'auth.json'), '{}');
+      if (disposition !== 'absent') await fs.writeFile(path.join(workspaceRoot, 'artifacts', `${task}.json`), JSON.stringify({
+        taskId: task, laneId: lane, threadId: workspace.threadId, workspaceGeneration: 2, source: workspace.source,
+        input: workspace.input, disposalPolicy: 1, disposition, successful: false, output: fixture.head,
+        tree: workspace.input.tree, closeout: { taskId: task, recoverable: false, exitConfirmedAt: 2,
+          output: fixture.head, tree: workspace.input.tree }, createdAt: 2,
+      }));
+      // An unrelated corrupt lane must not globally fence the exact eligible lane.
+      await fs.writeFile(path.join(workerRoot, `${randomUUID()}.json`), 'invalid');
+      await daemon.release();
+      const factory = vi.fn(() => { throw new Error('No native host may load during upgrade'); });
+      const manager = new DelegationManager(new DirectoryGuard([fixture.directory]), factory);
+      try {
+        await manager.startWorkspaceMaintenance();
+        expect(await exists(directory)).toBe(true);
+        expect(await manager.reconcileWorkspacePage()).toMatchObject({ removed: 1 });
+        expect(await exists(directory)).toBe(false);
+        expect(await completedLegacyDiscard(workspaceRoot, lane, task)).toBeDefined();
+        expect(factory).not.toHaveBeenCalled();
+        expect(await gitText(fixture.root, ['rev-parse', 'HEAD'])).toBe(fixture.head);
+      } finally { await manager.destroy(); }
+    });
+
+  it.each(['.npmrc', '.env', 'auth.json'])('unlinks a failed %s hardlink without reading or altering its external peer', async name => {
+    const external = path.join(fixture.directory, 'external-peer');
+    await fs.writeFile(external, 'synthetic preserved bytes');
+    const copy = path.join(directory, name); await fs.link(external, copy);
+    const open = vi.spyOn(fs, 'open');
+    await discard();
+    expect(open.mock.calls.some(([file]) => file === copy || file === external)).toBe(false);
+    expect(await fs.readFile(external, 'utf8')).toBe('synthetic preserved bytes');
+  });
+
+  it.each(['capture', 'verification'])('restart maintenance preserves successful work after a crash during %s', async phase => {
+    await change(workspaceFile, { blocked: false, cleanup: undefined, pendingTaskId: task,
+      exitConfirmation: { taskId: task, contextGeneration: 7, confirmedAt: 2 } });
+    await change(workerFile, { createdAt: 1, updatedAt: 2 });
+    const workspace = JSON.parse(await fs.readFile(workspaceFile, 'utf8'));
+    await runGit(fixture.root, ['update-ref', workspace.taskRef, fixture.head]);
+    await fs.writeFile(path.join(directory, 'source.txt'), 'successful work survives');
+    const capture = new DelegatedWorkspaceManager(workspaceRoot);
+    const failure = phase === 'capture' ? vi.spyOn(checkpoints, 'captureCheckpoint') : vi.spyOn(capture as any, 'verifyCheckout');
+    failure.mockRejectedValue(new Error('Synthetic process crash'));
+    await expect((capture as any).collectLocked(workspace, true, { exitConfirmed: true, failureState: 'failed' }))
+      .rejects.toThrow('Synthetic process crash');
+    failure.mockRestore();
+    expect(JSON.parse(await fs.readFile(workspaceFile, 'utf8')).failedCollection).toBeUndefined();
+    await fs.unlink(path.join(root, 'delegation', `${task}.json`));
+    await daemon.release();
+    const manager = new DelegationManager(new DirectoryGuard([fixture.directory]), () => { throw new Error('No native host'); });
+    try {
+      await manager.startWorkspaceMaintenance(); await manager.reconcileWorkspacePage();
+      expect(await fs.readFile(path.join(directory, 'source.txt'), 'utf8')).toBe('successful work survives');
+      expect(await completedLegacyDiscard(workspaceRoot, lane, task)).toBeUndefined();
+    } finally { await manager.destroy(); }
+  });
+
+  it.each(['export-unavailable-or-oversized', 'exports-too-large', 'unsafe-export-path', 'export-changed'])(
+    'recovers historical %s only with matching terminal failure proof', async reason => {
+      await change(workspaceFile, { cleanup: { reason, attempts: 1, retryable: false, updatedAt: 3 } });
+      const taskFile = path.join(root, 'delegation', `${task}.json`);
+      await change(taskFile, { state: 'succeeded' });
+      await expect(discard()).rejects.toThrow('terminal failed task');
+      expect(await exists(directory)).toBe(true);
+      await change(taskFile, { state: 'failed' });
+      expect(await discard()).toEqual({ removed: true });
+    });
+
+  it.each(['nested-repository', 'manual-recovery-required'])('never discards an explicit %s hold even with failure proof', async reason => {
+    await change(workspaceFile, { cleanup: { reason, attempts: 1, retryable: false, updatedAt: 3 },
+      failedCollection: { taskId: task, state: 'failed' }, exitConfirmation: { taskId: task, contextGeneration: 7, confirmedAt: 2 } });
+    await expect(discard()).rejects.toThrow(); expect(await exists(directory)).toBe(true);
+  });
+
   it('recovers exact legacy failure online, preserves external dependencies and native pointers, and is idempotent', async () => {
     const external = path.join(fixture.directory, 'external'); await fs.mkdir(external);
     await fs.writeFile(path.join(external, 'sentinel'), 'external remains');
@@ -94,6 +179,50 @@ describe.skipIf(process.platform !== 'linux')('targeted terminal failed-worker d
     expect(await exists(directory)).toBe(true); expect(await completedLegacyDiscard(workspaceRoot, lane, task)).toBeUndefined();
   });
 
+  it('discards large failed output without reading its contents or expanding the durable receipt', async () => {
+    const payload = path.join(directory, 'generated.bin');
+    const handle = await fs.open(payload, 'wx');
+    try { await handle.truncate(2 * 1024 ** 3); } finally { await handle.close(); }
+    const open = fs.open.bind(fs);
+    const reads = vi.spyOn(fs, 'open').mockImplementation(async (...args) => {
+      if (args[0] === payload) throw new Error('Discarded output must not be read');
+      return open(...args);
+    });
+    expect(await discard()).toEqual({ removed: true });
+    expect(reads.mock.calls.some(([file]) => file === payload)).toBe(false);
+    expect(await exists(directory)).toBe(false);
+    expect(await completedLegacyDiscard(workspaceRoot, lane, task)).toBeDefined();
+    for (const bucket of ['failed-disposal-intents', 'legacy-discarded']) {
+      expect((await fs.stat(path.join(workerRoot, bucket, `${lane}.json`))).size).toBeLessThan(16 * 1024);
+    }
+    expect(await fs.readFile(path.join(fixture.root, 'source.txt'), 'utf8')).toContain('first');
+  });
+
+  it('still refuses file identity changes during the metadata-only inventory', async () => {
+    const payload = path.join(directory, 'generated.txt');
+    await fs.writeFile(payload, 'synthetic output');
+    const lstat = fs.lstat.bind(fs);
+    let observations = 0;
+    vi.spyOn(fs, 'lstat').mockImplementation(async (...args) => {
+      const stat = await lstat(...args);
+      if (args[0] === payload && args[1]?.bigint === false && ++observations === 2) {
+        Object.defineProperty(stat, 'size', { value: Number(stat.size) + 1 });
+      }
+      return stat;
+    });
+    await expect(discard()).rejects.toThrow('Checkout changed during inventory');
+    expect(await exists(directory)).toBe(true);
+    expect(await completedLegacyDiscard(workspaceRoot, lane, task)).toBeUndefined();
+  });
+
+  it.each(['checkout identity', 'terminal evidence'])('keeps legacy failures blocked without %s', async absent => {
+    if (absent === 'checkout identity') await change(workspaceFile, { checkoutIdentity: undefined });
+    else await fs.unlink(path.join(root, 'delegation', `${task}.json`));
+    await expect(discard()).rejects.toThrow();
+    expect(await exists(directory)).toBe(true);
+    expect(await completedLegacyDiscard(workspaceRoot, lane, task)).toBeUndefined();
+  });
+
   it.each(['foreign-directory', 'foreign-source', 'replacement', 'mount', 'unconfirmed-task', 'pending-artifact', 'recovery-artifact', 'malformed-artifact'])('preserves %s', async condition => {
     if (condition === 'foreign-directory') await change(workspaceFile, { directory: fixture.root });
     if (condition === 'foreign-source') await change(workspaceFile, { source: { root: fixture.directory, cwd: fixture.directory, commonDirectory: path.join(fixture.root, '.git'), relativeCwd: '' } });
@@ -105,18 +234,18 @@ describe.skipIf(process.platform !== 'linux')('targeted terminal failed-worker d
     expect(await exists(directory)).toBe(true); expect(await fs.readFile(path.join(fixture.root, 'source.txt'), 'utf8')).toContain('first');
   });
 
-  it('preserves potential credentials without reading or deleting them', async () => {
+  it('discards credential-named failed copies without reading their contents', async () => {
     const credential = path.join(directory, '.env');
     await fs.writeFile(credential, 'synthetic credential sentinel');
     const open = vi.spyOn(fs, 'open');
-    await expect(discard()).rejects.toThrow('Potential credentials');
+    await expect(discard()).resolves.toEqual({ removed: true });
     expect(open.mock.calls.some(([file]) => file === credential)).toBe(false);
-    expect(await fs.readFile(credential, 'utf8')).toBe('synthetic credential sentinel');
-    expect(await exists(directory)).toBe(true);
+    expect(await exists(credential)).toBe(false);
+    expect(await exists(directory)).toBe(false);
   });
 
-  it.each([false, true])('allows only unchanged tracked environment templates (changed=%s)', async changed => {
-    const template = '.env.example';
+  it.each([['.env.example', false], ['.env.example', true], ['.npmrc', false], ['.npmrc', true]] as const)(
+    'discards inherited and modified tracked configuration %s (changed=%s)', async (template, changed) => {
     await fs.writeFile(path.join(fixture.root, template), 'PUBLIC_EXAMPLE=value');
     await runGit(fixture.root, ['add', template]); await runGit(fixture.root, ['commit', '-m', 'Synthetic public template']);
     const head = await gitText(fixture.root, ['rev-parse', 'HEAD']);
@@ -124,8 +253,7 @@ describe.skipIf(process.platform !== 'linux')('targeted terminal failed-worker d
     const input = { commit: head, head, tree: await gitText(fixture.root, ['rev-parse', 'HEAD^{tree}']) };
     await change(workspaceFile, { input });
     if (changed) await fs.writeFile(path.join(directory, template), 'synthetic private copy');
-    if (changed) { await expect(discard()).rejects.toThrow('Potential credentials'); expect(await exists(directory)).toBe(true); }
-    else expect(await discard()).toEqual({ removed: true });
+    expect(await discard()).toEqual({ removed: true });
     expect(await fs.readFile(path.join(fixture.root, template), 'utf8')).toBe('PUBLIC_EXAMPLE=value');
   });
 

@@ -13,6 +13,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 - Corrected deployment, protocol, security, backend-switching, and release instructions; marked superseded plans and test reports as historical.
 
+## [1.6.322] - 2026-12-06
+
+### Fixed
+- Preserve successful worker output across interrupted capture, keep explicit manual-recovery holds, atomically publish complete export receipts, and resume previously authorized cleanup after restart without blocking unrelated worker admission.
+- Schedule global lane-first failed-workspace reclamation after ownership and metadata initialization without blocking the CLI connection on deletion. Page through all repositories, threads and generations, isolate corrupt records, await admitted removals through shutdown, and persist capped retry backoff without permanent exhaustion.
+- Remove proven disposable failed checkouts without reading generated payloads or rejecting credential-like filenames. Preserve exact process, ownership, registration, filesystem-boundary and parent-recovery checks, source files, external links, Git artifacts and native histories. Keep conservative unsupported-platform and offline-cleanup behavior.
+- Validate and transactionally stage required exports before artifact disposition. Persist terminal collection intent, roll back only newly owned partial exports after failure or restart, and reject apply/retain of unverified artifacts. Failed capture never invents a successful artifact.
+- Give owned Git worktree removal the existing 120-second checkout budget, including commands using fixed Git configuration arguments.
+
 ## [1.6.321] - 2026-12-06
 
 ### Changed

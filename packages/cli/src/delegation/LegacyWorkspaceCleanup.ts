@@ -6,8 +6,9 @@ import path from 'path';
 import { gitText, runGit } from './GitCheckpoint';
 import { replaceAtomicFile } from './AtomicFile';
 import type { DelegatedWorkspace } from './DelegatedWorkspaceManager';
-import { assertDisposableTree } from './WorkspaceDisposal';
+import { assertDisposableTree, CAPTURE_FAILURE_REASONS, MANUAL_RECOVERY_REASONS } from './WorkspaceDisposal';
 import { syncDirectory } from './OwnershipRuntime';
+import { settleWorkspaceExports } from './WorkspaceExportTransaction';
 
 const UUID = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/;
 const HASH = /^[a-f0-9]{64}$/;
@@ -491,7 +492,8 @@ export class LegacyWorkspaceCleanup {
             || workspace.cwd !== path.join(workspace.directory, workspace.source.relativeCwd)
             || workspace.disposalPolicy !== 1 || workspace.checkoutState !== 'present'
             || workspace.pendingTaskId !== undefined && workspace.pendingTaskId !== taskId
-            || workspace.cleanup?.reason !== 'capture-failed' && workspace.failedCollection?.taskId !== taskId) throw new Error('Failed worker exit, failure or acquisition identity is unconfirmed');
+            || MANUAL_RECOVERY_REASONS.has(workspace.cleanup?.reason ?? '')
+            || !CAPTURE_FAILURE_REASONS.has(workspace.cleanup?.reason ?? '') && workspace.failedCollection?.taskId !== taskId) throw new Error('Failed worker exit, failure or acquisition identity is unconfirmed');
           if (!(await boundedRead(file)).equals(workspaceBytes)) throw new Error('Failed-worker workspace changed');
           try {
             const artifact = await boundedRead(artifactFile);
@@ -533,11 +535,14 @@ export class LegacyWorkspaceCleanup {
         catch (error) {
           if (!missing(error)) throw error;
           const mounts = await (this.dependencies.mountPoints ?? localMountPoints)();
-          await assertDisposableTree(workspace.directory, mounts, true, await this.credentialTemplates(workspace));
-          const item = await this.inspect(workspace.directory, mounts, new Budget({ entries: 500_000, bytes: 1024 ** 3, seconds: 120 }));
+          await assertDisposableTree(workspace.directory, mounts, false);
+          // Terminal failed output is explicitly disposable, not a frozen content-preservation plan.
+          // Keep the bounded identity/boundary walk without reading potentially huge generated files.
+          const item = await this.inspect(workspace.directory, mounts,
+            new Budget({ entries: 500_000, bytes: 1024 ** 3, seconds: 120 }), 'identity');
           if (item.taskId !== taskId || item.workspaceFingerprint !== digest(workspaceBytes)
             || !workspace.checkoutIdentity) throw new Error('Failed worker identity is unavailable');
-          await assertDisposableTree(item.directory, mounts, true, await this.credentialTemplates(workspace));
+          await assertDisposableTree(item.directory, mounts, false);
           const identities: Array<[string, string, string]> = [];
           for (const target of [item.directory, item.registration, item.sourceRoot, item.commonDirectory]) {
             const stat = await fs.lstat(target, { bigint: true });
@@ -589,9 +594,10 @@ export class LegacyWorkspaceCleanup {
             if (await this.exists(path.join(item.directory, '.git'))
               && (await boundedRead(path.join(item.directory, '.git'))).toString('utf8').trim() !== `gitdir: ${item.registration}`) throw new Error('Failed checkout registration changed');
           }
-          if (await this.exists(item.directory)) await assertDisposableTree(item.directory, mounts, true, await this.credentialTemplates(workspace));
+          if (await this.exists(item.directory)) await assertDisposableTree(item.directory, mounts, false);
         };
         await verify();
+        await settleWorkspaceExports(path.join(this.workspaceRoot, 'exports', taskId), false);
         await fs.mkdir(path.dirname(this.markerPath(item)), { recursive: true, mode: 0o700 });
         syncDirectory(this.workerRoot);
         try { await this.verifyIntent(item, planHash); }
@@ -619,28 +625,6 @@ export class LegacyWorkspaceCleanup {
         return { removed: true };
       });
     } finally { await standalone?.release(); }
-  }
-
-  /** Only unchanged, tracked public-template copies may be removed; originals and input blobs remain. */
-  private async credentialTemplates(workspace: DelegatedWorkspace): Promise<Set<string>> {
-    if (!/^[a-f0-9]{40}(?:[a-f0-9]{24})?$/.test(workspace.input.tree)) throw new Error('Failed input tree is unverified');
-    const identity = await fs.lstat(workspace.directory);
-    if (!identity.isDirectory() || identity.isSymbolicLink() || identity.dev !== workspace.checkoutIdentity?.dev
-      || identity.ino !== workspace.checkoutIdentity?.ino) throw new Error('Failed checkout was replaced');
-    const entries = (await runGit(workspace.source.root, ['ls-tree', '-r', '-z', workspace.input.tree])).toString('utf8').split('\0');
-    const allowed = new Set<string>();
-    for (const entry of entries) {
-      const match = /^100(?:644|755) blob ([a-f0-9]+)\t(.+)$/.exec(entry);
-      if (!match || !/^\.env\.(example|sample|template)$/i.test(path.basename(match[2]))) continue;
-      const file = path.join(workspace.directory, match[2]);
-      try {
-        if (!inside(workspace.directory, file) || await fs.realpath(path.dirname(file)) !== path.dirname(file)) throw new Error('Failed template path changed');
-        const stat = await fs.lstat(file);
-        if (!stat.isFile() || stat.isSymbolicLink()) continue;
-        if (await gitText(workspace.source.root, ['hash-object', '--no-filters', '--', file]) === match[1]) allowed.add(file);
-      } catch (error) { if (!missing(error)) throw error; }
-    }
-    return allowed;
   }
 
   private async exists(file: string): Promise<boolean> {
@@ -718,7 +702,8 @@ export class LegacyWorkspaceCleanup {
     if (inside(this.workspaceRoot, file) || inside(this.workerRoot, file)) throw new Error('Plan and progress must be outside managed workspace and worker storage');
   }
 
-  private async inspect(directory: string, mounts: string[], budget: Budget): Promise<LegacyCleanupItem> {
+  private async inspect(directory: string, mounts: string[], budget: Budget,
+    fingerprint: 'contents' | 'identity' = 'contents'): Promise<LegacyCleanupItem> {
     budget.check();
     const name = path.basename(directory);
     const scratchId = name.startsWith('integration-') ? name.slice('integration-'.length) : undefined;
@@ -793,6 +778,9 @@ export class LegacyWorkspaceCleanup {
     // Windows needs exact NTFS IDs and nanoseconds; its native discard remains disabled.
     const statOptions = { bigint: process.platform === 'win32' };
     const hash = createHash('sha256').update(receipt).update(laneBytes).update(back).update(common).update(head);
+    // Leave existing offline plan fingerprints byte-compatible. Identity receipts cannot be
+    // confused with full-content fingerprints and are used only by proven failed-worker disposal.
+    if (fingerprint === 'identity') hash.update('failed-worker-identity-v1');
     for (const location of [source.root, source.commonDirectory, registration]) {
       const identity = await fs.lstat(location, statOptions);
       hash.update(JSON.stringify([location, ...('mtimeNs' in identity
@@ -825,7 +813,7 @@ export class LegacyWorkspaceCleanup {
           if (name.toLowerCase() === '.git' && (current !== directory || name !== '.git')) throw new Error('Nested Git repository is excluded');
           await walk(path.join(current, name), depth + 1, device);
         }
-      } else {
+      } else if (fingerprint === 'contents') {
         const handle = await fs.open(current, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
         try {
           const opened = await handle.stat(statOptions);
@@ -847,8 +835,8 @@ export class LegacyWorkspaceCleanup {
         || timeChanged) throw new Error('Checkout changed during inventory');
     };
     await walk(directory, 0);
-    // Conflict stages and merge state can change without changing checkout bytes.
-    // Freeze the owned Git administrative files as well as the visible contents.
+    // Offline plans also freeze conflict stages and merge state. Failed disposal still
+    // checks administrative file identities and boundaries without preserving their bytes.
     await walk(registration, 0, (await fs.lstat(registration, statOptions)).dev);
     return { ...item, registration, fingerprint: hash.digest('hex'), bytes: budget.bytes - beforeBytes };
   }

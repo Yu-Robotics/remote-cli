@@ -1750,10 +1750,28 @@ needed. Valid pending artifacts retain the ordinary review and integration flow.
 Cleanup is limited to the exact owned checkout and its Git registration; external
 symlink targets, the coordinator checkout, and native conversation history are
 preserved. Active workers, conflicting ownership, and unsafe filesystem boundaries
-remain excluded from automatic removal. Potential credential files are held;
-unchanged tracked environment templates are allowed only after comparison with the
-worker input. macOS and Windows retain their existing conservative workspace
-policy. This behavior requires a CLI upgrade.
+remain excluded from automatic removal. macOS and Windows retain their existing
+conservative workspace policy. This behavior requires a CLI upgrade.
+
+From CLI 1.6.322, startup schedules background recovery of eligible failed
+checkouts across all repositories, threads and workspace generations, without a
+conversation or manual command. It does not wait for deletion before connecting, and long removals do not block
+unrelated worker admission.
+Large generated files and credential-like filenames in the disposable checkout
+no longer block removal; file contents are not read for failed-output disposal.
+Source files, external link targets, valid pending artifacts and parent integration
+recovery remain protected. Missing ownership or process-exit proof still holds
+older checkouts. Transient failures retry with capped backoff, including after
+restart, without a permanent attempt limit.
+
+Failed capture remains a failure. Output from a successful worker interrupted during capture is preserved. Only an
+observed failure can authorize discarding that output. Newly staged partial
+exports from failed capture may be discarded and must be recomputed if needed; existing delivered
+exports are preserved. Successful artifacts keep their ordinary inspect/apply/retain
+flow. Background startup also resumes previously authorized lane cleanup and native
+history deletion, without replaying conversations or schedules. Workspace disposal
+itself removes the disposable checkout, not retained Git objects or native history. Explicit offline cleanup plans still fingerprint file contents and enforce
+their configured limits.
 
 A local operator can retry one eligible failed worker without stopping unrelated
 workers or the daemon:
@@ -2171,7 +2189,7 @@ From Router 1.6.229, the Files panel opens expanded by default with a clear head
 
 Router 1.6.229 serializes automatic file approval, manual key enrollment, and device unbinding across managers sharing one store. Completed revocation and newer manual key replacement cannot be overwritten by a stale approval callback. Existing ownership and authentication checks remain enforced.
 
-CLI 1.6.229 rotates bounded failed-worker cleanup attempts so persistently held candidates do not prevent later eligible checkouts from being considered. Existing ownership, stopped-worker, credential, and recovery protections still determine whether removal is allowed.
+CLI 1.6.229 rotates bounded failed-worker cleanup attempts so persistently held candidates do not prevent later eligible checkouts from being considered. Ownership, stopped-worker and recovery protections still determine whether removal is allowed; CLI 1.6.322 supersedes the credential-filename veto for proven disposable failed checkouts.
 
 From CLI and Router 1.6.227, new attachments use a compact Files panel inside the original assistant execution card, with four rows per page when space allows. All selections remain reachable through pagination. Retrieval starts only on a manual Get file click; transfer state and valid retries update that same card. The Router binds controls to the actual final card in a long reply and privately journals the complete body and owner/device/thread boundary for late offers and restart recovery (100 parents, 8 MiB total). Hint-only parents expire 24 hours after admission. A parent with verified owned references is retained through their latest fixed snapshot expiry, measured from capture; clicks and restarts never renew that expiry. Recovery checks durable source/reference ownership, and only a matching unpublished pending binding may move to a recovery card. Orphaned references with a missing parent journal stay held rather than being attached to a replacement card. Capacity pressure evicts dormant reply bodies without verified file references first. If the complete body or binding cannot be recovered safely, controls remain held; no replacement standalone file card is created. Existing published standalone cards and transfer receipts remain usable without retargeting. Unknown send outcomes never trigger blind replay.
 

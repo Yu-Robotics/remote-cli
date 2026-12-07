@@ -23,6 +23,9 @@ describe('delegated Git command deadlines', () => {
   });
 
   it.each([
+    ['worktree add', ['-c', 'core.quotePath=false', 'worktree', 'add', '--detach', '/work/private-checkout', 'private-ref']],
+    ['worktree remove', ['worktree', 'remove', '/work/private-checkout']],
+    ['worktree remove', ['-c', 'core.hooksPath=/work/hooks', 'worktree', 'remove', '/work/private-checkout']],
     ['worktree add', ['worktree', 'add', '--detach', '/work/private-checkout', 'private-ref']],
     ['checkout', ['checkout', '--detach', '--no-overwrite-ignore', 'private-ref']],
   ])('allows %s past 15 seconds and drains a timed-out child before rejecting', async (operation, args) => {
@@ -50,9 +53,7 @@ describe('delegated Git command deadlines', () => {
   it.each([
     ['worktree list', ['worktree', 'list', '--porcelain']],
     ['worktree list', ['-c', 'core.quotePath=false', 'worktree', 'list', '--porcelain']],
-    ['worktree add', ['-c', 'core.quotePath=false', 'worktree', 'add', '--detach', '/work/private-checkout', 'private-ref']],
     ['worktree list', ['-c', 'core.quotePath=false', '-c', 'core.hooksPath=/work/private-checkout', 'worktree', 'list', '--porcelain']],
-    ['worktree remove', ['worktree', 'remove', '/work/private-checkout']],
     ['rev-parse', ['rev-parse', 'HEAD']],
   ])('retains the 15-second deadline for %s', async (operation, args) => {
     const result = runGit('/work/project', args).catch(error => error);

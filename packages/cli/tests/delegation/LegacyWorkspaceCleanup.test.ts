@@ -123,6 +123,19 @@ describe('explicit offline legacy worktree discard', { timeout: 30_000 }, () => 
     expect(await exists(absent)).toBe(false);
   });
 
+  it('still reads and budgets ordinary file contents for explicit offline plans', async () => {
+    const payload = path.join(lane.directory, 'generated.bin');
+    await fs.writeFile(payload, Buffer.alloc(128 * 1024));
+    const open = vi.spyOn(fs, 'open');
+    const inventory = await cleanup.scan({ entries: 10_000, bytes: 64 * 1024, seconds: 120 });
+    expect(open.mock.calls.some(([file]) => file === payload)).toBe(true);
+    expect(inventory.incomplete).toBe(true);
+    expect(inventory.items).toEqual([]);
+    expect(inventory.excluded.some(item => item.reason.includes('budget exhausted'))).toBe(true);
+    expect(await exists(lane.directory)).toBe(true);
+    expect(ownership).not.toHaveBeenCalled();
+  });
+
   const writePreUpgradePlan = async () => {
     const inventory = await cleanup.scan();
     expect(inventory.items).toHaveLength(1);

@@ -1,3 +1,4 @@
+import { MessageHandler } from '../../src/client/MessageHandler';
 import { randomUUID } from 'crypto';
 import fs from 'fs/promises';
 import os from 'os';
@@ -85,6 +86,25 @@ describe('managed child native deletion lifecycle', () => {
     await scope.invoke('remote_cli_result', { taskId: task.taskId, waitSeconds: 25 }, randomUUID());
     await scope.close();
   };
+
+  it('resumes a durable native deletion request after restart through MessageHandler background startup', async () => {
+    creation.resolve(); execution.resolve(); exit.resolve();
+    await finish(await launch());
+    await manager.nativeSessionDeletions.enqueue('parent', 0);
+    await manager.destroy(); factory.mockClear();
+    manager = new DelegationManager(new DirectoryGuard([home]), factory as any,
+      new BackendRegistry(async () => 'synthetic 1.0'), undefined, undefined, 1000, undefined, undefined,
+      () => ({ start: async () => {}, stop: async () => {}, waitForManagedProcessGroupExit: maintenanceExit,
+        getServerVersion: () => '0.166.0', request: deletion }));
+    const handler = Object.assign(Object.create(MessageHandler.prototype), { delegation: manager });
+    await handler.reconcilePendingDelegatedWorkers();
+    expect(deletion).not.toHaveBeenCalled();
+    expect((manager as any).maintenanceTimer).toBeDefined();
+    await (manager as any).reconcileAuthorizedCleanup();
+    expect(deletion).toHaveBeenLastCalledWith('thread/delete', { threadId: targets[0].sessionId });
+    expect((await manager.laneStore.lanesForThread('parent'))[0].nativeDeletion?.state).toBe('deleted');
+    expect(factory).not.toHaveBeenCalled();
+  });
 
   it('reuses the same child before reset and preserves its strong exit evidence', async () => {
     creation.resolve(); execution.resolve(); exit.resolve();

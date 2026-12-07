@@ -2,7 +2,7 @@ import { SharedLinkCapture, parseSharedSymlinkGrants, validateSharedLocations, r
 import { AsyncLocalStorage } from 'async_hooks';
 import type { DelegationOwnership } from './DelegationOwnership';
 import { createHash, randomUUID } from 'crypto';
-import { constants } from 'fs';
+import { constants, type Dir } from 'fs';
 import fs from 'fs/promises';
 import os from 'os';
 import path from 'path';
@@ -15,8 +15,9 @@ import { nativeGitPath } from './GitPaths';
 import { replaceAtomicFile } from './AtomicFile';
 import { completedLegacyDiscard, LegacyWorkspaceCleanup } from './LegacyWorkspaceCleanup';
 import { syncDirectory } from './OwnershipRuntime';
+import { settleWorkspaceExports } from './WorkspaceExportTransaction';
 import { assertDisposableTree, exportWorkspaceFiles, verifyWorkspaceExports, type WorkspaceExport,
-  WorkspaceCleanupError } from './WorkspaceDisposal';
+  WorkspaceCleanupError, MANUAL_RECOVERY_REASONS } from './WorkspaceDisposal';
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const RECORD_BYTES = 128 * 1024;
@@ -35,6 +36,7 @@ export interface WorkspaceCleanupHold {
 }
 
 export interface WorkspaceCollectionOptions {
+  failureState?: NonNullable<DelegatedWorkspace['failedCollection']>['state'];
   /** The caller owns admission and has confirmed exit of every worker writer. */
   exitConfirmed?: boolean;
   /** Files relative to the checkout root, copied outside it before disposal. */
@@ -180,6 +182,8 @@ export class DelegatedWorkspaceManager {
     this.ownership = ownership;
     this.beforeMutation = beforeMutation;
   }
+  private maintenanceDirectory?: { handle: Dir; dev: number; ino: number };
+
   constructor(private readonly directory = path.join(os.homedir(), '.remote-cli', 'delegation-workspaces'),
     private readonly disposalSupported = process.platform === 'linux',
     private readonly sharedSymlinks: () => unknown | Promise<unknown> = () => undefined) {}
@@ -326,11 +330,13 @@ export class DelegatedWorkspaceManager {
       await this.initialize();
       const current = await this.read<DelegatedWorkspace>('lanes', laneId);
       if (!current || current.taskId !== taskId) throw new Error('Failed worker acquisition changed');
+      if (MANUAL_RECOVERY_REASONS.has(current.cleanup?.reason ?? '')) throw new Error('Explicit manual recovery must be preserved');
       if (state && !current.failedCollection) {
         if (current.exitConfirmation?.taskId !== taskId) throw new Error('Worker group exit is not recorded');
         await this.write('lanes', laneId, { ...current, failedCollection: { taskId, state } }, true);
       }
       await new LegacyWorkspaceCleanup(path.dirname(this.directory)).discardFailedWorker(laneId, taskId, this.ownership);
+      await this.clearMaintenanceRetry(taskId);
     });
   }
 
@@ -418,7 +424,12 @@ export class DelegatedWorkspaceManager {
     return this.withLane(workspace.laneId, async () => {
       try { return await this.collectLocked(workspace, successful, options); }
       catch (error) {
-        await this.recordHold(workspace.laneId, workspace.taskId, error, 'capture-failed');
+        await this.recordHold(workspace.laneId, workspace.taskId, error, 'capture-failed', options.failureState);
+        const saved = await this.read<Artifact>('artifacts', workspace.taskId);
+        await settleWorkspaceExports(await this.exportDirectory(workspace.taskId), saved?.closeout?.recoverable === true);
+        await fs.rmdir(await this.exportDirectory(workspace.taskId)).catch(error => {
+          if (!['ENOENT', 'ENOTEMPTY', 'EEXIST'].includes(error.code)) throw error;
+        });
         throw error;
       }
     });
@@ -446,6 +457,20 @@ export class DelegatedWorkspaceManager {
       // Retrying proof/export must never rewrite immutable output or native history refs.
       return this.finishCollection(record, saved, options);
     }
+    // Confirmed terminal collection is disposable if interrupted before verification.
+    // Persist this intent before exports/Git work, independently of expiring task diagnostics.
+    if (!successful && record.disposalPolicy === 1 && options.failureState && options.exitConfirmed === true
+      && record.exitConfirmation?.taskId === record.taskId) {
+      await this.write('lanes', record.laneId, { ...record,
+        failedCollection: { taskId: record.taskId, state: options.failureState } }, true);
+    }
+    let stagedExports: WorkspaceExport[] | undefined;
+    if (record.disposalPolicy === 1 && options.exitConfirmed === true && options.exports !== undefined) {
+      const directory = await this.exportDirectory(workspace.taskId, true);
+      await settleWorkspaceExports(directory, false);
+      await this.safeDirectory(directory);
+      stagedExports = await exportWorkspaceFiles(record.directory, directory, options.exports, true);
+    }
     const artifact = await this.withRepository(workspace.source, async () => {
     const checkpoint = await captureCheckpoint(workspace.directory, this.sharedOptions(workspace.input, true));
     const opaque = (await runGit(workspace.directory, ['ls-tree', '-r', '-z', workspace.input.tree]))
@@ -464,12 +489,13 @@ export class DelegatedWorkspaceManager {
       threadId: workspace.threadId, workspaceGeneration: workspace.workspaceGeneration,
       source: workspace.source, input: workspace.input, output, tree: checkpoint.tree,
       originalHead: checkpoint.head, successful: successful && !unsupported,
-      disposition: !unsupported && checkpoint.tree === workspace.input.tree ? 'applied' : 'pending', createdAt: Date.now(),
+      disposition: record.disposalPolicy !== 1 && !unsupported && checkpoint.tree === workspace.input.tree ? 'applied' : 'pending', createdAt: Date.now(),
+      ...(stagedExports ? { exports: stagedExports } : {}),
       ...(record.disposalPolicy === 1 ? { disposalPolicy: 1 as const,
         ...(options.exitConfirmed === true ? { closeout: { taskId: workspace.taskId, output, tree: checkpoint.tree,
           exitConfirmedAt: Date.now(), recoverable: false } } : {}) } : {}) };
     // Durable artifact + refs precede any index/branch update in the owned checkout.
-    await this.write('artifacts', artifact.taskId, artifact);
+    await this.write('artifacts', artifact.taskId, artifact, true);
     if (unsupported) {
       await this.write('lanes', workspace.laneId, { ...workspace, blocked: true, pendingTaskId: artifact.taskId });
       throw new WorkspaceCleanupError('nested-repository', false,
@@ -478,7 +504,7 @@ export class DelegatedWorkspaceManager {
     const currentBranch = await gitText(workspace.directory, ['branch', '--show-current']);
     if (currentBranch || checkpoint.head !== await gitText(workspace.directory, ['rev-parse', 'HEAD'])) {
       await this.write('lanes', workspace.laneId, { ...workspace, blocked: true, pendingTaskId: artifact.taskId });
-      throw new Error('Worker changed its branch during execution; the artifact is preserved for manual recovery');
+      throw new WorkspaceCleanupError('manual-recovery-required', false, 'Worker changed its branch during execution; the artifact is preserved for manual recovery');
     }
     // Mixed reset only updates OUR index/branch to the preserved working files. Never touches the parent index.
     await runGit(workspace.directory, ['reset', '--mixed', output]);
@@ -486,6 +512,8 @@ export class DelegatedWorkspaceManager {
     await this.assertClean(workspace.directory, workspace.input);
     // Persist pending before proof/export, so a failed proof cannot hide changed output.
     await this.write('lanes', workspace.laneId, { ...record,
+      ...(!successful && options.failureState && record.exitConfirmation?.taskId === record.taskId
+        ? { failedCollection: { taskId: record.taskId, state: options.failureState } } : {}),
       pendingTaskId: artifact.disposition === 'pending' ? artifact.taskId : undefined });
     return artifact;
     });
@@ -502,16 +530,20 @@ export class DelegatedWorkspaceManager {
     }
     if (artifact.disposalPolicy === 1 && artifact.closeout) {
       const closeout = artifact.closeout;
-      if (options.exports !== undefined) {
+      if (options.exports !== undefined && artifact.exports === undefined) {
         const directory = await this.exportDirectory(artifact.taskId, true);
-        artifact = { ...artifact, exports: await exportWorkspaceFiles(record.directory, directory, options.exports) };
+        await settleWorkspaceExports(directory, false);
+        await this.safeDirectory(directory);
+        artifact = { ...artifact, exports: await exportWorkspaceFiles(record.directory, directory, options.exports, true) };
         await this.write('artifacts', artifact.taskId, artifact);
       }
       await this.verifyCheckout(record, artifact);
       artifact = { ...artifact, closeout: { ...closeout, recoverable: true },
-        disposition: !artifact.successful && artifact.disposition === 'pending' && !await options.preserveForRecovery?.() ? 'retained' : artifact.disposition };
-      await this.write('artifacts', artifact.taskId, artifact);
-      await this.write('lanes', record.laneId, { ...record, cleanup: undefined,
+        disposition: closeout.recoverable ? artifact.disposition : artifact.tree === artifact.input.tree ? 'applied'
+          : !artifact.successful && !await options.preserveForRecovery?.() ? 'retained' : 'pending' };
+      await this.write('artifacts', artifact.taskId, artifact, true);
+      await settleWorkspaceExports(await this.exportDirectory(artifact.taskId), true);
+      await this.write('lanes', record.laneId, { ...record, cleanup: undefined, failedCollection: undefined,
         pendingTaskId: artifact.disposition === 'pending' ? artifact.taskId : undefined });
     } else if (artifact.disposalPolicy === 1) {
       await this.recordHold(record.laneId, record.taskId, new WorkspaceCleanupError('child-exit-unconfirmed'));
@@ -539,11 +571,14 @@ export class DelegatedWorkspaceManager {
     if (action !== 'inspect' && action !== 'apply' && action !== 'retain') {
       throw new Error('Artifact action must be inspect, apply, or retain');
     }
+    if (action !== 'inspect' && artifact.disposalPolicy === 1 && artifact.closeout?.recoverable !== true) {
+      throw new WorkspaceCleanupError('recovery-unverified');
+    }
     const current = await captureCheckpoint(artifact.source.root, this.sharedOptions(artifact.input, false));
     if (action !== 'inspect' && (typeof expectedRevision !== 'string' || expectedRevision !== current.revision)) {
       throw new Error('Delivery workspace changed; inspect the artifact again before integrating');
     }
-    if (action !== 'retain') {
+    if (action !== 'retain' && (artifact.disposalPolicy !== 1 || artifact.closeout?.recoverable === true)) {
       try { artifact = await this.recognizeHistoricalDelivery(artifact, owner); }
       catch {
         console.warn('[Delegation] Historical delivery could not be verified; the artifact was preserved');
@@ -741,8 +776,15 @@ export class DelegatedWorkspaceManager {
   async getLaneCloseout(laneId: string): Promise<WorkspaceArtifactSummary | undefined> {
     const workspace = await this.readSnapshot<DelegatedWorkspace>('lanes', laneId);
     if (!workspace) return undefined;
+    if (workspace.laneId !== laneId || !UUID.test(workspace.taskId) || typeof workspace.threadId !== 'string'
+      || !Number.isSafeInteger(workspace.workspaceGeneration) || typeof workspace.source?.cwd !== 'string') throw new Error('Invalid lane workspace');
     const artifact = await this.readSnapshot<Artifact>('artifacts', workspace.taskId);
-    if (artifact && (!this.validSummaryArtifact(artifact) || artifact.laneId !== laneId)) throw new Error('Invalid lane artifact');
+    if (artifact && (!this.validSummaryArtifact(artifact) || artifact.laneId !== laneId || artifact.taskId !== workspace.taskId
+      || artifact.threadId !== workspace.threadId || artifact.workspaceGeneration !== workspace.workspaceGeneration
+      || artifact.source.cwd !== workspace.source.cwd || artifact.source.root !== workspace.source.root
+      || artifact.source.commonDirectory !== workspace.source.commonDirectory || artifact.input.commit !== workspace.input.commit)) {
+      throw new Error('Invalid lane artifact');
+    }
     const item = this.summary(artifact, workspace);
     if (!artifact) {
       item.discarded = await completedLegacyDiscard(this.directory, laneId, workspace.taskId);
@@ -754,9 +796,81 @@ export class DelegatedWorkspaceManager {
     return item;
   }
 
+  /** A bounded, continuing lane cursor; historical artifacts never consume this page budget. */
+  async nextMaintenancePage(): Promise<{ items: WorkspaceArtifactSummary[]; hasMore: boolean; held: number }> {
+    const items: WorkspaceArtifactSummary[] = [];
+    let held = 0;
+    const directory = path.join(this.directory, 'lanes');
+    try {
+      if (await fs.realpath(this.directory) !== this.directory || await fs.realpath(directory) !== directory) {
+        throw new Error('Unsafe maintenance inventory');
+      }
+      const stat = await fs.lstat(directory);
+      if (!stat.isDirectory() || stat.isSymbolicLink()) throw new Error('Unsafe maintenance inventory');
+      if (this.maintenanceDirectory && (stat.dev !== this.maintenanceDirectory.dev || stat.ino !== this.maintenanceDirectory.ino)) {
+        throw new Error('Maintenance inventory was replaced');
+      }
+      this.maintenanceDirectory ??= { handle: await fs.opendir(directory), dev: stat.dev, ino: stat.ino };
+      for (let count = 0; count < 10; count++) {
+        const entry = await this.maintenanceDirectory.handle.read();
+        if (!entry) { await this.closeMaintenanceInventory(); return { items, hasMore: false, held }; }
+        if (!UUID.test(entry.name.slice(0, -5)) || !entry.name.endsWith('.json')) {
+          held++; continue;
+        }
+        try {
+          const item = await this.getLaneCloseout(entry.name.slice(0, -5));
+          if (item) items.push(item);
+        } catch { held++; }
+      }
+      return { items, hasMore: true, held };
+    } catch (error) {
+      await this.closeMaintenanceInventory();
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { items, hasMore: false, held };
+      throw error;
+    }
+  }
+
+  async closeMaintenanceInventory(): Promise<void> {
+    const cursor = this.maintenanceDirectory;
+    this.maintenanceDirectory = undefined;
+    await cursor?.handle.close();
+  }
+
+  /** Separate retry metadata never changes a prepared disposal intent's workspace fingerprint. */
+  async maintenanceRetryDue(taskId: string): Promise<boolean> {
+    const retry = await this.readSnapshot<{ taskId: string; attempts: number; nextAt: number }>('reclamation-retries', taskId);
+    if (!retry) return true;
+    if (retry.taskId !== taskId || !Number.isInteger(retry.attempts) || retry.attempts < 1
+      || !Number.isFinite(retry.nextAt)) throw new Error('Invalid reclamation retry receipt');
+    return retry.nextAt <= Date.now();
+  }
+
+  async recordMaintenanceRetry(taskId: string): Promise<void> {
+    await this.initialize();
+    const previous = await this.readSnapshot<{ taskId: string; attempts: number; nextAt: number }>('reclamation-retries', taskId);
+    if (previous && (previous.taskId !== taskId || !Number.isInteger(previous.attempts) || previous.attempts < 1)) {
+      throw new Error('Invalid reclamation retry receipt');
+    }
+    const attempts = Math.min(4, (previous?.attempts ?? 0) + 1);
+    await this.safeDirectory(path.join(this.directory, 'reclamation-retries'));
+    await this.write('reclamation-retries', taskId, { taskId, attempts,
+      nextAt: Date.now() + [60_000, 300_000, 900_000, 3_600_000][attempts - 1] }, true);
+  }
+
+  /** Best effort after exact completion. Never follow or erase an unverified retry record. */
+  async clearMaintenanceRetry(taskId: string): Promise<void> {
+    try {
+      const retry = await this.readSnapshot<{ taskId: string }>('reclamation-retries', taskId);
+      if (!retry || retry.taskId !== taskId) return;
+      await fs.unlink(path.join(this.directory, 'reclamation-retries', `${taskId}.json`));
+      syncDirectory(path.join(this.directory, 'reclamation-retries'));
+    } catch { /* Completion remains truthful; a later metadata pass can retry this small receipt. */ }
+  }
+
   async getArtifactExports(taskId: string): Promise<Array<WorkspaceExport & { file: string }>> {
     const artifact = await this.readSnapshot<Artifact>('artifacts', taskId);
-    if (!artifact || !this.validSummaryArtifact(artifact)) throw new Error('Artifact is unavailable');
+    if (!artifact || !this.validSummaryArtifact(artifact)
+      || artifact.disposalPolicy === 1 && artifact.closeout?.recoverable !== true) throw new Error('Artifact is unavailable');
     const directory = await this.exportDirectory(taskId);
     await verifyWorkspaceExports(directory, artifact.exports ?? []);
     return (artifact.exports ?? []).map(entry => ({ ...entry, file: path.join(directory, entry.sha256) }));
@@ -845,7 +959,7 @@ export class DelegatedWorkspaceManager {
     } catch (error) { return { names, incomplete: (error as NodeJS.ErrnoException).code !== 'ENOENT' }; }
   }
 
-  private async readSnapshot<T>(kind: 'lanes' | 'artifacts' | 'scratch' | 'retired-obligations', id: string, charge?: (bytes: number) => void): Promise<T | undefined> {
+  private async readSnapshot<T>(kind: 'lanes' | 'artifacts' | 'scratch' | 'retired-obligations' | 'reclamation-retries', id: string, charge?: (bytes: number) => void): Promise<T | undefined> {
     this.assertId(id);
     const directory = path.join(this.directory, kind);
     try {
@@ -946,7 +1060,7 @@ export class DelegatedWorkspaceManager {
     return directory;
   }
 
-  private async recordHold(laneId: string, taskId: string, error: unknown, fallback = 'verification-failed'): Promise<void> {
+  private async recordHold(laneId: string, taskId: string, error: unknown, fallback = 'verification-failed', failureState?: WorkspaceCollectionOptions['failureState']): Promise<void> {
     try {
       const workspace = await this.read<DelegatedWorkspace>('lanes', laneId);
       if (!workspace || workspace.taskId !== taskId || workspace.disposalPolicy !== 1) return;
@@ -957,8 +1071,10 @@ export class DelegatedWorkspaceManager {
       if (reason === 'preserved-for-recovery' && workspace.cleanup) return;
       const attempts = Math.min(CLEANUP_ATTEMPTS, (workspace.cleanup?.attempts ?? 0) + 1);
       const retryable = error instanceof WorkspaceCleanupError && error.retryable;
-      await this.write('lanes', laneId, { ...workspace, cleanup: { reason, attempts, retryable, updatedAt: Date.now(),
-        ...(retryable && attempts < CLEANUP_ATTEMPTS ? { nextRetryAt: Date.now() + 1000 * 2 ** attempts } : {}) } });
+      await this.write('lanes', laneId, { ...workspace,
+        ...(MANUAL_RECOVERY_REASONS.has(reason) ? { failedCollection: undefined } : failureState && workspace.exitConfirmation?.taskId === taskId
+          ? { failedCollection: { taskId, state: failureState } } : {}), cleanup: { reason, attempts, retryable, updatedAt: Date.now(),
+        ...(retryable && attempts < CLEANUP_ATTEMPTS ? { nextRetryAt: Date.now() + 1000 * 2 ** attempts } : {}) } }, true);
     } catch { console.warn('[Delegation] Cleanup hold could not be persisted; the checkout remains protected'); }
   }
 
@@ -1009,7 +1125,11 @@ export class DelegatedWorkspaceManager {
       const artifact = await this.read<Artifact>('artifacts', taskId);
       if (!artifact) return false;
       return await this.withLane(artifact.laneId, async () => {
-        try { return await this.reclaimLocked(taskId, artifact.laneId); }
+        try {
+          const reclaimed = await this.reclaimLocked(taskId, artifact.laneId);
+          if (reclaimed) await this.clearMaintenanceRetry(taskId);
+          return reclaimed;
+        }
         catch (error) {
           await this.recordHold(artifact.laneId, taskId, error, 'verification-failed');
           return false;
@@ -1034,6 +1154,7 @@ export class DelegatedWorkspaceManager {
     if (artifact.recovery) throw new WorkspaceCleanupError('parent-application-unresolved');
     if (workspace.pendingTaskId || artifact.disposition === 'pending') return false;
     await this.validateReclamationArtifact(workspace, artifact);
+    if (artifact.disposalPolicy === 1) await settleWorkspaceExports(await this.exportDirectory(taskId), true);
     if (workspace.checkoutState === 'reclaiming' && !await this.pathExists(workspace.directory)) {
       if (await this.registration(workspace.source, workspace.directory)) throw new WorkspaceCleanupError('partial-registration');
       await this.write('lanes', laneId, { ...workspace, checkoutState: 'reclaimed', cleanup: undefined });
@@ -1604,7 +1725,7 @@ export class DelegatedWorkspaceManager {
     } catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined; throw error; }
   }
 
-  private async write(kind: 'lanes' | 'artifacts' | 'scratch', id: string, record: unknown, durable = false): Promise<void> {
+  private async write(kind: 'lanes' | 'artifacts' | 'scratch' | 'reclamation-retries', id: string, record: unknown, durable = false): Promise<void> {
     this.assertId(id);
     await this.initialize();
     const data = JSON.stringify(record);

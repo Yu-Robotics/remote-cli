@@ -445,11 +445,9 @@ export class MessageHandler {
 
   async reconcilePendingDelegatedWorkers(): Promise<void> {
     try {
-      const result = await this.delegation.reconcilePendingWorkerLanes();
-      if (result.failed) console.warn(`[Delegation] ${result.failed} pending worker lane(s) still need cleanup`);
+      await this.delegation.startWorkspaceMaintenance();
     } catch (error) {
-      console.warn('[Delegation] Pending worker lane reconciliation could not complete:',
-        error instanceof Error ? error.message : 'Storage failure');
+      console.warn('[Delegation] Background workspace maintenance held: storage-or-ownership-unavailable');
     }
   }
 

@@ -178,7 +178,8 @@ describe.skipIf(!nativeLfs)('local LFS checkout recovery proof', { timeout: 30_0
     else await fs.writeFile(object(), condition === 'corrupt' ? Buffer.alloc(payload.length, 120) : Buffer.from('short'));
     await expect(collect()).rejects.toThrow('lfs-payload-unverified');
     expect(await manager.getLaneCloseout(workspace.laneId)).toMatchObject({ recoverable: false, holdReason: 'lfs-payload-unverified' });
-    await assertHeld('recovery-unverified');
+    // Unverified captures remain pending, so reclamation preserves the original proof failure.
+    await assertHeld('lfs-payload-unverified');
   });
 
   it('rechecks the durable object before deleting a materialized checkout', async () => {

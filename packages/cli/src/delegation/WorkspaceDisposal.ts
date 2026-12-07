@@ -1,11 +1,19 @@
-import { createHash, randomUUID } from 'crypto';
+import { createHash } from 'crypto';
 import { constants } from 'fs';
 import fs from 'fs/promises';
 import path from 'path';
+import { stageWorkspaceExports, settleWorkspaceExports } from './WorkspaceExportTransaction';
 
 export class WorkspaceCleanupError extends Error {
   constructor(readonly reason: string, readonly retryable = false, message = reason) { super(message); }
 }
+
+/** Capture reasons are candidate hints only; terminal task and exact exit proof are still required. */
+export const CAPTURE_FAILURE_REASONS: ReadonlySet<string> = new Set([
+  'capture-failed', 'export-unavailable-or-oversized', 'exports-too-large', 'unsafe-export-path',
+  'export-changed', 'invalid-export-path', 'invalid-export-manifest', 'export-storage-changed',
+]);
+export const MANUAL_RECOVERY_REASONS: ReadonlySet<string> = new Set(['nested-repository', 'manual-recovery-required']);
 
 export interface WorkspaceExport { path: string; sha256: string; bytes: number }
 export const WORKSPACE_EXPORT_LIMITS = { files: 16, fileBytes: 16 * 1024 * 1024, totalBytes: 64 * 1024 * 1024 } as const;
@@ -54,12 +62,14 @@ async function readFile(root: string, file: string): Promise<Buffer> {
 
 function digest(data: Buffer): string { return createHash('sha256').update(data).digest('hex'); }
 
-/** The caller supplies an owned canonical exports directory outside the checkout. */
-export async function exportWorkspaceFiles(checkout: string, directory: string, names: readonly string[]): Promise<WorkspaceExport[]> {
+/** Validate every input before publishing any bytes; a receipt owns only new staged links. */
+export async function exportWorkspaceFiles(checkout: string, directory: string, names: readonly string[],
+  deferCommit = false): Promise<WorkspaceExport[]> {
   if (!Array.isArray(names) || names.length > WORKSPACE_EXPORT_LIMITS.files || new Set(names).size !== names.length) {
     throw new WorkspaceCleanupError('invalid-export-manifest');
   }
   const result: WorkspaceExport[] = [];
+  const payloads = new Map<string, Buffer>();
   let total = 0;
   for (const name of names) {
     relativeExport(name);
@@ -67,22 +77,23 @@ export async function exportWorkspaceFiles(checkout: string, directory: string, 
     total += data.length;
     if (total > WORKSPACE_EXPORT_LIMITS.totalBytes) throw new WorkspaceCleanupError('exports-too-large');
     const sha256 = digest(data);
-    const file = path.join(directory, sha256);
     try {
-      const existing = await readFile(directory, file);
-      if (digest(existing) !== sha256) throw new WorkspaceCleanupError('export-storage-changed');
+      if (digest(await readFile(directory, path.join(directory, sha256))) !== sha256) throw new WorkspaceCleanupError('export-storage-changed');
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
-      const temporary = path.join(directory, `${randomUUID()}.tmp`);
-      const handle = await fs.open(temporary, 'wx', 0o600);
-      try { await handle.writeFile(data); await handle.sync(); }
-      finally { await handle.close(); }
-      try { await fs.rename(temporary, file); }
-      finally { await fs.rm(temporary, { force: true }); }
+      payloads.set(sha256, data);
     }
     result.push({ path: name, sha256, bytes: data.length });
   }
-  return result;
+  try {
+    if (payloads.size) await stageWorkspaceExports(directory, payloads);
+    await verifyWorkspaceExports(directory, result, checkout);
+    if (!deferCommit) await settleWorkspaceExports(directory, true);
+    return result;
+  } catch (error) {
+    await settleWorkspaceExports(directory, false);
+    throw error;
+  }
 }
 
 export async function verifyWorkspaceExports(directory: string, entries: WorkspaceExport[], checkout?: string): Promise<void> {

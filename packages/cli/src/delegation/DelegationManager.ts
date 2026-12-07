@@ -1,3 +1,4 @@
+import { CAPTURE_FAILURE_REASONS } from './WorkspaceDisposal';
 import { OutputLinks } from '../output/OutputLinks';
 import type { VerifiedOutputExport } from '../output/OutputSnapshots';
 import { NativeSessionDeletionQueue, deleteOwnedCodexSession, type NativeDeletionClientFactory, type NativeDeletionResult, type NativeDeletionRequest } from './NativeSessionDeletion';
@@ -288,7 +289,15 @@ export class DelegationManager {
   private reportedUnavailableWriterEvidence = false;
   private readonly publicOperations = new Set<Promise<unknown>>();
   private maintenance?: Promise<unknown>;
-  private readonly recentUnavailableArtifactRetries = new Set<string>();
+  private readonly maintenanceLanes = new Set<string>();
+  private cleanupCursor = 0;
+  private nativeCleanupCursor = 0;
+  private readonly maintenanceLogs = new Map<string, { held: number; at: number }>();
+  private readonly disposalReservations = new Set<string>();
+  private workspaceMaintenanceTimer?: ReturnType<typeof setTimeout>;
+  private workspaceMaintenance?: Promise<{ removed: number; failed: number; hasMore: boolean }>;
+  private workspaceMaintenanceItems: WorkspaceArtifactSummary[] = [];
+  private workspaceMaintenanceHasMore = false;
   readonly nativeSessionDeletions: NativeSessionDeletionQueue;
   private nativeMaintenance?: Promise<void>;
   private readonly nativeResetFences = new Map<string, number>();
@@ -378,11 +387,123 @@ export class DelegationManager {
     if (this.stopping || this.maintenanceTimer) return;
     this.maintenanceTimer = setTimeout(() => {
       this.maintenanceTimer = undefined;
-      void this.reconcilePendingWorkerLanes().catch(error => {
-        console.warn('[Delegation] Deferred cleanup:', error instanceof Error ? error.message : 'Storage failure');
+      void this.reconcileAuthorizedCleanup().catch(() => {
+        this.logMaintenance('authorized-cleanup-held', 0, 1);
       }).finally(() => this.scheduleMaintenance());
     }, 60_000);
     this.maintenanceTimer.unref();
+  }
+
+  /** Startup initializes ownership and metadata only. Physical cleanup runs after connection admission. */
+  async startWorkspaceMaintenance(): Promise<void> {
+    this.assertAcceptingOperations();
+    try {
+      await this.ensureOwnership();
+      await this.laneStore.initialize();
+    } finally {
+      // A temporary foreign lease/storage failure must not disable upgrade recovery forever.
+      this.scheduleWorkspaceMaintenance(10_000);
+      this.scheduleMaintenance();
+    }
+  }
+
+  private scheduleWorkspaceMaintenance(delay: number): void {
+    if (this.stopping || this.workspaceMaintenanceTimer) return;
+    this.workspaceMaintenanceTimer = setTimeout(() => {
+      this.workspaceMaintenanceTimer = undefined;
+      void this.reconcileWorkspacePage().then(result => {
+        this.logMaintenance('workspace-check-held', result.removed, result.failed);
+        this.scheduleWorkspaceMaintenance(result.hasMore ? 10_000 : 60_000);
+      }, () => {
+        this.logMaintenance('storage-or-ownership-unavailable', 0, 1);
+        this.scheduleWorkspaceMaintenance(60_000);
+      });
+    }, delay);
+    this.workspaceMaintenanceTimer.unref();
+  }
+
+  private logMaintenance(reason: 'workspace-check-held' | 'authorized-cleanup-held' | 'storage-or-ownership-unavailable', reclaimed: number, held: number): void {
+    if (!reclaimed && !held) return;
+    const previous = this.maintenanceLogs.get(reason);
+    if (!reclaimed && previous?.held === held && Date.now() - previous.at < 3_600_000) return;
+    this.maintenanceLogs.set(reason, { held, at: Date.now() });
+    console.info('[Delegation] Maintenance:', { reclaimed, held, reason });
+  }
+
+  /** Resume previously authorized cleanup only; never replay a conversation or schedule. */
+  private async reconcileAuthorizedCleanup(): Promise<{ removed: number; failed: number }> {
+    if (this.maintenance) return this.maintenance as Promise<{ removed: number; failed: number }>;
+    const operation = (async () => {
+      await this.ensureOwnership();
+      await this.laneStore.initialize();
+      await this.retireRequestedNativeSessions();
+      const candidates = await this.laneStore.cleanupCandidates();
+      const selected = candidates.slice(this.cleanupCursor, this.cleanupCursor + 10);
+      this.cleanupCursor = this.cleanupCursor + 10 >= candidates.length ? 0 : this.cleanupCursor + 10;
+      const safe = selected.filter(lane => !this.hasActiveTasks(lane.threadId) && !this.hasWorkspaceLease(lane.threadId)
+        && !this.maintenanceLanes.has(lane.id));
+      const result = await this.removeWorkerLanes(safe, true, true);
+      if (!this.stopping) await this.reconcileNativeSessionDeletions(10);
+      this.logMaintenance('authorized-cleanup-held', result.removed, result.failed);
+      return result;
+    })();
+    this.maintenance = operation;
+    try { return await operation; } finally { this.maintenance = undefined; }
+  }
+
+  /** No thread, executor, native deletion or schedule is loaded by this maintenance path. */
+  async reconcileWorkspacePage(): Promise<{ removed: number; failed: number; hasMore: boolean }> {
+    this.assertAcceptingOperations();
+    if (this.workspaceMaintenance) return this.workspaceMaintenance;
+    const operation = (async () => {
+      await this.ensureOwnership();
+      await this.laneStore.initialize();
+      let failed = 0, removed = 0;
+      if (!this.workspaceMaintenanceItems.length) {
+        const page = await this.workspaceManager.nextMaintenancePage();
+        this.workspaceMaintenanceItems = page.items;
+        this.workspaceMaintenanceHasMore = page.hasMore;
+        failed += page.held;
+      }
+      const started = Date.now();
+      // The budget stops the NEXT operation. An admitted deletion always stays joined.
+      for (let count = 0; count < 10 && !this.stopping && Date.now() - started < 15_000; count++) {
+        const item = this.workspaceMaintenanceItems.shift();
+        if (!item) break;
+        let reserved = false;
+        try {
+          if (item.discarded || item.checkoutState === 'reclaimed') await this.workspaceManager.clearMaintenanceRetry(item.taskId);
+          await this.retireMissingArtifactObligations([item]);
+          if (item.discarded || item.retired || item.recovery || item.checkoutState === 'reclaimed'
+            || this.isTaskOwnedOrQuarantined(item.taskId, item.cwd)) continue;
+          const lane = await this.withAdmission(async () => {
+            if (this.maintenanceLanes.has(item.laneId) || this.isTaskOwnedOrQuarantined(item.taskId, item.cwd)) return undefined;
+            const current = await this.laneStore.getLane(item.laneId);
+            if (!current || ['running', 'preparing'].includes(current.state)) return undefined;
+            this.maintenanceLanes.add(item.laneId); reserved = true;
+            return current;
+          });
+          if (!lane || lane.threadId !== item.threadId || lane.workingDirectory !== item.cwd
+            || lane.workspaceGeneration !== item.workspaceGeneration || ['running', 'preparing'].includes(lane.state)
+            || lane.nativeDeleteRequested || lane.contextResetPending || lane.nativeMaintenanceExitUnconfirmed
+            || lane.nativeHistoryExitUnconfirmed) continue;
+          if (this.failedArtifactCandidate(item)) {
+            if (await this.workspaceManager.maintenanceRetryDue(item.taskId)) {
+              if (await this.discardUnavailableArtifacts([item])) removed++; else failed++;
+            }
+          } else if (item.disposalPolicy === 1 && item.recoverable && item.exitConfirmed && !item.blocked
+            && !item.pendingTaskId && ['applied', 'retained'].includes(item.disposition ?? '')
+            && await this.workspaceManager.maintenanceRetryDue(item.taskId)) {
+            await this.workspaceManager.recordMaintenanceRetry(item.taskId);
+            if (await this.workspaceManager.reclaim(item.taskId)) removed++; else failed++;
+          }
+        } catch { failed++; }
+        finally { if (reserved) this.maintenanceLanes.delete(item.laneId); }
+      }
+      return { removed, failed, hasMore: this.workspaceMaintenanceHasMore || !!this.workspaceMaintenanceItems.length };
+    })();
+    this.workspaceMaintenance = operation;
+    try { return await operation; } finally { this.workspaceMaintenance = undefined; }
   }
 
   begin(parent: DelegationParent): DelegationScope {
@@ -724,6 +845,7 @@ export class DelegationManager {
               await this.workspaceManager.confirmWorkerExit(task.workspace, task.lane.contextGeneration ?? 0);
             }
             task.artifact = await this.workspaceManager.collect(task.workspace, task.record.state === 'succeeded', { exitConfirmed: true, exports: task.exports,
+              failureState: task.record.state === 'succeeded' ? 'failed' : task.record.state as 'failed' | 'cancelled' | 'timed_out' | 'interrupted',
               preserveForRecovery: () => this.isNativeDeletionRequested(task.lane!) });
             readyWorkspaceLane = task.lane;
           } else {
@@ -740,6 +862,7 @@ export class DelegationManager {
             let cleanupReason = 'Exact failed-worker disposal proof is unavailable';
             if (task.workspace.disposalPolicy === 1 && groupConfirmed) {
               try {
+                await this.workspaceManager.recordMaintenanceRetry(task.record.id);
                 await this.workspaceManager.discardFailedWorker(task.lane.id, task.record.id,
                   task.record.state as 'failed' | 'cancelled' | 'timed_out' | 'interrupted');
                 discarded = true;
@@ -947,8 +1070,8 @@ export class DelegationManager {
           const acquired = await this.withAdmission(async () => {
             await this.ensureOwnership();
             assertStartable();
-            return this.laneStore.acquire(identity, source
-              ? { pooled: true, excluded: await this.workspaceManager.unavailableLanes() } : undefined);
+            return this.laneStore.acquire(identity, { ...(source ? { pooled: true } : {}),
+              excluded: new Set([...this.maintenanceLanes, ...(source ? await this.workspaceManager.unavailableLanes() : [])]) });
           });
           task.lane = acquired.lane;
           task.workspacePreparationStarted = false;
@@ -1745,12 +1868,16 @@ ${prompt}`));
   }
 
   /** Independent maintenance retains ownership until the native transport has stopped. */
-  async reconcileNativeSessionDeletions(): Promise<void> {
+  async reconcileNativeSessionDeletions(limit?: number): Promise<void> {
     if (this.nativeMaintenance) return this.nativeMaintenance;
     const operation = this.publicOperation(async () => {
       await this.ensureOwnership();
       const requests = await this.retireRequestedNativeSessions();
-      for (const lane of await this.laneStore.nativeDeletionCandidates()) {
+      const candidates = await this.laneStore.nativeDeletionCandidates();
+      const selected = limit === undefined ? candidates : candidates.slice(this.nativeCleanupCursor, this.nativeCleanupCursor + limit);
+      if (limit !== undefined) this.nativeCleanupCursor = this.nativeCleanupCursor + limit >= candidates.length ? 0 : this.nativeCleanupCursor + limit;
+      for (const lane of selected) {
+        if (this.stopping || limit !== undefined && (this.hasActiveTasks(lane.threadId) || this.hasWorkspaceLease(lane.threadId))) continue;
         let result: NativeDeletionResult;
         if (!requests.some(request => request.threadId === lane.threadId && lane.workspaceGeneration <= request.throughGeneration)) {
           result = { state: 'held', reason: 'Durable parent reset authorization is unavailable' };
@@ -1806,7 +1933,10 @@ ${prompt}`));
           }
         }
         await this.laneStore.recordNativeDeletion(lane.id, lane.contextGeneration ?? 0, result);
-        if (result.state !== 'deleted') console.warn(`[Delegation] Native session deletion ${result.state}: ${result.reason}`);
+        if (result.state !== 'deleted') {
+          if (limit === undefined) console.warn(`[Delegation] Native session deletion ${result.state}: ${result.reason}`);
+          else this.logMaintenance('authorized-cleanup-held', 0, 1);
+        }
       }
     });
     this.nativeMaintenance = operation;
@@ -1947,7 +2077,7 @@ ${prompt}`));
     });
   }
 
-  private async removeWorkerLanes(lanes: DelegatedWorkerLane[], tolerateFailures = false): Promise<{ removed: number; failed: number }> {
+  private async removeWorkerLanes(lanes: DelegatedWorkerLane[], tolerateFailures = false, quiet = false): Promise<{ removed: number; failed: number }> {
     let removed = 0;
     let failed = 0;
     for (const lane of lanes) {
@@ -1961,7 +2091,7 @@ ${prompt}`));
         failed++;
         const detail = error instanceof Error ? error.message : 'Local worker lane cleanup failed';
         await this.laneStore.markCleanupFailure(lane.id, detail).catch(() => undefined);
-        console.warn('[Delegation] Worker lane cleanup failed:', detail);
+        if (!quiet) console.warn('[Delegation] Worker lane cleanup failed:', detail);
       }
     }
     if (failed && !tolerateFailures) {
@@ -1970,39 +2100,30 @@ ${prompt}`));
     return { removed, failed };
   }
 
+  private failedArtifactCandidate(value: WorkspaceArtifactSummary): boolean {
+    return !value.discarded && !value.recovery && !value.recoverable
+      && (CAPTURE_FAILURE_REASONS.has(value.cleanup?.reason ?? '') || !!value.failedCollection);
+  }
+
   private async discardUnavailableArtifacts(items: WorkspaceArtifactSummary[]): Promise<boolean> {
-    const candidates = new Map(items.filter(value => !value.discarded && !value.recovery && (value.disposition === undefined
-      && value.cleanup?.reason === 'capture-failed' || value.failedCollection && !value.recoverable))
-      .map(item => [item.taskId, item]));
-    const limit = Math.min(25, candidates.size);
-    if (!limit) return false;
-    const selected: WorkspaceArtifactSummary[] = [];
-    for (const item of candidates.values()) {
-      if (!this.recentUnavailableArtifactRetries.has(item.taskId)) selected.push(item);
-      if (selected.length === limit) break;
-    }
-    if (selected.length < limit) {
-      for (const taskId of this.recentUnavailableArtifactRetries) {
-        const item = candidates.get(taskId);
-        if (item) selected.push(item);
-        if (selected.length === limit) break;
-      }
-    }
-    // Share oldest-first retry order across global and scoped scans, without
-    // accumulating per-scope cursors. Reserve the batch before awaiting disposal
-    // so overlapping scans also advance; holds consume their attempt as before.
-    for (const item of selected) {
-      this.recentUnavailableArtifactRetries.delete(item.taskId);
-      this.recentUnavailableArtifactRetries.add(item.taskId);
-    }
-    // Retain at most one bounded inventory of task IDs, including removed tasks.
-    while (this.recentUnavailableArtifactRetries.size > WORKSPACE_INVENTORY_PAGE_LIMIT) {
-      this.recentUnavailableArtifactRetries.delete(this.recentUnavailableArtifactRetries.values().next().value!);
-    }
-    let changed = false;
-    for (const item of selected) {
-      try { await this.workspaceManager.discardFailedWorker(item.laneId, item.taskId); changed = true; }
-      catch { /* Live, unknown, rebound and recovery-bearing targets remain explicit obligations. */ }
+    let changed = false, attempted = 0;
+    for (const item of items) {
+      if (attempted >= 10) break;
+      if (!this.failedArtifactCandidate(item) || this.isTaskOwnedOrQuarantined(item.taskId, item.cwd)
+        || this.disposalReservations.has(item.taskId)) continue;
+      this.disposalReservations.add(item.taskId);
+      try {
+        const lane = await this.laneStore.getLane(item.laneId);
+        if (!lane || lane.state !== 'dirty' || lane.nativeDeleteRequested || lane.contextResetPending
+          || lane.nativeHistoryExitUnconfirmed || lane.nativeMaintenanceExitUnconfirmed) continue;
+        if (!await this.workspaceManager.maintenanceRetryDue(item.taskId)) continue;
+        attempted++;
+        // Durable reservation also throttles interrupted attempts across process restarts.
+        await this.workspaceManager.recordMaintenanceRetry(item.taskId);
+        await this.workspaceManager.discardFailedWorker(item.laneId, item.taskId);
+        changed = true;
+      } catch { /* Exact disposal checks remain authoritative; uncertain targets stay held. */ }
+      finally { this.disposalReservations.delete(item.taskId); }
     }
     return changed;
   }
@@ -2067,8 +2188,7 @@ ${prompt}`));
         );
         if (outcome === 'retired') changed = true;
       } catch (error) {
-        const detail = error instanceof Error ? error.message.slice(0, 200) : 'Storage failure';
-        console.warn('[Delegation] Could not retire missing-artifact obligation:', detail);
+        this.logMaintenance('workspace-check-held', 0, 1);
       }
     }
     return changed;
@@ -2270,12 +2390,15 @@ ${prompt}`));
     this.stopping = true;
     const shutdown = (async () => {
       clearTimeout(this.maintenanceTimer);
+      clearTimeout(this.workspaceMaintenanceTimer);
+      this.workspaceMaintenanceTimer = undefined;
       this.maintenanceTimer = undefined;
       for (const entry of this.quarantinedReprobes.values()) entry.stopTimer();
       const active = [...new Set([...this.scopes.values(), ...this.detachedScopes.keys()])].map(scope => scope.close(true));
       const outcomes = await Promise.allSettled([...active, ...this.detachedScopes.values(), ...this.quarantinedFinalizations]);
       await Promise.allSettled([...this.publicOperations]);
-      await this.maintenance;
+      await Promise.allSettled([this.maintenance, this.workspaceMaintenance]);
+      await this.workspaceManager.closeMaintenanceInventory();
       await this.admissionGate;
       if (outcomes.some(result => result.status === 'rejected') || this.running > 0
         || [...this.workspaces.values()].some(owner => owner.quarantined)) {

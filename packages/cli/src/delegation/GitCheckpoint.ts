@@ -51,14 +51,14 @@ function gitArguments(args: string[]): string[] {
 export async function runGit(cwd: string, args: string[], input?: Buffer | string,
   extraEnv: Record<string, string> = {}): Promise<Buffer> {
   return new Promise((resolve, reject) => {
-    // Skip configuration values for labels only; deadlines match fixed call sites.
+    // Skip fixed configuration arguments for both diagnostic labels and operation deadlines.
     let operationIndex = 0;
     while (args[operationIndex] === '-c' && operationIndex + 1 < args.length) operationIndex += 2;
     const command = args[operationIndex];
     const subcommand = args[operationIndex + 1];
     const worktreeOperation = command === 'worktree' && ['add', 'list', 'remove'].includes(subcommand);
     const operation = worktreeOperation ? `worktree ${subcommand}` : command;
-    const timeoutMs = args[0] === 'checkout' || (args[0] === 'worktree' && args[1] === 'add')
+    const timeoutMs = command === 'checkout' || (command === 'worktree' && ['add', 'remove'].includes(subcommand))
       ? CHECKPOINT_LIMITS.checkoutMs : CHECKPOINT_LIMITS.commandMs;
     const startedAt = Date.now();
     const child = spawn('git', gitArguments(args), {

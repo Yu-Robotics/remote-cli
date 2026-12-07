@@ -1,4 +1,5 @@
-import { randomUUID } from 'crypto';
+import { stageWorkspaceExports } from '../../src/delegation/WorkspaceExportTransaction';
+import { createHash, randomUUID } from 'crypto';
 import fs from 'fs/promises';
 import path from 'path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -180,14 +181,88 @@ describe('versioned disposable workspace closeout', { timeout: 30_000 }, () => {
     expect((await recreate()).directory).toBe(workspace.directory);
   });
 
+  it.each(['failed', 'cancelled', 'timed_out', 'interrupted'] as const)(
+    'records missing-export collection failure atomically for terminal %s', async state => {
+      await manager.confirmWorkerExit(workspace, 0);
+      await fs.writeFile(path.join(workspace.directory, '.npmrc'), 'synthetic disposable configuration');
+      await expect(manager.collect(workspace, false, { exitConfirmed: true, exports: ['missing/report.txt'],
+        failureState: state })).rejects.toThrow();
+      expect(await read(laneFile())).toMatchObject({ failedCollection: { taskId: workspace.taskId, state },
+        exitConfirmation: { taskId: workspace.taskId, contextGeneration: 0 }, cleanup: { reason: 'capture-failed' } });
+      expect(await manager.describe(workspace.taskId)).toBeUndefined();
+      await expect(integrate('apply')).rejects.toThrow();
+      await expect(integrate('retain')).rejects.toThrow();
+      expect(await fs.readFile(path.join(fixture.root, 'source.txt'), 'utf8')).toContain('first');
+    });
+
+  it.each(['capture', 'verification'] as const)('preserves successful output after a simulated process crash during %s', async phase => {
+    await manager.confirmWorkerExit(workspace, 0);
+    await fs.writeFile(path.join(workspace.directory, 'source.txt'), 'successful unverified result');
+    if (phase === 'capture') vi.spyOn(git, 'captureCheckpoint').mockRejectedValue(new Error('Simulated process crash'));
+    else vi.spyOn(manager as any, 'verifyCheckout').mockRejectedValue(new Error('Simulated process crash'));
+    // Bypass the outer catch: an actual process crash never observes a capture failure.
+    await expect((manager as any).collectLocked(workspace, true, { exitConfirmed: true, failureState: 'failed' }))
+      .rejects.toThrow('Simulated process crash');
+    const persisted = await read(laneFile());
+    expect(persisted.failedCollection).toBeUndefined(); expect(persisted.cleanup).toBeUndefined();
+    const restarted = new DelegatedWorkspaceManager(storage(), true);
+    const page = await restarted.nextMaintenancePage(); await restarted.closeMaintenanceInventory();
+    expect(page.items[0]).toMatchObject({ recoverable: false });
+    expect(page.items[0].failedCollection).toBeUndefined();
+    expect(await restarted.reclaim(workspace.taskId)).toBe(false);
+    expect(await fs.readFile(path.join(workspace.directory, 'source.txt'), 'utf8')).toBe('successful unverified result');
+    if (phase === 'verification') expect(await read(artifactFile())).toMatchObject({ successful: true, disposition: 'pending' });
+  });
+
+  it('rolls back its interrupted staging before retrying an older artifact without exports', async () => {
+    await collect();
+    const artifact = await read(artifactFile()); delete artifact.exports; artifact.closeout.recoverable = false;
+    await fs.writeFile(artifactFile(), JSON.stringify(artifact));
+    const directory = path.join(storage(), 'exports', workspace.taskId); await fs.mkdir(directory, { recursive: true });
+    const data = Buffer.from('old partial export'), hash = createHash('sha256').update(data).digest('hex');
+    await stageWorkspaceExports(directory, new Map([[hash, data]]));
+    await expect(collect(true, ['source.txt'])).resolves.toMatchObject({ disposition: 'applied' });
+    await expect(fs.lstat(path.join(directory, hash))).rejects.toMatchObject({ code: 'ENOENT' });
+    expect(await manager.getArtifactExports(workspace.taskId)).toHaveLength(1);
+  });
+
+  it('keeps a successful branch-change hold explicit and refuses default failed disposal', async () => {
+    await manager.confirmWorkerExit(workspace, 0);
+    await git.runGit(workspace.directory, ['checkout', '-b', 'synthetic-worker-branch']);
+    await expect(manager.collect(workspace, true, { exitConfirmed: true, failureState: 'failed' })).rejects.toThrow('manual recovery');
+    expect(await read(laneFile())).toMatchObject({ cleanup: { reason: 'manual-recovery-required' } });
+    expect((await read(laneFile())).failedCollection).toBeUndefined();
+    await expect(manager.discardFailedWorker(lane.id, workspace.taskId, 'failed')).rejects.toThrow('manual recovery');
+    expect((await fs.lstat(workspace.directory)).isDirectory()).toBe(true);
+  });
+
+  it('persists terminal failure with confirmed exit before capture and rejects unverified integration', async () => {
+    await manager.confirmWorkerExit(workspace, 0);
+    const original = git.captureCheckpoint;
+    vi.spyOn(git, 'captureCheckpoint').mockImplementation(async (...args) => {
+      expect((await read(laneFile())).failedCollection).toEqual({ taskId: workspace.taskId, state: 'failed' });
+      return original(...args);
+    });
+    await fs.writeFile(path.join(workspace.directory, 'source.txt'), 'worker result');
+    const verify = vi.spyOn(manager as any, 'verifyCheckout').mockRejectedValue(new Error('Synthetic verification failure'));
+    await expect(manager.collect(workspace, false, { exitConfirmed: true, exports: [], failureState: 'failed' })).rejects.toThrow('Synthetic verification failure');
+    expect(await read(artifactFile())).toMatchObject({ disposition: 'pending', closeout: { recoverable: false } });
+    expect(await read(laneFile())).toMatchObject({ failedCollection: { taskId: workspace.taskId, state: 'failed' },
+      exitConfirmation: { taskId: workspace.taskId } });
+    verify.mockRestore();
+    await expect(integrate('apply')).rejects.toThrow('recovery-unverified');
+    await expect(integrate('retain')).rejects.toThrow('recovery-unverified');
+    expect(await read(artifactFile())).toMatchObject({ disposition: 'pending', closeout: { recoverable: false } });
+  });
+
   it('does not settle failed changes when a required export is missing', async () => {
     await fs.writeFile(path.join(workspace.directory, 'source.txt'), 'failure output\n');
     await expect(collect(false, ['missing.txt'])).rejects.toThrow();
-    expect(await manager.describe(workspace.taskId)).toMatchObject({ disposition: 'pending', successful: false });
+    expect(await manager.describe(workspace.taskId)).toBeUndefined();
     expect(await manager.getLaneCloseout(lane.id)).toMatchObject({ recoverable: false, holdReason: 'capture-failed' });
     expect(await manager.reclaim(workspace.taskId)).toBe(false);
-    await integrate('retain');
-    await expect(manager.inspectCloseout(owner(), workspace.taskId)).rejects.toThrow('recovery-unverified');
+    await expect(integrate('retain')).rejects.toThrow();
+    await expect(manager.inspectCloseout(owner(), workspace.taskId)).rejects.toThrow('unavailable');
     expect((await fs.lstat(workspace.directory)).isDirectory()).toBe(true);
   });
 
