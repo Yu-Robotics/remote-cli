@@ -1,3 +1,4 @@
+import { captureSettingsSelection, hasNoSettingsSelection } from '../settings/SettingsBootstrap';
 import { AgyHostScheduleUnavailable, AgyManualResumeScheduleSkip } from '../scheduling/types';
 import { AgyAcpRuntime } from './agy/AgyAcpRuntime';
 import { agyHostScheduleHistory, agyOwnershipReview, agySavedSelectionDeletion, archiveAgyRecoveryRecords, detachAgySelection, loadAgySessionPointer } from './agy/AgySessionSelection';
@@ -505,6 +506,7 @@ export class AgyExecutor implements IExecutor {
   }
 
   private async runtime(legacyNativeScheduling = false, manual?: { selection: ReturnType<AgyExecutor['manualSelection']>; history: string; source: AgyHumanConfirmation }, recoverPinned = false): Promise<AgyAcpRuntime> {
+    if (this.settingsBlocked) throw new Error('Native settings are unconfirmed. Execution is blocked; use explicit context recovery.');
     if (this.acp) return this.acp;
     this.applyPendingDelegationConnection();
     if (this.isDestroyed || this.shutdownUncertain) throw new Error('AGY executor is closed or its process exit is unconfirmed.');
@@ -931,6 +933,50 @@ export class AgyExecutor implements IExecutor {
     if (reported) { metadata.model = reported; metadata.modelSource = 'reported'; }
     return metadata;
   }
+  async verifySettingsSelection(model: string | undefined, effort: string | undefined): Promise<void> {
+    // AGY's session settings helper already verifies model aliases and thought-level replies.
+    if (!this.acp?.running || model !== undefined && this.model !== model) {
+      throw new Error('AGY native model confirmation is unavailable or mismatched.');
+    }
+    if (effort !== undefined && this.effort !== effort) throw new Error('AGY effort confirmation is unavailable.');
+  }
+  async reconcileModelEffort(model: string | undefined, savedEffort: string): Promise<{ cleared: boolean; effort: string }> {
+    await this.verifySettingsSelection(model, undefined);
+    const effort = this.acp!.confirmedSettingsEffort();
+    const cleared = effort !== savedEffort;
+    this.effort = cleared ? undefined : savedEffort;
+    return { cleared, effort };
+  }
+  prepareOfflineEffortReset() {
+    const runtime = this.acp, session = this.conversationId;
+    const effort = this.effort;
+    const saved = session ? this.manualSelection(session, Object.hasOwn(this.hostSelection(session), 'hostScheduleCheckpoint')) : undefined;
+    const selection = captureSettingsSelection(this.sessionFilePath);
+    const assertCurrent = () => {
+      if (this.acp !== runtime || this.conversationId !== session || this.isProcessRunning()
+        || this.isDestroyed || this.settingsBlocked || this.isBusy() || this.allocationUnconfirmed
+        || this.scheduleOwner || this.delegationWorker || this.legacy
+        || runtime && (!runtime.exitedBetweenTurns || runtime.hasJobs || runtime.pendingMutation
+          || runtime.cleanupMutationPending || runtime.blocked) || this.effort !== effort) {
+        throw new Error('Offline effort reset requires the same idle, confirmed settings owner.');
+      }
+      if (session) {
+        this.assertHostScheduleOwner(session);
+        if (!isDeepStrictEqual(saved, this.manualSelection(session, Object.hasOwn(saved!.pointer, 'hostScheduleCheckpoint')))) throw new Error('Settings selection changed.');
+      } else if (!hasNoSettingsSelection(this.sessionFilePath)) throw new Error('Settings selection identity is unconfirmed.');
+      selection();
+    };
+    assertCurrent();
+    return { assertCurrent, apply: () => { assertCurrent(); this.effort = undefined; } };
+  }
+  private settingsBlocked = false;
+  fenceSettings(): void { this.settingsBlocked = true; this.acp?.fenceSettings?.(); }
+  canPreviewSettings(): boolean {
+    return !this.settingsBlocked && !this.isDestroyed && !this.isBusy() && !this.acp && !this.conversationId
+      && !this.workerProof && !this.legacy && !this.allocationUnconfirmed && !this.scheduleOwner
+      && !this.pendingContextSeed && !this.acpLeaseUnconfirmed && hasNoSettingsSelection(this.sessionFilePath);
+  }
+
   isProcessRunning(): boolean { return !!this.acp?.running; }
   isBusy(): boolean { return this.isProcessing || this.transitioning || this.shutdownUncertain || !!this.acp?.busy; }
   hasUncertainShutdown(): boolean { return this.shutdownUncertain; }
@@ -1028,6 +1074,7 @@ export class AgyExecutor implements IExecutor {
     } finally { this.transitioning = false; }
   }
   async execute(prompt: string, options: ExecuteOptions = {}): Promise<ExecuteResult> {
+    if (this.settingsBlocked) throw new Error('Native settings are unconfirmed. Execution is blocked; use explicit context recovery.');
     if (this.isBusy() || this.isDestroyed) throw new Error('AGY executor is busy or destroyed.');
     const pinned = options.hostScheduleSessionId;
     const recoverPinned = pinned !== undefined && !!options.beforeHostScheduleDispatch && !!options.resolvePrompt;
@@ -1128,7 +1175,7 @@ export class AgyExecutor implements IExecutor {
       if (this.acpLeaseUnconfirmed && !this.legacy) {
         if (!detachAgySelection(this.sessionFilePath)) throw new Error('AGY selection changed; clear was refused.');
       } else fs.rmSync(this.sessionFilePath, { force: true });
-      this.conversationId = null; this.legacy = false; this.acpLeaseUnconfirmed = false; this.awaitingManualRecovery = false; this.resumeCurrent = false;
+      this.settingsBlocked = false; this.conversationId = null; this.legacy = false; this.acpLeaseUnconfirmed = false; this.awaitingManualRecovery = false; this.resumeCurrent = false;
       this.hostGeneration = undefined;
       this.ownedPointer = undefined;
       this.unpromptedReconnect = undefined;
@@ -1284,7 +1331,7 @@ export class AgyExecutor implements IExecutor {
   }
   async setEffort(effort: string): Promise<ExecuteResult> {
     const value = effort.trim().toLowerCase();
-    if (value !== 'auto' && !SUPPORTED_EFFORTS.includes(value as typeof SUPPORTED_EFFORTS[number])) return { success: false, error: 'Supported AGY efforts: auto, low, medium, high.' };
+    if (value !== 'auto' && !SUPPORTED_EFFORTS.includes(value as typeof SUPPORTED_EFFORTS[number])) return { success: false, settingsMutation: 'none', error: 'Supported AGY efforts: auto, low, medium, high.' };
     await this.settings(value === 'auto' ? { resetEffort: true } : { effort: value });
     this.effort = value === 'auto' ? undefined : value;
     return { success: true, output: `AGY effort confirmed: ${value}.` };

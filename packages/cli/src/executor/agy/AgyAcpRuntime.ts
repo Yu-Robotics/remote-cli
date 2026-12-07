@@ -1,3 +1,4 @@
+import { parseAcpSelectOptions } from '../AcpExecutor';
 import fs from 'fs/promises';
 import { isDeepStrictEqual } from 'node:util';
 import type { AgyHookLease } from '../../scheduling/agy/AgyHookOwnership';
@@ -82,6 +83,15 @@ export class AgyAcpRuntime {
   get reportedModel(): string | undefined {
     return this.running && !this.exitedBetweenTurns && this.sessionId && !this.settingsBusy && !this.closing
       ? this.confirmedModel : undefined;
+  }
+  confirmedSettingsEffort(): string {
+    const option = this.settings?.configOptions?.find(entry => entry.id === 'thought_level' || entry.category === 'thought_level');
+    const effort = option?.currentValue;
+    if (!this.reportedModel || this.controlUnsettled || !option || effort === undefined
+      || !parseAcpSelectOptions(option.options ?? []).some(entry => entry.value === effort)) {
+      throw new Error('AGY native effort is not confirmed as valid.');
+    }
+    return effort;
   }
   private defaults?: { model?: string; effort?: string };
   private settingsBusy = false;
@@ -894,6 +904,12 @@ export class AgyAcpRuntime {
     if (this.client && !this.client.waitForManagedProcessGroupExit) throw new Error('AGY process group cannot be confirmed.');
     await this.client?.waitForManagedProcessGroupExit?.();
   }
+  /** Preserve history/jobs while denying new native automation after partial settings. */
+  fenceSettings(): void {
+    this.hostScheduleUnsafe = true;
+    this.chat?.fence('Native settings are unconfirmed.');
+  }
+
   async changeSettings(requested: { model?: string; effort?: string; mode?: string; resetModel?: boolean; resetEffort?: boolean }): Promise<void> {
     if (this.busy || !(this.ordinaryIdle || this.reusable)) throw new Error('AGY settings require idle chat without retained native schedules or uncertain work.');
     this.settingsBusy = true;

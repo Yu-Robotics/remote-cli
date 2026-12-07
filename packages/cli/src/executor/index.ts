@@ -74,16 +74,18 @@ export function createExecutor(
   threadId?: string,
   model?: string,
   effort?: string,
-  runtime: { lifecycleHooks?: boolean; delegationWorker?: boolean; disposableWorkerCheckout?: string; agyAssignment?: AgyExecutorOptions['agyAssignment']; speed?: string | null; scheduleCatalog?: string } = {},
+  runtime: { lifecycleHooks?: boolean; delegationWorker?: boolean; disposableWorkerCheckout?: string; agyAssignment?: AgyExecutorOptions['agyAssignment']; speed?: string | null; scheduleCatalog?: string; controlBootstrap?: 'inherit' | 'native-default' } = {},
 ): IExecutor {
+  // Settings-only omission is explicit: undefined would reapply a global override.
+  const nativeDefault = runtime.controlBootstrap === 'native-default';
   const executorType = executorConfig.type as string;
   switch (executorType) {
     case 'agy':
       console.log('[ExecutorFactory] Using AGY CLI executor (ACP-only; legacy selections require explicit clear)');
       return new AgyExecutor(directoryGuard, {
         // Per-thread model (set via /model, persisted on the thread) wins.
-        model: model ?? executorConfig.agy?.model,
-        effort,
+        model: nativeDefault ? undefined : model ?? executorConfig.agy?.model,
+        effort: nativeDefault ? undefined : effort,
         autoApprove: executorConfig.agy?.autoApprove ?? true,
         forceFileTokenStorage: executorConfig.agy?.forceFileTokenStorage,
         initialWorkingDirectory,
@@ -115,8 +117,8 @@ export function createExecutor(
     case 'opencode':
       console.log('[ExecutorFactory] Using OpenCode ACP executor');
       return new OpenCodeExecutor(directoryGuard, {
-        model: model ?? executorConfig.opencode?.model,
-        effort,
+        model: nativeDefault ? undefined : model ?? executorConfig.opencode?.model,
+        effort: nativeDefault ? undefined : effort,
         autoApprove: executorConfig.opencode?.autoApprove ?? true,
         initialWorkingDirectory,
         openCodeCommand: executorConfig.opencode?.command,
@@ -127,8 +129,8 @@ export function createExecutor(
     case 'kimi':
       console.log('[ExecutorFactory] Using Kimi Code ACP executor');
       return new KimiExecutor(directoryGuard, {
-        model: model ?? executorConfig.kimi?.model,
-        effort,
+        model: nativeDefault ? undefined : model ?? executorConfig.kimi?.model,
+        effort: nativeDefault ? undefined : effort,
         autoApprove: executorConfig.kimi?.autoApprove ?? true,
         initialWorkingDirectory,
         kimiCommand: executorConfig.kimi?.command,
@@ -139,8 +141,8 @@ export function createExecutor(
     case 'zcode':
       console.log('[ExecutorFactory] Using official ZCode app-server executor');
       return new ZCodeExecutor(directoryGuard, {
-        model: model ?? executorConfig.zcode?.model,
-        effort,
+        model: nativeDefault ? undefined : model ?? executorConfig.zcode?.model,
+        effort: nativeDefault ? undefined : effort,
         autoApprove: executorConfig.zcode?.autoApprove ?? true,
         initialWorkingDirectory,
         zcodeCommand: executorConfig.zcode?.command,
@@ -151,9 +153,9 @@ export function createExecutor(
     case 'pi':
       console.log('[ExecutorFactory] Using Pi RPC executor');
       return new PiExecutor(directoryGuard, {
-        model: model ?? executorConfig.pi?.model,
-        effort,
-        provider: executorConfig.pi?.provider,
+        model: nativeDefault ? undefined : model ?? executorConfig.pi?.model,
+        effort: nativeDefault ? undefined : effort,
+        provider: nativeDefault ? undefined : executorConfig.pi?.provider,
         autoApprove: executorConfig.pi?.autoApprove ?? true,
         initialWorkingDirectory,
         piCommand: executorConfig.pi?.command,
@@ -164,8 +166,8 @@ export function createExecutor(
     case 'dsh':
       console.log('[ExecutorFactory] Using DeepSeek Harness ACP executor');
       return new DshExecutor(directoryGuard, {
-        model: model ?? executorConfig.dsh?.model,
-        effort,
+        model: nativeDefault ? undefined : model ?? executorConfig.dsh?.model,
+        effort: nativeDefault ? undefined : effort,
         autoApprove: executorConfig.dsh?.autoApprove ?? true,
         initialWorkingDirectory,
         dshCommand: executorConfig.dsh?.command,
@@ -176,18 +178,18 @@ export function createExecutor(
 
     case 'claude-persistent':
       console.log('[ExecutorFactory] Using Claude persistent executor');
-      return new ClaudePersistentExecutor(directoryGuard, initialWorkingDirectory, threadId, model,
-        executorConfig.claude?.sandbox, executorConfig.claude?.command, runtime.lifecycleHooks, runtime.delegationWorker, effort);
+      return new ClaudePersistentExecutor(directoryGuard, initialWorkingDirectory, threadId, nativeDefault ? undefined : model,
+        executorConfig.claude?.sandbox, executorConfig.claude?.command, runtime.lifecycleHooks, runtime.delegationWorker, nativeDefault ? undefined : effort);
 
     case 'claude-spawn':
       console.warn('[ExecutorFactory] Claude spawn mode was removed; using persistent mode.');
-      return new ClaudePersistentExecutor(directoryGuard, initialWorkingDirectory, threadId, model,
-        executorConfig.claude?.sandbox, executorConfig.claude?.command, runtime.lifecycleHooks, runtime.delegationWorker, effort);
+      return new ClaudePersistentExecutor(directoryGuard, initialWorkingDirectory, threadId, nativeDefault ? undefined : model,
+        executorConfig.claude?.sandbox, executorConfig.claude?.command, runtime.lifecycleHooks, runtime.delegationWorker, nativeDefault ? undefined : effort);
 
     case 'auto':
     default:
       console.log('[ExecutorFactory] Using Claude persistent executor (auto)');
-      return new ClaudePersistentExecutor(directoryGuard, initialWorkingDirectory, threadId, model,
-        executorConfig.claude?.sandbox, executorConfig.claude?.command, runtime.lifecycleHooks, runtime.delegationWorker, effort);
+      return new ClaudePersistentExecutor(directoryGuard, initialWorkingDirectory, threadId, nativeDefault ? undefined : model,
+        executorConfig.claude?.sandbox, executorConfig.claude?.command, runtime.lifecycleHooks, runtime.delegationWorker, nativeDefault ? undefined : effort);
   }
 }

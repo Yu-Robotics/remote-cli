@@ -75,6 +75,8 @@ export class ZCodeClient implements AcpTransport {
   private readonly reader: readline.Interface;
   private nextId = 1;
   private sessionServers?: AcpMcpServer[];
+  private settingsLifecycle: object = {};
+  sessionLifecycle(): object | undefined { return this.closed || this.destroyed ? undefined : this.settingsLifecycle; }
   private destroyed = false;
   private closed = false;
   private killTimer: ReturnType<typeof setTimeout> | null = null;
@@ -127,6 +129,7 @@ export class ZCodeClient implements AcpTransport {
   }
 
   async newSession(cwd: string, mcpServers?: AcpMcpServer[]): Promise<AcpSessionResult> {
+    this.settingsLifecycle = {};
     this.sessionServers = mcpServers;
     const result = await this.request('session/create', {
       workspace: { workspacePath: cwd, workspaceKey: cwd },
@@ -139,6 +142,7 @@ export class ZCodeClient implements AcpTransport {
   }
 
   async loadSession(sessionId: string, cwd: string, mcpServers = this.sessionServers, assertCurrent?: () => void): Promise<AcpSessionResult> {
+    this.settingsLifecycle = {};
     this.sessionServers = mcpServers;
     const result = await this.request('session/resume', {
       sessionId,
@@ -205,6 +209,7 @@ export class ZCodeClient implements AcpTransport {
   }
 
   async setConfigOption(sessionId: string, configId: string, value: string): Promise<AcpSessionResult> {
+    this.settingsLifecycle = {};
     const state = this.sessions.get(sessionId) ?? { models: [] };
     if (configId === 'model') {
       const model = this.findModel(state, value);
@@ -238,6 +243,7 @@ export class ZCodeClient implements AcpTransport {
   }
 
   async deleteSession(sessionId: string): Promise<void> {
+    this.settingsLifecycle = {};
     // ZCode exposes session/close for releasing the resident runtime. The
     // persisted conversation remains in ZCode's own history, while remote-cli
     // removes its pointer in AcpExecutor.deleteThreadData().
@@ -247,6 +253,7 @@ export class ZCodeClient implements AcpTransport {
   }
 
   sendCancel(sessionId: string): void {
+    this.settingsLifecycle = {};
     this.notify('session/stop', { sessionId });
     const prompt = this.prompts.get(sessionId);
     if (prompt) {

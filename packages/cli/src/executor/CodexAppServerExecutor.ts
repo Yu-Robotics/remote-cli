@@ -1,3 +1,4 @@
+import { SettingsPreviewFile } from '../settings/SettingsPreviewFile';
 import { managedTools } from '../managed/tools';
 import { hasDelegationTools } from '../managed/contract';
 import { captureCodexDeletionTarget, type NativeSessionDeletionTarget } from '../delegation/NativeSessionDeletion';
@@ -308,6 +309,7 @@ export class CodexAppServerExecutor implements IExecutor {
   }
 
   async execute(prompt: string, options: ExecuteOptions = {}): Promise<ExecuteResult> {
+    if (this.settingsBlocked) throw new Error('Native settings are unconfirmed. Execution is blocked; use explicit context recovery.');
     this.sessionResumeFailure = false;
     if (this.destroyed) throw new Error('Executor has been destroyed');
     if (this.isBusy()) {
@@ -423,6 +425,7 @@ export class CodexAppServerExecutor implements IExecutor {
 
   async executeGoal(request: ExecutorGoalRunRequest, options: ExecuteOptions): Promise<ExecuteResult> {
     try {
+      if (this.settingsBlocked) throw new Error('Native settings are unconfirmed. Execution is blocked; use explicit context recovery.');
       validateGoalRequest(request);
       if (this.destroyed) throw new Error('Executor has been destroyed');
       if (this.isBusy()) throw new Error('Codex thread is already running a command');
@@ -772,6 +775,7 @@ export class CodexAppServerExecutor implements IExecutor {
     this.threadReady = false;
     this.pendingUserInputs = [];
     this.clearThreadId();
+    this.settingsBlocked = false;
     if (previousId && this.client.isRunning()) {
       void this.client.request('thread/unsubscribe', { threadId: previousId }).catch(() => undefined);
     }
@@ -888,7 +892,7 @@ export class CodexAppServerExecutor implements IExecutor {
   }
 
   checkHostScheduleSession(id: string): void {
-    if (!id || this.codexThreadId !== id || this.destroyed || this.delegationWorker || this.transportStop
+    if (this.settingsBlocked || !id || this.codexThreadId !== id || this.destroyed || this.delegationWorker || this.transportStop
       || this.goalRun || this.goalControl || this.goalNeedsResume || this.compactWaiter) {
       throw new Error('The original Codex conversation is unavailable for scheduling.');
     }
@@ -1073,6 +1077,9 @@ export class CodexAppServerExecutor implements IExecutor {
       return null;
     }
   }
+
+  private settingsBlocked = false;
+  fenceSettings(): void { this.settingsBlocked = true; }
 
   async setModel(model: string): Promise<ExecuteResult> {
     try {
@@ -1337,6 +1344,15 @@ export class CodexAppServerExecutor implements IExecutor {
     } catch (error) {
       return { success: false, error: this.errorMessage(error) };
     }
+  }
+
+  private metadataFile?: SettingsPreviewFile;
+  prepareMetadataCleanup(identity: string): () => Promise<void> {
+    if (identity !== this.remoteThreadId || this.codexThreadId
+      || fs.lstatSync(this.sessionFilePath, { throwIfNoEntry: false })) return async () => {};
+    this.metadataFile = new SettingsPreviewFile(this.sessionFilePath);
+    const sandbox = this.sandbox.prepareMetadataCleanup();
+    return async () => { await this.metadataFile?.remove(); await sandbox(); };
   }
 
   async deleteThreadData(_threadId: string): Promise<void> {
@@ -2083,6 +2099,7 @@ export class CodexAppServerExecutor implements IExecutor {
     try {
       fs.writeFileSync(temporaryPath, data, { encoding: 'utf8', mode: 0o600 });
       fs.renameSync(temporaryPath, this.sessionFilePath);
+      this.metadataFile?.recordWrite();
     } catch (error) {
       try { fs.unlinkSync(temporaryPath); } catch { /* Ignore cleanup failure. */ }
       console.error('[CodexAppServerExecutor] Failed to save thread ID:', error);

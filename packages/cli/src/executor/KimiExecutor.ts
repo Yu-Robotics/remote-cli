@@ -91,6 +91,10 @@ export class KimiExecutor extends AcpExecutor {
     return super.abort();
   }
 
+  cachedSettingsModels(): readonly ExecutorModelInfo[] | undefined {
+    return latestKimiModelCatalog(this.kimiCommand) ?? this.discoveredCatalog;
+  }
+
   override async setModel(model: string): Promise<ExecuteResult> {
     // A settings card queries through a temporary executor, whereas Apply may
     // target a long-lived ACP thread with an older configOptions snapshot.

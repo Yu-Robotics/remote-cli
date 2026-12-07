@@ -1,3 +1,4 @@
+import { SettingsPreviewFile } from '../settings/SettingsPreviewFile';
 import * as fs from 'fs';
 import os from 'os';
 import * as path from 'path';
@@ -33,6 +34,12 @@ export class CodexSandbox {
     }
   }
 
+  private metadataFile?: SettingsPreviewFile;
+  prepareMetadataCleanup(): () => Promise<void> {
+    if (this.storePath) this.metadataFile = new SettingsPreviewFile(this.storePath);
+    return async () => { await this.metadataFile?.remove(); };
+  }
+
   getConfig(): CodexSandboxConfig | undefined {
     const config = this.override ?? this.defaults;
     return config ? { ...config, writableRoots: config.writableRoots ? [...config.writableRoots] : undefined } : undefined;
@@ -52,6 +59,7 @@ export class CodexSandbox {
         try {
           fs.writeFileSync(temporary, JSON.stringify(validated, null, 2), { mode: 0o600 });
           fs.renameSync(temporary, this.storePath);
+          this.metadataFile?.recordWrite();
         } finally {
           if (fs.existsSync(temporary)) fs.unlinkSync(temporary);
         }

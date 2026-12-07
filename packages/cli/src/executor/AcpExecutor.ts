@@ -1,3 +1,5 @@
+import { SettingsPreviewFile } from '../settings/SettingsPreviewFile';
+import { captureSettingsSelection, hasNoSettingsSelection } from '../settings/SettingsBootstrap';
 import { hasDelegationTools } from '../managed/contract';
 import * as fs from 'fs';
 import * as os from 'os';
@@ -59,6 +61,7 @@ interface QueuedCommand {
 }
 
 interface SessionSelection {
+  nativeDefaults?: boolean;
   model?: string;
   hostSessionId?: string;
   assertCurrent(): void;
@@ -261,6 +264,7 @@ export abstract class AcpExecutor implements IExecutor {
   }
 
   execute(prompt: string, options: ExecuteOptions = {}): Promise<ExecuteResult> {
+    if (this.settingsBlocked) return Promise.reject(new Error('Native settings are unconfirmed. Execution is blocked; use explicit context recovery.'));
     if (this.isDestroyed) return Promise.reject(new Error('Executor has been destroyed'));
     if (options.hostScheduleSessionId !== undefined && (this.isBusy() || this.nativeReceiptOperations)) {
       return Promise.resolve({ success: false, error: 'The original scheduled conversation is busy.' });
@@ -322,6 +326,7 @@ export abstract class AcpExecutor implements IExecutor {
     this.cancelPendingPermission();
     this.destroyClient();
     this.clearSessionPointer();
+    this.settingsBlocked = false;
   }
 
   async abort(): Promise<boolean> {
@@ -415,6 +420,122 @@ export abstract class AcpExecutor implements IExecutor {
     return true;
   }
 
+  private settingsProof?: { client: AcpTransport; session: string; revision: number;
+    lifecycle?: object; options: AcpConfigOption[] };
+
+  private async mutateSetting(client: AcpTransport, session: string, key: string, value: string): Promise<void> {
+    const revision = this.catalogLifecycleRevision;
+    this.settingsProof = undefined;
+    const request = client.setConfigOption(session, key, value);
+    const lifecycle = client.sessionLifecycle?.();
+    const result = await request;
+    this.updateConfigOptions(result);
+    if (result?.configOptions) this.settingsProof = { client, session, revision,
+      lifecycle, options: structuredClone(result.configOptions) };
+  }
+
+  async verifySettingsSelection(model: string | undefined, effort: string | undefined,
+    _provider?: string, resetEffort = false): Promise<void> {
+    const proof = this.settingsProof;
+    const expectedEffort = resetEffort ? this.effortAutoValue : effort;
+    const matches = (options: AcpConfigOption[]) => (model === undefined || options.find(option => option.id === 'model')?.currentValue === model)
+      && (expectedEffort === undefined || options.find(option => option.id === this.effortConfigId)?.currentValue === expectedEffort);
+    if (!proof || !proof.lifecycle || this.isDestroyed || this.settingsBlocked || !this.client || !this.sessionId
+      || proof.client !== this.client || proof.session !== this.sessionId || proof.revision !== this.catalogLifecycleRevision
+      || this.client.sessionLifecycle?.() !== proof.lifecycle || !matches(proof.options) || !matches(this.reportedConfigOptions)) {
+      throw new Error('Native model/effort confirmation is unavailable or mismatched.');
+    }
+  }
+
+  private settingsControl?: () => void;
+  assertSettingsControlCurrent(): void {
+    this.settingsControl?.();
+    const proof = this.settingsProof;
+    if (proof && (!this.client || proof.client !== this.client || proof.session !== this.sessionId
+      || proof.revision !== this.catalogLifecycleRevision || !proof.lifecycle
+      || this.client.sessionLifecycle?.() !== proof.lifecycle)) throw new Error('Settings confirmation expired.');
+  }
+
+  async withSavedSettingsControl<T>(run: () => Promise<T>): Promise<T> {
+    if (this.settingsControl) throw new Error('A settings control already owns this session.');
+    this.prepareOfflineEffortReset().assertCurrent();
+    const id = this.sessionId, revision = this.catalogLifecycleRevision;
+    if (!id) throw new Error('Saved settings require an existing native session.');
+    const pointer = captureSettingsSelection(this.sessionFilePath);
+    const saved = JSON.parse(fs.readFileSync(this.sessionFilePath, 'utf8'));
+    if (saved.id !== id || saved.cwd && saved.cwd !== this.currentWorkingDirectory) throw new Error('Saved settings selection changed.');
+    const assertSelection = () => {
+      pointer();
+      if (this.isDestroyed || this.settingsBlocked || this.sessionId !== id || this.catalogLifecycleRevision !== revision) {
+        throw new Error('Saved settings selection changed.');
+      }
+    };
+    this.settingsProof = undefined;
+    const { client } = await this.ensureSession({ hostSessionId: id, nativeDefaults: true, assertCurrent: assertSelection });
+    const current = () => {
+      assertSelection();
+      if (this.client !== client || !client.sessionLifecycle?.()) throw new Error('Saved settings transport is no longer live.');
+    };
+    this.settingsControl = current;
+    try {
+      current();
+      const result = await run();
+      if (result && typeof result === 'object' && 'success' in result && result.success === false) {
+        this.settingsControl = undefined;
+        this.destroyClient(); await this.waitForExit();
+      }
+      return result;
+    } catch (error) {
+      this.settingsControl = undefined;
+      this.destroyClient(); await this.waitForExit();
+      throw error;
+    } finally { this.settingsControl = undefined; }
+  }
+
+  async reconcileModelEffort(model: string | undefined, savedEffort: string): Promise<{ cleared: boolean; effort: string }> {
+    await this.verifySettingsSelection(model, undefined);
+    const proof = this.settingsProof!;
+    const option = proof.options.find(entry => entry.id === this.effortConfigId);
+    const current = option?.currentValue;
+    if (!option || current === undefined || !parseAcpSelectOptions(option.options ?? []).some(entry => entry.value === current)
+      && current !== this.effortAutoValue) throw new Error('Native model effort is not confirmed as valid.');
+    await this.verifySettingsSelection(model, current);
+    const cleared = current !== savedEffort;
+    // Do not replay an old override onto a model that selected another valid effort.
+    this.effort = cleared ? undefined : savedEffort;
+    return { cleared, effort: current || 'default' };
+  }
+
+  cachedSettingsModels(): readonly ExecutorModelInfo[] | undefined {
+    const option = this.refreshedModelOption ?? this.findConfigOption('model');
+    if (!this.client || !option?.options) return undefined;
+    return parseAcpSelectOptions(option.options).map(entry => ({ id: entry.value, displayName: entry.name }));
+  }
+  prepareOfflineEffortReset() {
+    const session = this.sessionId, revision = this.catalogLifecycleRevision;
+    const effort = this.effort;
+    const selection = captureSettingsSelection(this.sessionFilePath);
+    const assertCurrent = () => {
+      if (this.client || this.sessionId !== session || this.catalogLifecycleRevision !== revision
+        || this.isDestroyed || this.settingsBlocked || this.isBusy() || this.initializingSession
+        || this.nativeReceiptOperations || this.nativeCaptureUnconfirmed || this.pendingExits.size
+        || this.transports.size || this.pendingPermission || this.abortTimer || this.delegationWorker
+        || this.effort !== effort) {
+        throw new Error('Offline effort reset requires the same idle, confirmed settings owner.');
+      }
+      selection();
+    };
+    assertCurrent();
+    return { assertCurrent, apply: () => { assertCurrent(); this.effort = undefined; } };
+  }
+  private settingsBlocked = false;
+  fenceSettings(): void { this.settingsBlocked = true; }
+  canPreviewSettings(): boolean {
+    return !this.settingsBlocked && !this.isDestroyed && !this.isBusy() && !this.client && !this.sessionId
+      && !this.initializingSession && !this.nativeReceiptOperations && !this.hostTurn
+      && !this.pendingExits.size && !this.transports.size && hasNoSettingsSelection(this.sessionFilePath);
+  }
+
   isProcessRunning(): boolean {
     return this.client !== null;
   }
@@ -428,7 +549,7 @@ export abstract class AcpExecutor implements IExecutor {
   }
 
   protected assertHostScheduleSelection(id: string): void {
-    if (!id || this.sessionId !== id || this.delegationWorker || this.isDestroyed || this.abortTimer) {
+    if (this.settingsBlocked || !id || this.sessionId !== id || this.delegationWorker || this.isDestroyed || this.abortTimer) {
       throw new Error('The original scheduled conversation is unavailable.');
     }
     const pointer = JSON.parse(fs.readFileSync(this.sessionFilePath, 'utf8'));
@@ -511,10 +632,16 @@ export abstract class AcpExecutor implements IExecutor {
   /** Select a discovered alias through a fresh, lifecycle-fenced native process. */
   protected async selectIdleRefreshedModel(model: string, catalog: ExecutorModelInfo[]): Promise<ExecuteResult> {
     if (!catalog.some(entry => entry.id === model)) {
-      return { success: false, error: `Unknown ${this.backendLabel} model. Refresh /model and select an available alias.` };
+      return { success: false, settingsMutation: 'none', error: `Unknown ${this.backendLabel} model. Refresh /model and select an available alias.` };
     }
     try {
       if (this.isDestroyed || this.isBusy()) throw new Error('Model changes require an idle thread.');
+      if (this.settingsControl) {
+        // Exact saved-session control already started a fresh native process.
+        this.assertSettingsControlCurrent();
+        this.prepareIdleModelCatalogUpdate()(catalog);
+        return await AcpExecutor.prototype.setModel.call(this, model);
+      }
       const cwd = this.currentWorkingDirectory;
       this.destroyClient();
       const revision = this.catalogLifecycleRevision;
@@ -560,14 +687,15 @@ export abstract class AcpExecutor implements IExecutor {
   }
 
   async setModel(model: string): Promise<ExecuteResult> {
+    const original = this.client;
     const { client, sessionId } = await this.ensureSession();
     const option = this.refreshedModelOption ?? this.findConfigOption('model');
     const parsed = option?.options ? parseAcpSelectOptions(option.options) : [];
     if (parsed.length && !parsed.some((entry) => entry.value === model)) {
-      return { success: false, error: `Unknown ${this.backendLabel} model: ${model}. Use /model to list available models.` };
+      return { success: false, ...(original === client ? { settingsMutation: 'none' as const } : {}), error: `Unknown ${this.backendLabel} model: ${model}. Use /model to list available models.` };
     }
     try {
-      this.updateConfigOptions(await client.setConfigOption(sessionId, 'model', model));
+      await this.mutateSetting(client, sessionId, 'model', model);
       await this.applyApprovalMode(client, sessionId);
       this.model = model;
       return { success: true, output: `Model set to ${model}.` };
@@ -578,16 +706,17 @@ export abstract class AcpExecutor implements IExecutor {
   }
 
   async setEffort(effort: string): Promise<ExecuteResult> {
+    const original = this.client;
     const { client, sessionId } = await this.ensureSession();
     const value = effort === 'auto' ? this.effortAutoValue : effort;
     const option = this.findConfigOption(this.effortConfigId);
-    if (!option) return { success: false, error: `The selected ${this.backendLabel} model does not expose reasoning effort controls.` };
+    if (!option) return { success: false, ...(original === client ? { settingsMutation: 'none' as const } : {}), error: `The selected ${this.backendLabel} model does not expose reasoning effort controls.` };
     const parsed = option.options ? parseAcpSelectOptions(option.options) : [];
     if (effort !== 'auto' && parsed.length && !parsed.some((entry) => entry.value === value)) {
-      return { success: false, error: `Unsupported ${this.backendLabel} reasoning effort: ${effort}.` };
+      return { success: false, ...(original === client ? { settingsMutation: 'none' as const } : {}), error: `Unsupported ${this.backendLabel} reasoning effort: ${effort}.` };
     }
     try {
-      this.updateConfigOptions(await client.setConfigOption(sessionId, this.effortConfigId, value));
+      await this.mutateSetting(client, sessionId, this.effortConfigId, value);
       await this.applyApprovalMode(client, sessionId);
       this.effort = effort === 'auto' ? undefined : effort;
       return { success: true, output: `Reasoning effort set to ${effort}.` };
@@ -616,8 +745,19 @@ export abstract class AcpExecutor implements IExecutor {
     return this.execute('/compact', { onStream });
   }
 
+  private metadataFile?: SettingsPreviewFile;
+  private metadataOwned = false;
+  prepareMetadataCleanup(identity: string): () => Promise<void> {
+    if (identity !== this.threadId || !this.delegationWorker || this.client || this.sessionId
+      || fs.lstatSync(this.sessionFilePath, { throwIfNoEntry: false })) return async () => {};
+    this.metadataOwned = true;
+    // Kimi local metadata historically follows its native-deletion ownership contract.
+    if (!this.options.nativeDeletion) this.metadataFile = new SettingsPreviewFile(this.sessionFilePath);
+    return async () => { await this.metadataFile?.remove(); };
+  }
+
   async releaseMetadataSession(): Promise<void> {
-    if (!this.threadId?.startsWith('settings-meta-') || !this.client || !this.sessionId || this.isDestroyed) return;
+    if (!this.metadataOwned || !this.client || !this.sessionId || this.isDestroyed) return;
     await this.client.deleteSession(this.sessionId);
   }
 
@@ -739,6 +879,7 @@ export abstract class AcpExecutor implements IExecutor {
 
 
   protected async ensureSession(selection?: SessionSelection): Promise<{ client: AcpTransport; sessionId: string }> {
+    this.settingsControl?.();
     if (this.hostTurn && selection?.hostSessionId === undefined) throw new Error('A scheduled turn owns the original conversation.');
     this.nativeReceiptOperations++;
     try {
@@ -752,6 +893,7 @@ export abstract class AcpExecutor implements IExecutor {
   }
 
   private async ensureSessionInternal(selection?: SessionSelection): Promise<{ client: AcpTransport; sessionId: string }> {
+    if (this.settingsBlocked) throw new Error('Native settings are unconfirmed. Execution is blocked; use explicit context recovery.');
     const managed = this.isDelegationManaged() || selection !== undefined;
     selection?.assertCurrent();
     if (this.isDestroyed && managed) throw new Error('Executor has been destroyed');
@@ -851,7 +993,8 @@ export abstract class AcpExecutor implements IExecutor {
       // Preserve cancellation through the cached client for existing transports.
       // Native approval policy must be confirmed before its client becomes reusable.
       if (!this.options.approvalModes && !selection?.hostSessionId) this.client = client;
-      await this.applyConfiguredOptions(client, this.sessionId!, selection?.model, assertCurrent);
+      if (selection?.nativeDefaults) await this.applyApprovalMode(client, this.sessionId!, assertCurrent);
+      else await this.applyConfiguredOptions(client, this.sessionId!, selection?.model, assertCurrent);
       assertCurrent();
       this.client = client;
       return { client, sessionId: this.sessionId! };
@@ -947,14 +1090,12 @@ export abstract class AcpExecutor implements IExecutor {
     selectedModel?: string, assertCurrent: () => void = () => {}): Promise<void> {
     const model = selectedModel ?? this.model;
     if (model) {
-      const result = await client.setConfigOption(sessionId, 'model', model);
+      await this.mutateSetting(client, sessionId, 'model', model);
       assertCurrent();
-      this.updateConfigOptions(result);
     }
-    if (this.effort) {
-      const result = await client.setConfigOption(sessionId, this.effortConfigId, this.effort);
+    if (this.effort && selectedModel === undefined) {
+      await this.mutateSetting(client, sessionId, this.effortConfigId, this.effort);
       assertCurrent();
-      this.updateConfigOptions(result);
     }
     await this.applyApprovalMode(client, sessionId, assertCurrent);
   }
@@ -969,11 +1110,23 @@ export abstract class AcpExecutor implements IExecutor {
       if (option?.type !== 'select' || !parseAcpSelectOptions(option.options).some(entry => entry.value === value)) {
         throw new Error(failure);
       }
-      const result = await client.setConfigOption(sessionId, 'mode', value);
+      const proof = this.settingsProof;
+      if (proof && (proof.client !== client || proof.session !== sessionId
+        || proof.revision !== this.catalogLifecycleRevision || !proof.lifecycle
+        || proof.lifecycle !== client.sessionLifecycle?.())) this.settingsProof = undefined;
+      const request = client.setConfigOption(sessionId, 'mode', value);
+      const lifecycle = client.sessionLifecycle?.();
+      const result = await request;
       assertCurrent();
       const confirmed = result?.configOptions?.find(entry => entry.id === 'mode');
       if (confirmed?.type !== 'select' || confirmed.currentValue !== value) throw new Error(failure);
       this.updateConfigOptions(result);
+      // Only this correlated approval reply may advance the mutation proof.
+      // Never adopt a lifecycle changed by an intervening operation or exit.
+      if (proof && this.settingsProof === proof && proof.client === client
+        && proof.session === sessionId && proof.revision === this.catalogLifecycleRevision) {
+        proof.lifecycle = lifecycle;
+      }
     } catch {
       assertCurrent();
       throw new Error(failure);
@@ -1000,6 +1153,7 @@ export abstract class AcpExecutor implements IExecutor {
 
   private saveSessionPointer(): void {
     fs.writeFileSync(this.sessionFilePath, JSON.stringify({ id: this.sessionId, cwd: this.currentWorkingDirectory }), 'utf8');
+    this.metadataFile?.recordWrite();
   }
 
   private clearSessionPointer(): void {

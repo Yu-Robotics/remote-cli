@@ -138,6 +138,18 @@ describe('CodexAppServerExecutor', () => {
     } finally { await files.destroy(); }
   });
 
+  it('keeps settings uncertainty fenced when goal recovery refuses reset', async () => {
+    executor.fenceSettings();
+    (executor as any).goalRun = {};
+    expect(() => executor.resetContext()).toThrow('Stop the native goal');
+    (executor as any).goalRun = undefined;
+    await expect(executor.execute('blocked')).rejects.toThrow('settings are unconfirmed');
+    expect(() => executor.checkHostScheduleSession('synthetic')).toThrow();
+    expect(transport.requests).toEqual([]);
+    executor.resetContext();
+    expect((executor as any).settingsBlocked).toBe(false);
+  });
+
   it('keeps a completed-only answer after an earlier assistant delta without an item ID', async () => {
     const onStream = vi.fn();
     const pending = executor.execute('Continue', { onStream });

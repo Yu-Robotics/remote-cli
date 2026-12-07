@@ -108,6 +108,8 @@ export class SettingsService {
       else {
         try { catalog = await this.dependencies.catalog(threadId, backend, kind); }
         catch {
+          // Resetting a saved effort is a cold preference escape, even without a catalog.
+          if (kind === 'effort') catalog.supportsReset = initial.configuredEfforts?.[backend] !== undefined;
           catalog.unavailableReason = backend === 'kimi' && kind === 'model'
             ? 'Kimi model discovery or refresh failed. Check the Kimi version, sign-in and connectivity, then Refresh. The old list was not treated as refreshed.'
             : 'The backend did not provide a usable native catalog. Check backend capability/version, refresh or use a supported text command.';
@@ -232,6 +234,8 @@ export class SettingsService {
           menu.kind === 'backend' ? undefined : menu.targetBackend); } catch { /* Preserve the positive acknowledgement. */ }
         return { ...failure(''), success: true, error: undefined,
           notice: result.modelPendingConfirmation ? 'AGY model preference saved. Native confirmation is pending the next admitted prompt in this thread.'
+            : menu.kind === 'model' && result.clearedEffort === true
+              ? 'Model applied with its confirmed native reasoning effort. The previous effort override was removed; no manual reset is needed.'
             : menu.kind === 'delegation' ? 'Delegation setting applied to this thread. Future commands will use the updated setting.'
             : 'Setting applied. Future commands and worker launches will use the updated preference.', menu: fresh };
       } catch (error) {

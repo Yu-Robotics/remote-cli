@@ -5,6 +5,13 @@ import path from 'path';
 import type { AcpEventCallbacks } from '../../src/executor/acp/AcpClient';
 import { ZCodeClient } from '../../src/executor/zcode/ZCodeClient';
 
+const isolation = vi.hoisted(() => ({ home: '' }));
+vi.mock('os', async load => {
+  const actual = await load<typeof import('os')>();
+  const homedir = () => isolation.home;
+  return { ...actual, homedir, default: { ...actual, homedir } };
+});
+
 const fixture = String.raw`
 const readline = require('readline');
 const fs = require('fs');
@@ -73,6 +80,7 @@ describe('ZCodeClient', () => {
 
   beforeEach(async () => {
     temporaryDirectory = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'zcode-client-test-')));
+    isolation.home = temporaryDirectory;
     vi.spyOn(os, 'homedir').mockReturnValue(temporaryDirectory);
     for (const key of ['HOME', 'USERPROFILE', 'ZCODE_HOME', 'ZCODE_STORAGE_DIR', 'CODEX_HOME']) vi.stubEnv(key, temporaryDirectory);
     fixturePath = path.join(temporaryDirectory, 'server.cjs');
@@ -103,6 +111,22 @@ describe('ZCodeClient', () => {
     } finally { vi.restoreAllMocks(); vi.unstubAllEnvs(); }
   });
 
+  it('invalidates settings confirmation on cancellation and session close', async () => {
+    await client.initialize();
+    const session = await client.newSession(temporaryDirectory);
+    const beforeCancel = client.sessionLifecycle();
+    expect(beforeCancel).toBeDefined();
+    client.sendCancel(session.sessionId);
+    const afterCancel = client.sessionLifecycle();
+    expect(afterCancel).toBeDefined();
+    expect(afterCancel).not.toBe(beforeCancel);
+    await client.deleteSession(session.sessionId);
+    expect(client.sessionLifecycle()).not.toBe(afterCancel);
+    client.destroy();
+    await client.waitForExit();
+    expect(client.sessionLifecycle()).toBeUndefined();
+  });
+
   it('stops a managed native transport and confirms its complete process group exit', async () => {
     client.destroy();
     await client.waitForExit();
@@ -116,7 +140,9 @@ describe('ZCodeClient', () => {
   });
 
   it('drives the official app-server protocol directly', async () => {
+    const initialLifecycle = client.sessionLifecycle();
     const session = await client.newSession(temporaryDirectory);
+    expect(client.sessionLifecycle()).not.toBe(initialLifecycle);
     expect(session.sessionId).toBe('sess-1');
     expect(session.configOptions?.find((option) => option.id === 'model')?.options?.map((entry) => entry.value))
       .toEqual(['GLM-5.3', 'GLM-5.3-Flash']);
@@ -143,7 +169,11 @@ describe('ZCodeClient', () => {
     await expect(client.setConfigOption('sess-1', 'model', 'GLM-5.3-Flash')).resolves.toMatchObject({ sessionId: 'sess-1' });
     await expect(client.setConfigOption('sess-1', 'thought', 'high')).resolves.toMatchObject({ sessionId: 'sess-1' });
     await expect(client.compactSession('sess-1')).resolves.toEqual({ stopReason: 'end_turn' });
+    const selectedLifecycle = client.sessionLifecycle();
     await expect(client.deleteSession('sess-1')).resolves.toBeUndefined();
+    expect(client.sessionLifecycle()).not.toBe(selectedLifecycle);
+    client.destroy(); await client.waitForExit();
+    expect(client.sessionLifecycle()).toBeUndefined();
   });
 
   it('checks the exact resume receipt and refuses late rebinding or submission during a pinned subscription', async () => {

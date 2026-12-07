@@ -211,6 +211,33 @@ export class ThreadManager {
     });
   }
 
+  /** The guard runs after the locked fresh read, immediately before admitting replacement.
+   * Once admitted, a deadline cannot cancel an in-progress atomic filesystem write. */
+  async updatePreference(id: string, backend: BackendKey, kind: 'model' | 'effort' | 'speed',
+    value: string | undefined, guard: (fresh: Readonly<Thread>) => void, clearModelEffort = false): Promise<Thread> {
+    return this.commit(store => {
+      const fresh = store.threads[id];
+      if (!fresh) throw new Error('The settings thread no longer exists.');
+      this.contextResets.assertReady(id);
+      guard({ ...fresh, delegationWorkspaceGeneration: this.contextResets.generation(id, fresh.delegationWorkspaceGeneration) });
+      if (kind === 'model') {
+        const models = { ...fresh.models };
+        if (value === undefined) delete models[backend]; else models[backend] = value;
+        const efforts = { ...fresh.efforts };
+        if (clearModelEffort) delete efforts[backend];
+        return store.threads[id] = { ...fresh, models: Object.keys(models).length ? models : undefined,
+          ...(clearModelEffort ? { efforts: Object.keys(efforts).length ? efforts : undefined } : {}),
+          ...(backend === 'claude' ? { model: value } : {}) };
+      }
+      if (kind === 'effort') {
+        const efforts = { ...fresh.efforts };
+        if (value === undefined || value === 'auto') delete efforts[backend]; else efforts[backend] = value;
+        return store.threads[id] = { ...fresh, efforts: Object.keys(efforts).length ? efforts : undefined };
+      }
+      return store.threads[id] = { ...fresh, speeds: { ...fresh.speeds, [backend]: value ?? null } };
+    });
+  }
+
   /** Clear explicit backend overrides so all threads follow the global backend. */
   async clearBackendOverrides(): Promise<void> {
     await this.commit(store => {

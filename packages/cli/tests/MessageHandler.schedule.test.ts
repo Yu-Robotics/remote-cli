@@ -58,6 +58,16 @@ async function fixture() {
     getThreadByName: (name: string) => threads.find(thread => thread.name === name),
     listThreads: () => threads, updateThread: vi.fn(), deleteThread: vi.fn(),
   };
+  Object.assign(manager, { updatePreference: vi.fn(async (id: string, backend: string, kind: string, value: string | undefined, guard: (thread: any) => void) => {
+    const fresh = manager.getThread(id)!; guard(fresh);
+    const field = kind === 'model' ? 'models' : kind === 'effort' ? 'efforts' : 'speeds';
+    const values: any = { ...(fresh as any)[field] };
+    if (kind === 'speed') values[backend] = value ?? null;
+    else if (value === undefined || kind === 'effort' && value === 'auto') delete values[backend]; else values[backend] = value;
+    return manager.updateThread(id, { [field]: Object.keys(values).length ? values : undefined,
+      ...(backend === 'claude' && kind === 'model' ? { model: value } : {}) });
+  }) });
+
   const acknowledgements = new Set<(id: string) => void>();
   const closeHandlers = new Set<(...args: any[]) => void>();
   const scheduledMessages = new Set<string>();
@@ -1550,6 +1560,10 @@ describe('MessageHandler schedule management and delivery', () => {
     } else {
       f.executor.execute.mockImplementationOnce(async () => {
         reply = await invoke('remote_cli_schedule_purge', { requestId: 'erase-history', all: true });
+        // Multi-record durable removal can outlast the initial bounded tool reply.
+        // Join that same receipt before asserting terminal retry idempotence.
+        if (reply.status === 'pending') reply = await invoke('remote_cli_schedule_operation', { requestId: 'erase-history' });
+        expect(reply.status).toBe('succeeded');
         repeated = await invoke('remote_cli_schedule_purge', { requestId: 'erase-history', all: true });
         listed = await invoke('remote_cli_schedule_list', { requestId: 'list-cleanup' });
         return { success: true };
@@ -1574,7 +1588,7 @@ describe('MessageHandler schedule management and delivery', () => {
     expect(f.responses().at(-1).output).toContain('Already removed: historical-0');
     expect(JSON.parse(await readFile(path.join(directory, SCHEDULE_CATALOG_FILE), 'utf8')).records).toEqual([]);
     expect(cleanup).not.toHaveBeenCalled();
-  });
+  }, 30_000);
 
   it.each(['predecessor', 'session', 'stale', 'present', 'timeout'])('keeps cleanup tracking for %s uncertainty in the production purge command', async reason => {
     const { directory } = await history();

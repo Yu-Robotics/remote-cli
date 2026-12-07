@@ -44,8 +44,19 @@ const AGY_OWNERSHIP_REASON = 'AGY ownership of this thread is unconfirmed. Keep 
 const GENERIC = 'The setting was not confirmed as applied. Check backend state and refresh before retrying.';
 const AGY_GENERIC = 'AGY did not confirm the setting, so its outcome is unknown. Refresh the card and check AGY state before retrying.';
 
+const CONTROL_FAILURES = new Set([
+  'Native settings may have partially changed. Execution is blocked; use explicit context recovery. No preference was saved.',
+  'The requested model and saved preferences could not be confirmed. No preference was saved.',
+  'The saved effort is incompatible with this model. Reset /effort auto first.',
+  'This saved conversation cannot change native settings offline. If its configured model prevents resume, use a separate thread or explicit context recovery; the saved history was not replaced.',
+  'Preference replacement was admitted; its durable outcome or host retirement is uncertain. Reopen settings before continuing.',
+  'Settings changed or expired before preference persistence.',
+  'The requested model is absent from the known catalog. Refresh settings.',
+]);
+
 /** Map a backend failure to a fixed, bounded reason, or undefined when it is not recognized. */
 export function knownSettingsFailure(backend: SettingsBackend, message: unknown): string | undefined {
+  if (typeof message === 'string' && CONTROL_FAILURES.has(message)) return message;
   if (backend !== 'agy' || typeof message !== 'string') return undefined;
   const diagnostic = canonicalAgySettingsFailure(message);
   if (diagnostic) return diagnostic;

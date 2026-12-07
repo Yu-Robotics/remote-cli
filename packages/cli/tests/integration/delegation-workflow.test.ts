@@ -121,7 +121,7 @@ describe('delegation in the existing thread workflow', () => {
     threads = await ThreadManager.initialize(home);
     await threads.updateThread(threads.getDefaultThread().id, { workingDirectory: home });
     connection = undefined; callCounter = 0;
-    main = { execute: vi.fn(async () => ({ success: true, output: 'answer' })),
+    main = { isProcessRunning: () => true, waitForExit: vi.fn(async () => undefined), execute: vi.fn(async () => ({ success: true, output: 'answer' })),
       configureDelegation: vi.fn(async value => { connection = value; }),
       abort: vi.fn(async () => true), destroy: vi.fn(async () => undefined), resetContext: vi.fn(),
       setWorkingDirectory: vi.fn(async () => undefined), getCurrentWorkingDirectory: () => home };

@@ -53,6 +53,27 @@ describe('ThreadExecutorPool', () => {
     else process.env.HOME = previousHome;
   });
 
+  it('retires only the exact cold settings object and never transfers preview data', async () => {
+    const id = manager.getDefaultThread().id;
+    const executor = pool.getExecutor(id);
+    Object.assign(executor, { canPreviewSettings: vi.fn(() => true), deleteThreadData: vi.fn(async () => {}), waitForExit: vi.fn(async () => {}) });
+    await pool.retireColdSettingsExecutor(id, executor);
+    expect(executor.destroy).toHaveBeenCalledOnce();
+    expect(executor.deleteThreadData).not.toHaveBeenCalled();
+    expect(pool.getExistingExecutor(id)).toBeUndefined();
+  });
+
+  it.each(['replaced', 'live', 'unknown'] as const)('refuses %s cold settings retirement', async state => {
+    const id = manager.getDefaultThread().id;
+    const executor = pool.getExecutor(id);
+    if (state !== 'unknown') Object.assign(executor, { canPreviewSettings: () => state !== 'live' });
+    const replacement = makeMockExecutor();
+    if (state === 'replaced') (pool as any).executors.set(id, replacement);
+    await expect(pool.retireColdSettingsExecutor(id, executor)).rejects.toThrow('host changed');
+    expect(executor.destroy).not.toHaveBeenCalled();
+    expect(replacement.destroy).not.toHaveBeenCalled();
+  });
+
   it.each(['agy', 'codex', 'claude'] as const)('retains the shared incomplete-reset check for %s', async backend => {
     const thread = manager.getDefaultThread();
     await manager.updateThread(thread.id, { backend });

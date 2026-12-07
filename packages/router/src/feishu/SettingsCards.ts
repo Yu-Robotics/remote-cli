@@ -31,6 +31,8 @@ export interface SettingsTransport {
   available(deviceId: string, kind?: SettingsKind): boolean;
   speedAvailable?(deviceId: string): boolean;
   send(deviceId: string, message: object): Promise<boolean>;
+  captureOwnership?(openId: string, deviceId: string): () => boolean;
+  notifyFallback?(openId: string, elements: any[], header: Record<string, unknown>): Promise<string | null>;
   update(cardId: string, elements: any[], header?: Record<string, unknown>): Promise<void>;
 }
 
@@ -44,9 +46,14 @@ interface PendingRequest {
   requestId: string;
   label: string;
   message: SettingsActionMessage;
+  current?: () => boolean;
+  delivered?: Set<string>;
+  sending?: Set<string>;
   timedOut?: boolean;
   timer?: NodeJS.Timeout;
 }
+
+interface OutcomeDelivery { pending: PendingRequest; outcome: 'unknown' | 'applied' | 'rejected' }
 
 interface MenuState {
   id: string;
@@ -246,6 +253,7 @@ export function sanitizeSettingsMenu(input: unknown, allowSpeed = false): Settin
 }
 
 export class SettingsCards {
+  private destroyed = false;
   private readonly menus = new Map<string, MenuState>();
 
   constructor(private readonly transport: SettingsTransport) {}
@@ -344,7 +352,8 @@ export class SettingsCards {
     if (!action) throw new Error('That action is not available for this card.');
 
     const requestId = randomUUID();
-    const pending: PendingRequest = { requestId, label: action.label, message: action.message(requestId) };
+    const pending: PendingRequest = { requestId, label: action.label, message: action.message(requestId),
+      current: this.transport.captureOwnership?.(state.openId, state.deviceId), delivered: new Set(), sending: new Set() };
     state.pending = pending;
     await this.sendPending(state, pending);
     return action.toast;
@@ -359,7 +368,7 @@ export class SettingsCards {
       pending.timedOut = true;
       pending.timer = undefined;
       state.notice = 'No confirmation from the CLI — the change may or may not have been applied. Retry confirmation for the same request, or run the settings command again.';
-      this.touch(state);
+      this.touch(state, { pending, outcome: 'unknown' });
     }, REQUEST_TIMEOUT_MS);
     timer.unref?.();
     pending.timer = timer;
@@ -373,7 +382,7 @@ export class SettingsCards {
         pending.timedOut = true;
         pending.timer = undefined;
         state.notice = 'Could not contact the original CLI. The outcome is unknown; retry confirmation or open a new settings card.';
-        this.touch(state);
+        this.touch(state, { pending, outcome: 'unknown' });
       }
       throw new Error('Could not contact the original CLI. Reconnect it and retry.');
     }
@@ -385,6 +394,11 @@ export class SettingsCards {
     for (const state of this.menus.values()) {
       if (state.deviceId !== deviceId || state.pending?.requestId !== message.messageId) continue;
       if (message.openId !== state.openId || message.threadId !== state.menu.threadId || message.snapshotId !== state.menu.snapshotId) continue;
+      const pending = state.pending;
+      if (pending.current?.() === false || !await this.transport.ownsDevice(state.openId, deviceId)) return;
+      if (this.destroyed || state.pending !== pending || pending.current?.() === false
+        || ![...this.menus.values()].includes(state)) return;
+      const delivery = { pending, outcome: message.success ? 'applied' as const : 'rejected' as const };
       const operation = state.pending.message.operation;
       clearTimeout(state.pending.timer);
       state.pending = undefined;
@@ -397,7 +411,7 @@ export class SettingsCards {
           if (fresh.kind !== 'backend' || operation === 'follow_global') state.draftScope = 'thread';
           state.notice = bounded(message.notice, LIMITS.notice);
         } else {
-          this.setTerminal(state, bounded(message.notice, LIMITS.notice) ?? 'Applied.');
+          this.setTerminal(state, bounded(message.notice, LIMITS.notice) ?? 'Applied.', delivery);
           return;
         }
       } else {
@@ -412,13 +426,13 @@ export class SettingsCards {
           state.notice = error;
         } else if (message.invalidated) {
           // The CLI no longer honors this snapshot and offered no usable replacement.
-          this.setTerminal(state, `${error} ${RETIRED_SUFFIX}`);
+          this.setTerminal(state, `${error} ${RETIRED_SUFFIX}`, delivery);
           return;
         } else {
           state.notice = error;
         }
       }
-      this.touch(state);
+      this.touch(state, delivery);
       return;
     }
   }
@@ -428,6 +442,7 @@ export class SettingsCards {
   }
 
   destroy(): void {
+    this.destroyed = true;
     for (const state of this.menus.values()) if (state.pending?.timer) clearTimeout(state.pending.timer);
     this.menus.clear();
   }
@@ -579,17 +594,17 @@ export class SettingsCards {
     return remember(pages);
   }
 
-  private touch(state: MenuState): void {
+  private touch(state: MenuState, delivery?: OutcomeDelivery): void {
     state.revision += 1;
-    this.refresh(state);
+    this.refresh(state, delivery);
   }
 
-  private setTerminal(state: MenuState, text: string): void {
+  private setTerminal(state: MenuState, text: string, delivery?: OutcomeDelivery): void {
     if (state.pending?.timer) clearTimeout(state.pending.timer);
     state.pending = undefined;
     state.terminal = text;
     state.revision += 1;
-    this.refresh(state);
+    this.refresh(state, delivery);
   }
 
   private drop(state: MenuState): void {
@@ -597,13 +612,37 @@ export class SettingsCards {
     this.menus.delete(state.id);
   }
 
-  private refresh(state: MenuState): void {
+  private refresh(state: MenuState, delivery?: OutcomeDelivery): void {
     const elements = this.render(state);
     const header = this.header(state);
+    const revision = state.revision;
     state.chain = state.chain.then(async () => {
+      let updated = false;
       for (const cardId of state.cards) {
-        try { await this.transport.update(cardId, elements, header); } catch { /* The next interaction or delivery re-renders. */ }
+        if (delivery && (this.destroyed || this.menus.get(state.id) !== state || state.revision !== revision
+          || delivery.pending.current?.() === false)) return;
+        try { await this.transport.update(cardId, elements, header); updated = true; }
+        catch { /* Fallback below requires all updates to fail for an eligible outcome. */ }
       }
+      if (!delivery || !state.cards.size) return;
+      const { pending, outcome } = delivery;
+      if (updated) { pending.delivered?.add(outcome); return; }
+      const current = () => this.menus.get(state.id) === state && state.revision === revision
+        && pending.current?.() === true && !this.destroyed;
+      if (!current() || !this.transport.notifyFallback || pending.message.operation === 'view'
+        || pending.delivered?.has(outcome) || pending.sending?.has(outcome)) return;
+      pending.sending?.add(outcome);
+      console.warn('[SettingsCards] card-updates-failed', { outcome });
+      try {
+        if (!(await this.transport.ownsDevice(state.openId, state.deviceId)) || !current()) return;
+        const text = outcome === 'unknown' ? 'Settings confirmation is pending. The outcome is unknown. Reopen settings to check.'
+          : outcome === 'applied' ? 'The CLI confirmed the settings request. Reopen settings to inspect the saved preference.'
+          : 'The CLI could not confirm the settings request. Reopen settings before continuing.';
+        const receipt = await this.transport.notifyFallback(state.openId,
+          [{ tag: 'markdown', content: text }], { title: { tag: 'plain_text', content: 'Settings confirmation' }, template: 'blue' });
+        if (receipt) pending.delivered?.add(outcome);
+      } catch { /* An attempted notification is not a delivery receipt. */ }
+      finally { pending.sending?.delete(outcome); }
     }).catch(() => undefined);
   }
 

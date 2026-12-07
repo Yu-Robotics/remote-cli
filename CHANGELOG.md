@@ -13,6 +13,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 - Corrected deployment, protocol, security, backend-switching, and release instructions; marked superseded plans and test reports as historical.
 
+## [1.6.323] - 2026-12-07
+
+### Fixed
+- Bootstrap settings and discovery without obsolete remote-cli startup model, effort or Pi provider overrides. Preserve ordinary execution inheritance and context-clear preferences.
+- Restore exact saved-session ACP/Pi settings controls without new-session fallback, preserving approval policy and native history. Keep AGY deferred confirmation and worker-history guards.
+- Confirm native final effort during model switches; preserve compatible overrides or atomically remove a superseded override with the model preference and an explicit notice. Keep Claude/Codex compatibility behavior.
+- Allow ACP effort-default reset when native accepts a value omitted from selectable options, while requiring correlated confirmation and live lifecycle identity.
+- Restore bounded native preview release and captured, anchored local metadata cleanup on previously supported paths. Retain uncertain resources and existing backend-specific limitations.
+- Keep conditional preference persistence, exact cold-host retirement, bounded never-settling preview outcomes, and receipt-based settings notification fallback.
+
 ## [1.6.322] - 2026-12-06
 
 ### Fixed

@@ -24,7 +24,7 @@ const config: ExecutorConfig = { type: 'codex', codex: { model: 'global-codex' }
 function fixture(overrides: Partial<IExecutor> = {}) {
   const executor = {
     destroy: vi.fn(async () => {}), waitForExit: vi.fn(async () => {}), deleteThreadData: vi.fn(async () => {}),
-    execute: vi.fn(), setModel: vi.fn(), clearModel: vi.fn(), setEffort: vi.fn(),
+    execute: vi.fn(), setModel: vi.fn(async () => ({ success: true })), clearModel: vi.fn(), setEffort: vi.fn(),
     getExecutionMetadata: vi.fn(() => ({ model: 'model-b', modelSource: 'reported', reasoningEffort: 'high', effortSource: 'reported' })),
     listModels: vi.fn(async () => [
       { id: 'model-a', displayName: 'Model A', isDefault: true },
@@ -42,6 +42,44 @@ beforeEach(() => { policies.codex.clear(); policies.claude.clear(); policies.rea
 afterEach(() => { vi.useRealTimers(); });
 
 describe('isolated native settings catalogs', () => {
+  it.each(['success', 'unsupported', 'release-hangs'] as const)('releases settled native metadata and exact local files: %s', async mode => {
+    vi.useFakeTimers();
+    const events: string[] = [];
+    const remove = vi.fn(async () => { events.push('remove'); });
+    const f = fixture({ prepareMetadataCleanup: vi.fn(() => remove),
+      releaseMetadataSession: vi.fn(async () => { events.push('release');
+        if (mode === 'unsupported') throw new Error('Unsupported');
+        if (mode === 'release-hangs') await new Promise(() => {});
+      }), destroy: vi.fn(async () => { events.push('destroy'); }),
+      waitForExit: vi.fn(async () => { events.push('exit'); }) });
+    const request = f.reader.read(config, thread, 'codex', 'opencode', 'model');
+    await vi.advanceTimersByTimeAsync(2_001); await request;
+    expect(events).toEqual(['release', 'destroy', 'exit', 'remove']);
+    expect(remove).toHaveBeenCalledOnce(); expect(f.executor.deleteThreadData).not.toHaveBeenCalled();
+  });
+
+  it.each([true, false])('allows exact late cleanup only with confirmed exit=%s', async exited => {
+    vi.useFakeTimers(); let settle!: (value: any[]) => void;
+    const remove = vi.fn(async () => {}), release = vi.fn(async () => {});
+    const f = fixture({ prepareMetadataCleanup: () => remove, releaseMetadataSession: release,
+      listModels: () => new Promise(resolve => { settle = resolve; }),
+      waitForExit: async () => { if (!exited) throw new Error('Unconfirmed exit'); } });
+    const request = f.reader.read(config, thread, 'codex', 'opencode', 'model');
+    const failed = expect(request).rejects.toThrow();
+    await vi.advanceTimersByTimeAsync(10_001); await failed;
+    expect(remove).not.toHaveBeenCalled(); expect(release).not.toHaveBeenCalled();
+    settle([]); await vi.advanceTimersByTimeAsync(0);
+    expect(remove).toHaveBeenCalledTimes(exited ? 1 : 0);
+  });
+
+  it('bounds local cleanup without reviving an expired operation', async () => {
+    vi.useFakeTimers(); const f = fixture({ prepareMetadataCleanup: () => async () => new Promise<void>(() => {}) });
+    const request = f.reader.read(config, thread, 'codex', 'codex', 'model');
+    const failed = expect(request).rejects.toThrow('Metadata cleanup did not finish');
+    await vi.advanceTimersByTimeAsync(10_001); await failed;
+    expect(f.executor.destroy).toHaveBeenCalledOnce();
+  });
+
   it('uses the original AGY catalog for main-thread previews and the account catalog for worker preferences', async () => {
     const f = fixture();
     await f.reader.read(config, thread, 'agy', 'agy', 'model');
@@ -71,10 +109,10 @@ describe('isolated native settings catalogs', () => {
     expect(call[3]).not.toBe(thread.id);
     expect(call[4]).toBe('configured-codex');
     expect(call[5]).toBe('high');
-    expect(call[6]).toEqual({ lifecycleHooks: false, delegationWorker: true });
+    expect(call[6]).toEqual({ lifecycleHooks: false, delegationWorker: true, controlBootstrap: 'native-default' });
     expect(policies.reads.mock.calls.every(([, id]) => id === thread.id)).toBe(true);
-    expect(menu).toMatchObject({ effectiveValue: 'model-b', effectiveSource: 'native', defaultValue: 'model-a', supportsReset: true });
-    expect(f.executor.deleteThreadData).toHaveBeenCalledWith(call[3]);
+    expect(menu).toMatchObject({ effectiveValue: 'configured-codex', effectiveSource: 'configured', defaultValue: 'model-a', supportsReset: true });
+    expect(f.executor.deleteThreadData).not.toHaveBeenCalled();
     expect(f.executor.execute).not.toHaveBeenCalled();
   });
 
@@ -95,7 +133,7 @@ describe('isolated native settings catalogs', () => {
     expect(configuredBackendModel(effective, 'agy')).toBeUndefined();
   });
 
-  it('uses distinct synthetic identities for concurrent previews and destroys before deleting their own data', async () => {
+  it('uses distinct synthetic identities for concurrent previews and joins shutdown while retaining resources without anchored deletion proof', async () => {
     const f = fixture();
     const events: string[] = [];
     vi.mocked(f.executor.destroy).mockImplementation(async () => { events.push('destroy'); });
@@ -105,7 +143,7 @@ describe('isolated native settings catalogs', () => {
     await f.reader.read(config, thread, 'codex', 'codex', 'model');
     const ids = f.factory.mock.calls.map(call => (call as any[])[3]);
     expect(new Set(ids).size).toBe(2);
-    expect(events).toEqual(['destroy', 'exit', 'delete', 'destroy', 'exit', 'delete']);
+    expect(events).toEqual(['destroy', 'exit', 'destroy', 'exit']);
   });
 
   it('distinguishes configured preferences from native current/default metadata and never assumes first is current', async () => {
@@ -129,11 +167,11 @@ describe('isolated native settings catalogs', () => {
     expect((await fallback.reader.read(config, thread, 'codex', 'codex', 'model')).supportsReset).toBe(true);
   });
 
-  it.each(['pi', 'opencode', 'kimi', 'zcode', 'dsh'] as const)('labels %s session effort metadata as native and preserves reset support', async backend => {
+  it.each(['pi', 'opencode', 'kimi', 'zcode', 'dsh'] as const)('does not label the %s preview default as the original thread effort', async backend => {
     const f = fixture();
     expect(await f.reader.read(config, thread, 'codex', backend, 'effort')).toMatchObject({
-      choices: [{ value: 'high', label: 'High' }], effectiveValue: 'high', defaultValue: 'medium',
-      effectiveSource: 'native', supportsReset: true,
+      choices: [{ value: 'high', label: 'High' }], effectiveValue: undefined, defaultValue: 'medium',
+      effectiveSource: 'unknown', supportsReset: true,
     });
   });
 
@@ -142,13 +180,13 @@ describe('isolated native settings catalogs', () => {
     expect((await f.reader.read(config, thread, 'codex', 'codex', 'effort')).effectiveSource).toBe('configured');
     vi.mocked(f.executor.listEfforts!).mockResolvedValue({ choices: [], supportsReset: false, unavailableReason: 'Not exposed' });
     expect(await f.reader.read(config, thread, 'codex', 'claude', 'effort')).toMatchObject({
-      effectiveValue: undefined, effectiveSource: 'unknown', supportsReset: false, unavailableReason: 'Not exposed',
+      effectiveValue: 'medium', effectiveSource: 'configured', supportsReset: false, unavailableReason: 'Not exposed',
     });
   });
 
   it('does not relabel a configured model match as a native observation', async () => {
     const f = fixture({ getExecutionMetadata: () => ({ modelSource: 'configured', effortSource: 'unknown' }) });
-    expect((await f.reader.read(config, thread, 'codex', 'agy', 'model')).effectiveSource).toBe('configured');
+    expect((await f.reader.read(config, thread, 'codex', 'agy', 'model')).effectiveSource).toBe('unknown');
   });
 
   it.each(['listModels', 'listEfforts'] as const)('treats absent %s as unavailable rather than prompting the agent', async method => {
@@ -156,27 +194,59 @@ describe('isolated native settings catalogs', () => {
     await expect(f.reader.read(config, thread, 'codex', 'codex', method === 'listModels' ? 'model' : 'effort')).rejects.toThrow('does not expose');
     expect(f.executor.execute).not.toHaveBeenCalled();
     expect(f.executor.destroy).toHaveBeenCalledTimes(1);
-    expect(f.executor.deleteThreadData).toHaveBeenCalledTimes(1);
+    expect(f.executor.deleteThreadData).not.toHaveBeenCalled();
   });
 
   it('cleans up a settled catalog failure but retains data when native exit is uncertain', async () => {
     const f = fixture({ listModels: vi.fn(async () => { throw new Error('Catalog failed'); }) });
     await expect(f.reader.read(config, thread, 'codex', 'codex', 'model')).rejects.toThrow('Catalog failed');
-    expect(f.executor.deleteThreadData).toHaveBeenCalledTimes(1);
+    expect(f.executor.deleteThreadData).not.toHaveBeenCalled();
     vi.mocked(f.executor.waitForExit!).mockRejectedValueOnce(new Error('Exit not confirmed'));
     await expect(f.reader.read(config, thread, 'codex', 'codex', 'model')).rejects.toThrow('Exit not confirmed');
-    expect(f.executor.deleteThreadData).toHaveBeenCalledTimes(1);
+    expect(f.executor.deleteThreadData).not.toHaveBeenCalled();
   });
 
   it('bounds a hanging metadata RPC and retains unresolved preview data rather than deleting it', async () => {
     vi.useFakeTimers();
-    const f = fixture({ listModels: vi.fn(() => new Promise(() => {})) });
+    let reject!: (error: Error) => void;
+    const f = fixture({ listModels: vi.fn(() => new Promise((_resolve, fail) => { reject = fail; })) });
     const opening = f.reader.read(config, thread, 'codex', 'codex', 'model');
     const failure = expect(opening).rejects.toThrow('timed out');
     await vi.advanceTimersByTimeAsync(10_001);
+    expect(f.executor.destroy).toHaveBeenCalledTimes(1);
+    reject(new Error('Stopped'));
     await failure;
     expect(f.executor.destroy).toHaveBeenCalledTimes(1);
     expect(f.executor.waitForExit).toHaveBeenCalledTimes(1);
+    expect(f.executor.deleteThreadData).not.toHaveBeenCalled();
+  });
+
+  it.each(['confirmed', 'destroy-hangs', 'exit-hangs'] as const)('bounds a never-settling request with %s shutdown', async shutdown => {
+    vi.useFakeTimers();
+    const pending = () => new Promise<never>(() => {});
+    const f = fixture({ listModels: vi.fn(pending),
+      ...(shutdown === 'destroy-hangs' ? { destroy: vi.fn(pending) } : {}),
+      ...(shutdown === 'exit-hangs' ? { waitForExit: vi.fn(pending) } : {}) });
+    const result = f.reader.read(config, thread, 'codex', 'codex', 'model');
+    const failure = expect(result).rejects.toThrow(shutdown === 'confirmed' ? 'timed out' : 'Preview data was retained');
+    await vi.advanceTimersByTimeAsync(20_001); await failure;
+    expect(f.executor.destroy).toHaveBeenCalledOnce();
+    expect(f.executor.deleteThreadData).not.toHaveBeenCalled();
+  });
+
+  it('does not turn a late successful preview into a result or reuse its identity', async () => {
+    vi.useFakeTimers();
+    let resolve!: (models: any[]) => void;
+    const f = fixture({ listModels: vi.fn(() => new Promise(done => { resolve = done; })) });
+    const delivered = vi.fn();
+    const request = f.reader.read(config, thread, 'codex', 'codex', 'model').then(delivered);
+    const failure = expect(request).rejects.toThrow('timed out');
+    await vi.advanceTimersByTimeAsync(10_001); await failure;
+    resolve([]); await vi.advanceTimersByTimeAsync(0);
+    expect(delivered).not.toHaveBeenCalled();
+    f.executor.listModels.mockResolvedValue([]);
+    await f.reader.read(config, thread, 'codex', 'codex', 'model');
+    expect(f.factory.mock.calls[0][3]).not.toBe(f.factory.mock.calls[1][3]);
     expect(f.executor.deleteThreadData).not.toHaveBeenCalled();
   });
 
@@ -196,14 +266,14 @@ describe('isolated native settings catalogs', () => {
     expect(f.executor.deleteThreadData).not.toHaveBeenCalled();
   });
 
-  it('releases a native metadata session before destroy and removes only confirmed own pointers', async () => {
+  it('retains native sessions and files without anchored creation/deletion proof', async () => {
     const order: string[] = [];
     const f = fixture({ releaseMetadataSession: vi.fn(async () => { order.push('release'); }),
       destroy: vi.fn(async () => { order.push('destroy'); }), waitForExit: vi.fn(async () => { order.push('exit'); }),
       deleteThreadData: vi.fn(async () => { order.push('remove'); }) });
     await f.reader.read(config, thread, 'codex', 'opencode', 'model');
-    expect(order).toEqual(['release', 'destroy', 'exit', 'remove']);
-    expect(f.executor.deleteThreadData).toHaveBeenCalledTimes(1);
+    expect(order).toEqual(['destroy', 'exit']);
+    expect(f.executor.deleteThreadData).not.toHaveBeenCalled();
   });
 
   it('bounds native deletion before shutdown even if the backend never answers it', async () => {
@@ -213,20 +283,25 @@ describe('isolated native settings catalogs', () => {
     await vi.advanceTimersByTimeAsync(2_001);
     await opening;
     expect(f.executor.destroy).toHaveBeenCalledTimes(1);
-    expect(f.executor.deleteThreadData).toHaveBeenCalledTimes(1);
+    expect(f.executor.deleteThreadData).not.toHaveBeenCalled();
   });
 
-  it('defers own-pointer cleanup after timeout until both RPC settlement and exit are confirmed', async () => {
+  it('returns after confirmed retirement and observes late rejection without deleting preview data', async () => {
     vi.useFakeTimers();
     let reject!: (error: Error) => void;
     const f = fixture({ listModels: vi.fn(() => new Promise((_resolve, fail) => { reject = fail; })) });
     const opening = f.reader.read(config, thread, 'codex', 'codex', 'model');
     const failure = expect(opening).rejects.toThrow('timed out');
     await vi.advanceTimersByTimeAsync(10_001);
+    let returned = false;
+    void opening.catch(() => { returned = true; });
     await failure;
+    await vi.advanceTimersByTimeAsync(0);
+    expect(returned).toBe(true);
     expect(f.executor.deleteThreadData).not.toHaveBeenCalled();
     reject(new Error('Transport stopped'));
+    await failure;
     await vi.advanceTimersByTimeAsync(0);
-    expect(f.executor.deleteThreadData).toHaveBeenCalledTimes(1);
+    expect(f.executor.deleteThreadData).not.toHaveBeenCalled();
   });
 });

@@ -1,3 +1,4 @@
+import { applySettingsSelection } from '../../src/settings/SettingsSelection';
 import { beforeEach, afterEach, describe, it, expect, vi } from 'vitest';
 import fs from 'fs';
 import os from 'os';
@@ -24,6 +25,7 @@ vi.mock('../../src/executor/agy/AgyAcpRuntime', () => ({ AgyAcpRuntime: class {
   constructor(public options: any) { fixture.runtimes.push(this); }
   async start() {
     if (this.sessionId) return;
+    if (this.options.model === 'retired-fixture-model') throw new Error('Synthetic unknown startup model');
     if (fixture.startup) throw new Error('Synthetic ACP startup refusal');
     this.options.recoverStoredRecords?.();
     this.running = true;
@@ -41,6 +43,7 @@ vi.mock('../../src/executor/agy/AgyAcpRuntime', () => ({ AgyAcpRuntime: class {
   async waitForManagedProcessGroupExit() { if (!this.closed) throw new Error('Synthetic group still live'); }
   async abort() { return this.busy; }
   async changeSettings(change: any) { await this.start(); this.changes.push(change); }
+  confirmedSettingsEffort() { if (!this.running) throw new Error('Synthetic native host exited'); return 'low'; }
   isWaitingInput() { return false; }
   sendInput() { return false; }
   respondToApproval() { return false; }
@@ -63,6 +66,35 @@ async function disposeFixture() {
 describe('AGY ACP-only executor policies', () => {
   beforeEach(prepareFixture);
   afterEach(disposeFixture);
+  it('uses native-default settings startup while ordinary tasks still reject their saved obsolete model', async () => {
+    await executor.destroy();
+    executor = createExecutor(new DirectoryGuard([fixture.home]), { type: 'agy', agy: { model: 'retired-fixture-model' } },
+      cwd, 'synthetic-preview', 'retired-fixture-model', 'high', { controlBootstrap: 'native-default', delegationWorker: true }) as AgyExecutor;
+    vi.spyOn(executor, 'listModels').mockResolvedValue([{ id: 'new-model', displayName: 'New model' }]);
+    expect(await applySettingsSelection(executor, 'agy', 'model', 'new-model', Object.freeze({ effort: 'high' }), true,
+      () => executor.setModel('new-model'))).toMatchObject({ success: true, clearedEffort: true });
+    expect(last().options.model).toBeUndefined(); expect(last().options.effort).toBeUndefined();
+    expect(last().changes).toEqual([{ model: 'new-model' }]);
+    expect(last().prompts).toEqual([]);
+    await executor.destroy();
+    executor = make({ model: 'retired-fixture-model' });
+    await expect(executor.execute('not submitted')).rejects.toThrow('unknown startup model');
+    expect(last().prompts).toEqual([]);
+  });
+
+  it('preserves the live native pointer and blocks execution after partial settings confirmation fails', async () => {
+    await executor.setModel('previous');
+    const before = fs.readFileSync(pointer());
+    vi.spyOn(executor, 'listModels').mockResolvedValue([{ id: 'new', displayName: 'New' }]);
+    const runtime = last();
+    runtime.confirmedSettingsEffort = () => { throw new Error('Synthetic unconfirmed effort'); };
+    const result = await applySettingsSelection(executor, 'agy', 'model', 'new', { effort: 'high' }, false, () => executor.setModel('new'));
+    expect(result.success).toBe(false); expect(result.error).toContain('partially');
+    expect(fs.readFileSync(pointer())).toEqual(before); expect(runtime.closed).toBe(false);
+    await expect(executor.execute('blocked')).rejects.toThrow('settings are unconfirmed');
+    expect(runtime.prompts).toEqual([]);
+  });
+
   it('never starts a legacy process on ACP startup failure', async () => {
     fixture.startup = true;
     await expect(executor.execute('task')).rejects.toThrow('startup'); expect(spawn).not.toHaveBeenCalled();

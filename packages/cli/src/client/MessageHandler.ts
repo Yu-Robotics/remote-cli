@@ -1,3 +1,4 @@
+import { applySettingsSelection } from '../settings/SettingsSelection';
 import { cleanupDetail, cleanupSummary } from '../scheduling/ScheduleCleanup';
 import { verifySchedulePurge } from '../scheduling/SchedulePurgeVerification';
 import { ReviewedNativeCleanup, type NativeCleanupReview, type NativeCleanupSession } from '../scheduling/ReviewedNativeCleanup';
@@ -497,12 +498,13 @@ export class MessageHandler {
       }
       case 'settings_action':
         if (this.settingsCardsSupported) {
+          const epoch = this.imageConnectionEpoch;
           const request = message as unknown as SettingsActionMessage;
           const directory = typeof request.snapshotId === 'string' && request.snapshotId.startsWith('directory-');
           if (directory && !this.directoryCardsSupported) return;
           const result = directory ? await this.directoryBrowser.action(request)
             : await this.settingsService.action(request, this.delegationCardsSupported);
-          this.wsClient.send(result);
+          if (!this.isDestroyed && this.settingsCardsSupported && epoch === this.imageConnectionEpoch) this.wsClient.send(result);
         }
         return;
 
@@ -1911,7 +1913,7 @@ You can also use natural language commands to control Claude Code CLI.`,
         const lines = [`Current reasoning effort: ${thread?.efforts?.[key] ?? 'auto'}`];
         if ('listModels' in executor && typeof executor.listModels === 'function') {
           try {
-            const models = await executor.listModels();
+            const models = await this.settingsModels(threadId, executor);
             const activeModel = models.find((entry) => entry.isCurrent)
               ?? models.find((entry) => entry.id === configuredModel)
               ?? models.find((entry) => entry.isDefault);
@@ -2380,6 +2382,18 @@ You can also use natural language commands to control Claude Code CLI.`,
    * - zcode: official app-server session settings expose enabled models
    * - pi: RPC `get_available_models` returns the configured Pi catalog
    */
+  private async settingsModels(threadId: string, executor: IExecutor) {
+    if (executor.isProcessRunning?.() === true) return executor.listModels!();
+    const thread = this.threadManager.getThread(threadId);
+    if (!thread) throw new Error('This thread no longer exists.');
+    const backend = this.threadPool.getBackendKey(threadId);
+    return this.settingsCatalogReader.withExecutor(this.executorConfiguration(), thread, backend, backend, async preview => {
+      if (!preview.listModels) throw new Error('This backend does not expose a structured model catalog.');
+      // A preview's native default is not the selected conversation's effective model.
+      return (await preview.listModels()).map(model => ({ ...model, isCurrent: false }));
+    });
+  }
+
   private async handleModelList(messageId: string, threadId: string): Promise<void> {
     const key = this.threadPool.getBackendKey(threadId);
     const thread = this.threadManager.getThread(threadId);
@@ -2395,7 +2409,7 @@ You can also use natural language commands to control Claude Code CLI.`,
     {
       if ('listModels' in executor && typeof executor.listModels === 'function') {
         try {
-          const models = await executor.listModels();
+          const models = await this.settingsModels(threadId, executor);
           if (models.length > 0) {
             lines.push('', 'Available models:');
             for (const model of models) {
@@ -4667,14 +4681,38 @@ You can also use natural language commands to control Claude Code CLI.`,
     if (value !== undefined && (!value || value.length > 512 || /[\x00-\x1f\x7f]/.test(value))) return { success: false, error: 'Invalid settings value.' };
     const config = this.executorConfiguration();
     const coordinator = this.threadPool.getBackendKey(threadId);
-    const persistModel = async () => {
-      const current = this.threadManager.getThread(threadId);
-      if (!current) throw new Error('The thread was deleted during the settings operation.');
-      const models = { ...current.models };
-      if (value === undefined) delete models[backend]; else models[backend] = value;
-      await this.threadManager.updateThread(threadId, { models: Object.keys(models).length ? models : undefined,
-        ...(backend === 'claude' ? { model: value } : {}) });
+    const captured = structuredClone(thread);
+    const configuration = JSON.stringify(config);
+    const deadline = Date.now() + 30_000;
+    let admitted = false;
+    let liveMutation = false;
+    let clearModelEffort = false;
+    let finished = false;
+    let offlineReset: ReturnType<NonNullable<IExecutor['prepareOfflineEffortReset']>> | undefined;
+    const main = backend === coordinator ? this.threadPool.getExecutor(threadId) : undefined;
+    const cold = main?.canPreviewSettings?.() === true;
+    const nativeSession = main?.getSessionId?.();
+    const saved = Object.freeze({ model: thread.models?.[backend] ?? configuredBackendModel(config, backend),
+      effort: thread.efforts?.[backend], speed: thread.speeds?.[backend], provider: backend === 'pi' ? config.pi?.provider : undefined });
+    const guard = (fresh: Readonly<typeof thread>) => {
+      if (finished || this.isDestroyed || Date.now() > deadline
+        || JSON.stringify(this.executorConfiguration()) !== configuration
+        || this.threadPool.getBackendKey(threadId) !== coordinator
+        || fresh.createdAt !== captured.createdAt || fresh.workingDirectory !== captured.workingDirectory
+        || fresh.backend !== captured.backend || fresh.sessionId !== captured.sessionId
+        || (fresh.delegationWorkspaceGeneration ?? 0) !== (captured.delegationWorkspaceGeneration ?? 0)
+        || backend === 'claude' && fresh.model !== captured.model
+        || fresh.models?.[backend] !== captured.models?.[backend]
+        || fresh.efforts?.[backend] !== captured.efforts?.[backend] || fresh.speeds?.[backend] !== captured.speeds?.[backend]
+        || main && (this.threadPool.getExistingExecutor(threadId) !== main || main.getSessionId?.() !== nativeSession || cold && main.canPreviewSettings?.() !== true)) {
+        throw new Error('Settings changed or expired before preference persistence.');
+      }
+      offlineReset?.assertCurrent();
+      main?.assertSettingsControlCurrent?.();
+      admitted = true;
     };
+    const persist = () => this.threadManager.updatePreference(threadId, backend, kind, value, guard, clearModelEffort);
+    const persistModel = async () => { await persist(); };
     const apply = async (executor: IExecutor): Promise<ExecuteResult> => {
       if (kind === 'speed') {
         if (!this.modelSpeedSettingsSupported || !executor.setSpeed) return { success: false, error: 'Native speed settings are unavailable.' };
@@ -4700,28 +4738,50 @@ You can also use natural language commands to control Claude Code CLI.`,
         const deferred = await executor.configureAgyRecoveryModel?.(value ?? configuredBackendModel(config, backend), persistModel);
         if (deferred) return deferred;
       }
-      const result = backend === coordinator ? await apply(this.threadPool.getExecutor(threadId))
-        : await this.settingsCatalogReader.withExecutor(config, thread, coordinator, backend, apply, value === undefined && kind === 'model');
-      if (!result.success) return result;
-      // Persistence uses the latest thread object so unrelated backend choices survive.
-      const current = this.threadManager.getThread(threadId);
-      if (!current) throw new Error('The thread was deleted during the settings operation.');
-      if (kind === 'model') {
-        await persistModel();
-      } else if (kind === 'effort') {
-        const efforts = { ...current.efforts };
-        if (value === undefined) delete efforts[backend]; else efforts[backend] = value;
-        await this.threadManager.updateThread(threadId, { efforts: Object.keys(efforts).length ? efforts : undefined });
-      } else {
-        const speeds = { ...current.speeds };
-        // Null records an explicit return to native configuration, so resumed
-        // worker lanes also clear any previously sticky tier. Unset old threads
-        // retain their original RPC shapes without additional settings reads.
-        speeds[backend] = value ?? null;
-        await this.threadManager.updateThread(threadId, { speeds: Object.keys(speeds).length ? speeds : undefined });
+      const effortReset = kind === 'effort' && (value === undefined || value === 'auto');
+      if (effortReset && main && backend !== 'codex' && backend !== 'claude' && main.isProcessRunning?.() === false) {
+        if (!main.prepareOfflineEffortReset) return { success: false, error: 'Offline effort reset cannot verify the settings owner.' };
+        offlineReset = main.prepareOfflineEffortReset();
+        await persist();
+        if (this.threadPool.getExistingExecutor(threadId) !== main) throw new Error('Settings host changed during preference persistence.');
+        offlineReset.apply();
+        return { success: true, output: 'Effort override cleared; the saved conversation and other preferences were preserved.' };
       }
-      return result;
-    } finally { this.settingsService.invalidate(threadId); }
+      const selectAndPersist = async (bootstrapSavedModel = false): Promise<ExecuteResult> => {
+        // Only proven fresh mains bypass native startup; offline saved hosts retain their guards.
+        const preview = backend !== coordinator || cold;
+        const result = effortReset && preview ? { success: true, output: 'Effort override cleared; other preferences were preserved.' }
+          : preview ? await this.settingsCatalogReader.withExecutor(config, thread, coordinator, backend,
+            executor => applySettingsSelection(executor, backend, kind,
+              kind === 'model' ? value ?? configuredBackendModel(config, backend) : value, saved, true, () => apply(executor)),
+            value === undefined && kind === 'model', backend === 'claude' || backend === 'codex' ? 'inherit' : 'native-default')
+          : await applySettingsSelection(main!, backend, kind,
+            kind === 'model' ? value ?? configuredBackendModel(config, backend) : value, saved, false,
+            () => { liveMutation = true; return apply(main!); }, bootstrapSavedModel);
+        if (!result.success) return result;
+        clearModelEffort = result.clearedEffort === true;
+        await persist();
+        if (cold) await this.threadPool.retireColdSettingsExecutor(threadId, main!);
+        return result;
+      };
+      if (main && !cold && backend !== 'codex' && backend !== 'claude' && main.isProcessRunning?.() !== true) {
+        if (main.isProcessRunning?.() !== false || !main.withSavedSettingsControl) {
+          return { success: false, error: 'The saved native settings owner cannot be confirmed.' };
+        }
+        return await main.withSavedSettingsControl(() => selectAndPersist(true));
+      }
+      return await selectAndPersist();
+    } catch (error) {
+      // A live native change and disk replacement are not a transaction. Preserve history,
+      // and prevent use of a potentially divergent host instead of fabricating rollback.
+      if ((liveMutation || admitted) && main && this.threadPool.getExistingExecutor(threadId) === main
+        && (offlineReset || !cold || main.canPreviewSettings?.() !== true)) main.fenceSettings?.();
+      return { success: false, error: admitted
+        ? 'Preference replacement was admitted; its durable outcome or host retirement is uncertain. Reopen settings before continuing.'
+        : liveMutation ? 'Native settings may have partially changed. Execution is blocked; use explicit context recovery. No preference was saved.'
+        : error instanceof Error ? error.message : 'Settings could not be confirmed or saved.' };
+    } finally { finished = true; this.settingsService.invalidate(threadId); }
+
   }
 
   private async applyBackendSetting(threadId: string, backend: SettingsBackend, scope: SettingsScope,

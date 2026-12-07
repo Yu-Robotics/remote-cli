@@ -88,6 +88,7 @@ describe('OpenCodeExecutor', () => {
       threadId: 'settings-meta-fixture', delegationWorker: true,
       sessionBaseDir: path.join(home, '.remote-cli', 'opencode-sessions'), clientFactory: () => transport });
     try {
+      preview.prepareMetadataCleanup('settings-meta-fixture');
       await preview.listModels();
       await preview.releaseMetadataSession();
       expect(transport.deleteSession).toHaveBeenCalledWith('ses-new');

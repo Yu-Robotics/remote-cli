@@ -1,3 +1,4 @@
+import { captureSettingsSelection, hasNoSettingsSelection } from '../settings/SettingsBootstrap';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
@@ -313,6 +314,7 @@ export class PiExecutor implements IExecutor {
   }
 
   async execute(prompt: string, options: ExecuteOptions = {}): Promise<ExecuteResult> {
+    if (this.settingsBlocked) throw new Error('Native settings are unconfirmed. Execution is blocked; use explicit context recovery.');
     if (this.destroyed) throw new Error('Executor has been destroyed');
     if (this.isBusy()) {
       return { success: false, error: 'Pi thread is already running a command' };
@@ -491,6 +493,7 @@ export class PiExecutor implements IExecutor {
     }
     this.forgetSession();
     this.replaceClient();
+    this.settingsBlocked = false;
   }
 
   async abort(): Promise<boolean> {
@@ -675,14 +678,17 @@ export class PiExecutor implements IExecutor {
 
   async setModel(model: string): Promise<ExecuteResult> {
     const trimmed = model.trim();
-    if (!trimmed) return { success: false, error: 'Model name is required' };
+    if (!trimmed) return { success: false, settingsMutation: 'none', error: 'Model name is required' };
+    const original = this.client.isRunning() ? this.client : undefined;
     try {
       await this.ensureClient();
       const resolved = await this.resolveModel(trimmed);
       if (!resolved) {
-        return { success: false, error: `Unknown Pi model: ${trimmed}` };
+        return { success: false,
+          ...(original === this.client && this.client.isRunning() ? { settingsMutation: 'none' as const } : {}),
+          error: `Unknown Pi model: ${trimmed}` };
       }
-      const response = await this.client.request({
+      const response = await this.requestSettings({
         type: 'set_model',
         provider: resolved.provider,
         modelId: resolved.modelId,
@@ -701,7 +707,10 @@ export class PiExecutor implements IExecutor {
   }
 
   async clearModel(): Promise<void> {
-    await this.recycleClient();
+    // Saved controls already launched this exact history without an override.
+    // Recycling here would invalidate that selection and invite ordinary startup.
+    if (this.settingsControl) this.assertSettingsControlCurrent();
+    else await this.recycleClient();
     this.model = undefined;
     this.reportedModel = undefined;
     this.reportedEffort = undefined;
@@ -710,14 +719,14 @@ export class PiExecutor implements IExecutor {
 
   async listModels(): Promise<ExecutorModelInfo[]> {
     await this.ensureClient();
-    const response = await this.client.request({ type: 'get_available_models' });
+    const response = await this.requestSettings({ type: 'get_available_models' });
     if (!response.success) {
       throw new Error(response.error || 'Failed to list Pi models');
     }
     const currentModelId = this.reportedModel ?? this.model;
     let currentModelThinkingLevels: string[] | undefined;
     try {
-      const levelsResponse = await this.client.request({ type: 'get_available_thinking_levels' });
+      const levelsResponse = await this.requestSettings({ type: 'get_available_thinking_levels' });
       if (levelsResponse.success && Array.isArray(levelsResponse.data?.levels)) {
         currentModelThinkingLevels = levelsResponse.data.levels.map(String);
       }
@@ -751,7 +760,7 @@ export class PiExecutor implements IExecutor {
   async listEfforts(): Promise<ExecutorEffortInfo> {
     await this.ensureClient();
     try {
-      const response = await this.client.request({ type: 'get_available_thinking_levels' });
+      const response = await this.requestSettings({ type: 'get_available_thinking_levels' });
       if (!response.success || !Array.isArray(response.data?.levels) || response.data.levels.length === 0) {
         return {
           choices: [],
@@ -776,6 +785,7 @@ export class PiExecutor implements IExecutor {
   }
 
   async setEffort(effort: string): Promise<ExecuteResult> {
+    const original = this.client.isRunning() ? this.client : undefined;
     const trimmed = effort.trim().toLowerCase();
     if (trimmed === 'auto') {
       try { await this.recycleClient(); } catch (error) { return { success: false, error: this.friendlyError(error) }; }
@@ -786,15 +796,15 @@ export class PiExecutor implements IExecutor {
     }
     if (!isPiThinkingLevel(trimmed)) {
       return {
-        success: false,
+        success: false, settingsMutation: 'none',
         error: `Unsupported Pi thinking level: ${effort}. Use auto, ${PI_THINKING_LEVELS.join(', ')}.`,
       };
     }
     try {
       await this.ensureClient();
       const available = await this.listEfforts();
-      if (!available.choices.some(choice => choice.value === trimmed)) return { success: false, error: 'This thinking level is not supported by the selected Pi model.' };
-      const response = await this.client.request({ type: 'set_thinking_level', level: trimmed });
+      if (!available.choices.some(choice => choice.value === trimmed)) return { success: false, ...(original === this.client ? { settingsMutation: 'none' as const } : {}), error: 'This thinking level is not supported by the selected Pi model.' };
+      const response = await this.requestSettings({ type: 'set_thinking_level', level: trimmed });
       if (!response.success) {
         return { success: false, error: response.error || `Failed to set thinking level: ${trimmed}` };
       }
@@ -807,6 +817,131 @@ export class PiExecutor implements IExecutor {
     }
   }
 
+  async verifySettingsSelection(model: string | undefined, effort: string | undefined, provider?: string): Promise<void> {
+    await this.ensureClient();
+    const response = await this.requestSettings({ type: 'get_state' });
+    const nativeModel = response.data?.model;
+    if (!response.success || !nativeModel || provider && !model?.includes('/') && nativeModel.provider !== provider
+      || model !== undefined && formatPiModelRef(nativeModel) !== this.model
+      || this.settingsControl && (response.data?.sessionId !== this.sessionId
+        || typeof response.data?.sessionFile !== 'string' || !this.sessionFile
+        || !sameFilePath(response.data.sessionFile, this.sessionFile) || response.data.isStreaming === true)
+      || effort !== undefined && response.data?.thinkingLevel !== effort) {
+      throw new Error('Pi native model/effort confirmation is unavailable or mismatched.');
+    }
+  }
+  private settingsControl?: () => void;
+  private settingsRequest?: PiTransport['request'];
+  private async requestSettings(command: Record<string, unknown>): Promise<PiRpcResponse> {
+    this.assertSettingsControlCurrent();
+    const current = this.settingsControl;
+    const response = await (this.settingsRequest ? this.settingsRequest(command) : this.client.request(command));
+    // A reply from a process retired/replaced during the RPC is not confirmation.
+    current?.();
+    return response;
+  }
+  assertSettingsControlCurrent(): void { this.settingsControl?.(); }
+
+  async withSavedSettingsControl<T>(run: () => Promise<T>): Promise<T> {
+    if (this.settingsControl) throw new Error('A settings control already owns this session.');
+    this.prepareOfflineEffortReset().assertCurrent();
+    const client = this.client, id = this.sessionId, file = this.sessionFile, adopted = this.adopted;
+    if (!id || !file) throw new Error('Saved settings require an existing native history file.');
+    const pointer = captureSettingsSelection(this.sessionFilePath);
+    const history = await historyIdentity(file, 'file');
+    const header = JSON.parse((readBoundedHead(file) ?? '').split('\n', 1)[0]);
+    if (header.type !== 'session' || header.id !== id || !path.isAbsolute(header.cwd ?? '')) throw new Error('Saved native history identity is unconfirmed.');
+    const saved = JSON.parse(fs.readFileSync(this.sessionFilePath, 'utf8'));
+    if (saved.id !== id || saved.sessionFile !== file || (saved.adopted === true) !== adopted) throw new Error('Saved settings selection changed.');
+    let processIdentity: object | undefined;
+    const current = () => {
+      pointer();
+      const stat = fs.lstatSync(file, { bigint: true });
+      if (fs.realpathSync(file) !== file || !stat.isFile() || stat.nlink !== 1n
+        || String(stat.dev) !== history.dev || String(stat.ino) !== history.ino
+        || this.destroyed || this.settingsBlocked || this.client !== client || this.sessionId !== id
+        || this.sessionFile !== file || this.adopted !== adopted || !client.isRunning()
+        || !processIdentity || client.runningProcessIdentity?.() !== processIdentity) {
+        throw new Error('Saved settings selection or transport changed.');
+      }
+    };
+    if (!client.updateLaunch || !client.bindRunningProcess) throw new Error('Native transport cannot pin saved-session controls.');
+    client.updateLaunch({ ...this.buildLaunch(), sessionFile: file, sessionId: id,
+      model: undefined, thinking: undefined, provider: undefined });
+    try {
+      await client.start();
+      processIdentity = client.runningProcessIdentity?.();
+      current();
+      const request = client.bindRunningProcess?.();
+      if (!request) throw new Error('Native transport cannot pin saved-session controls.');
+      const mismatch = await this.checkAdoptedIdentity({ sessionId: id, sessionFile: file }, request);
+      if (mismatch) throw new Error(mismatch);
+      current();
+    } catch (error) {
+      try { await client.stop(); await client.waitForExit?.(); } catch { this.fenceSettings(); }
+      throw error;
+    }
+    this.settingsControl = current;
+    this.settingsRequest = client.bindRunningProcess!();
+    try {
+      current();
+      const result = await run();
+      if (result && typeof result === 'object' && 'success' in result && result.success === false) {
+        await client.stop(); await client.waitForExit?.();
+      }
+      return result;
+    } catch (error) {
+      try { await client.stop(); await client.waitForExit?.(); } catch { this.fenceSettings(); }
+      throw error;
+    } finally { this.settingsControl = undefined; this.settingsRequest = undefined; }
+  }
+
+  async reconcileModelEffort(model: string | undefined, savedEffort: string): Promise<{ cleared: boolean; effort: string }> {
+    await this.ensureClient();
+    const request = this.client.bindRunningProcess?.();
+    if (!request) throw new Error('Native transport cannot pin settings verification.');
+    const response = await (this.settingsRequest ?? request)({ type: 'get_state' });
+    this.assertSettingsControlCurrent();
+    const nativeModel = response.data?.model, effort = response.data?.thinkingLevel;
+    if (!response.success || !nativeModel || model !== undefined && formatPiModelRef(nativeModel) !== this.model || typeof effort !== 'string') {
+      throw new Error('Native model effort is unconfirmed.');
+    }
+    const levels = await (this.settingsRequest ?? request)({ type: 'get_available_thinking_levels' });
+    this.assertSettingsControlCurrent();
+    if (!levels.success || !Array.isArray(levels.data?.levels) || !levels.data.levels.includes(effort)) {
+      throw new Error('Native model effort is not confirmed as valid.');
+    }
+    await this.verifySettingsSelection(model, effort);
+    const cleared = effort !== savedEffort;
+    this.effort = cleared ? undefined : savedEffort;
+    this.client.updateLaunch?.({ thinking: this.effort });
+    return { cleared, effort };
+  }
+  prepareOfflineEffortReset() {
+    const client = this.client, session = this.sessionId;
+    const effort = this.effort;
+    const selection = captureSettingsSelection(this.sessionFilePath);
+    const assertCurrent = () => {
+      if (this.client !== client || this.sessionId !== session || this.client.isRunning()
+        || this.destroyed || this.settingsBlocked || this.isBusy() || this.retiredClients.size
+        || this.pendingUi || this.delegationWorker || this.effort !== effort
+        || client.isOfflineSettingsIdle?.() !== true) {
+        throw new Error('Offline effort reset requires the same idle, confirmed settings owner.');
+      }
+      selection();
+    };
+    assertCurrent();
+    return { assertCurrent, apply: () => { assertCurrent(); this.effort = undefined; this.reportedEffort = undefined; this.client.updateLaunch?.({ thinking: undefined }); } };
+  }
+  private settingsBlocked = false;
+  fenceSettings(): void { this.settingsBlocked = true; }
+  canPreviewSettings(): boolean {
+    return !this.settingsBlocked && !this.destroyed && !this.isBusy() && !this.client.isRunning() && !this.sessionId && !this.sessionFile
+      && this.client.isOfflineSettingsIdle?.() === true
+      && !this.adopted && !this.retiredClients.size && !this.nativeSessionMutation
+      && !this.nativeSessionCleanup && hasNoSettingsSelection(this.sessionFilePath);
+  }
+
   isProcessRunning(): boolean {
     return this.client.isRunning();
   }
@@ -816,7 +951,7 @@ export class PiExecutor implements IExecutor {
   }
 
   checkHostScheduleSession(id: string): void {
-    if (!id || id !== this.sessionId || !this.isForegroundSession() || this.destroyed
+    if (this.settingsBlocked || !id || id !== this.sessionId || !this.isForegroundSession() || this.destroyed
       || this.nativeSessionMutation || this.preparingTurn?.cancelled || !this.sessionFile || !path.isAbsolute(this.sessionFile)) {
       throw new Error('The original Pi scheduled conversation is unavailable.');
     }
@@ -953,6 +1088,8 @@ export class PiExecutor implements IExecutor {
   }
 
   private async ensureClient(): Promise<string | null> {
+    this.assertSettingsControlCurrent();
+    if (this.settingsBlocked) throw new Error('Native settings are unconfirmed. Execution is blocked; use explicit context recovery.');
     if (this.destroyed) throw new Error('Executor has been destroyed');
     if (this.adopted && (!this.sessionFile || !fs.existsSync(this.sessionFile))) throw new Error(MISSING_ADOPTED_ERROR);
     assertWorkingDirectoryExists(this.currentWorkingDirectory);

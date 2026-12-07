@@ -1,3 +1,4 @@
+import { applySettingsSelection } from '../../src/settings/SettingsSelection';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { promises as fs } from 'fs';
 import os from 'os';
@@ -11,7 +12,16 @@ import type { AcpEventCallbacks, AcpTransport } from '../../src/executor/acp/Acp
 import type { AcpContentBlock, AcpSessionResult } from '../../src/executor/acp/AcpTypes';
 import { withKimiModes } from './kimiAcpFixture';
 
+const isolation = vi.hoisted(() => ({ home: '' }));
+vi.mock('os', async load => {
+  const actual = await load<typeof import('os')>();
+  const homedir = () => isolation.home;
+  return { ...actual, homedir, default: { ...actual, homedir } };
+});
+
 class FakeTransport implements AcpTransport {
+  lifecycle: object | undefined = {};
+  sessionLifecycle = () => this.lifecycle;
   initialize = vi.fn().mockResolvedValue({});
   newSession = vi.fn(async (): Promise<AcpSessionResult> => ({ sessionId: 'output-session', configOptions: [] }));
   loadSession = vi.fn(async (): Promise<AcpSessionResult> => ({ configOptions: [] }));
@@ -44,6 +54,8 @@ describe.each([
 
   beforeEach(async () => {
     directory = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'remote-cli-acp-output-')));
+    isolation.home = directory;
+    vi.stubEnv('HOME', directory); vi.stubEnv('USERPROFILE', directory);
     vi.spyOn(os, 'homedir').mockReturnValue(directory);
     transport = new FakeTransport();
     callbacks = {};
@@ -52,8 +64,145 @@ describe.each([
 
   afterEach(async () => {
     await executor.destroy();
-    vi.restoreAllMocks();
+    vi.restoreAllMocks(); vi.unstubAllEnvs();
     await fs.rm(directory, { recursive: true, force: true });
+  });
+
+  it('confirms native-default controls and fences mismatched live confirmation without erasing history', async () => {
+    const selected: Record<string, string> = { mode: 'default', model: 'native-default', thinking: 'high', effort: 'high', thought: 'high', reasoning_effort: 'high' };
+    const options = () => Object.entries(selected).map(([id, currentValue]) => ({ id, name: id, type: 'select' as const,
+      currentValue, options: [{ value: id === 'mode' ? 'default' : id === 'model' ? 'candidate' : 'high', name: 'Available' }] }));
+    transport.newSession.mockImplementation(async () => ({ sessionId: 'control-session', configOptions: options() }));
+    transport.setConfigOption.mockImplementation(async (_id: string, key: string, value: string) => {
+      if (value === 'obsolete') throw new Error('Synthetic rejected old model');
+      selected[key] = value; return { configOptions: options() };
+    });
+    // Kimi may use a shared catalog from another test; install this exact test's catalog.
+    if (_backend === 'Kimi') {
+      await executor.destroy();
+      executor = new KimiExecutor(new DirectoryGuard([directory]), { initialWorkingDirectory: directory,
+        threadId: 'control-fixture', sessionBaseDir: path.join(directory, 'sessions'), autoApprove: false,
+        clientFactory: next => { callbacks = next; return transport; }, modelCatalogQuery: async () => [{ id: 'candidate', displayName: 'Candidate' }] });
+      (executor as any).discoveredCatalog = [{ id: 'candidate', displayName: 'Candidate' }];
+    }
+    const result = await applySettingsSelection(executor, _backend === 'OpenCode' ? 'opencode' : _backend.toLowerCase() as any,
+      'model', 'candidate', {}, true, () => executor.setModel('candidate'));
+    expect(result.success).toBe(true);
+    expect(transport.setConfigOption.mock.calls.some(([, , value]) => value === 'obsolete')).toBe(false);
+    expect(transport.prompt).not.toHaveBeenCalled();
+    selected.model = 'unexpected';
+    callbacks.onConfigOptions?.(options());
+    await expect(executor.verifySettingsSelection('candidate', undefined)).rejects.toThrow('mismatched');
+    executor.fenceSettings();
+    expect(() => executor.checkHostScheduleSession(executor.getSessionId()!)).toThrow();
+    const pointer = (executor as any).sessionFilePath;
+    const before = await fs.readFile(pointer);
+    await expect(executor.execute('not submitted')).rejects.toThrow('settings are unconfirmed');
+    expect(await fs.readFile(pointer)).toEqual(before);
+  });
+
+  async function settingsHost() {
+    await executor.destroy();
+    const selected: Record<string, string> = { model: 'candidate', mode: 'default', thinking: 'high', effort: 'high', thought: 'high', reasoning_effort: 'high' };
+    const auto = _backend === 'Kimi' ? 'on' : _backend === 'OpenCode' ? 'default' : _backend === 'ZCode' ? 'max' : '';
+    const options = () => Object.entries(selected).map(([id, currentValue]) => ({ id, name: id, type: 'select' as const,
+      currentValue, options: (id === 'model' ? ['candidate'] : id === 'mode' ? ['default'] : ['high', auto]).map(value => ({ value, name: value })) }));
+    transport.newSession.mockImplementation(async () => ({ sessionId: 'control-session', configOptions: options() }));
+    transport.loadSession.mockImplementation(async () => ({ sessionId: 'control-session', configOptions: options() }));
+    transport.setConfigOption.mockImplementation(async (_id: string, key: string, value: string) => {
+      selected[key] = value; return { configOptions: options() };
+    });
+    executor = new Executor(new DirectoryGuard([directory]), { initialWorkingDirectory: directory,
+      threadId: 'settings-control', sessionBaseDir: path.join(directory, 'sessions'), autoApprove: false,
+      clientFactory: next => { callbacks = next; return transport; },
+      ...(_backend === 'Kimi' ? { modelCatalogQuery: async () => [{ id: 'candidate', displayName: 'Candidate' }] } : {}) });
+    return { selected, options };
+  }
+
+  it.each(['exit', 'replacement', 'lifecycle', 'missing-reply', 'mismatch'] as const)('rejects %s after the final settings mutation', async defect => {
+    const { selected, options } = await settingsHost();
+    expect((await executor.setEffort('high')).success).toBe(true);
+    const raw = executor as any, original = raw.client;
+    if (defect === 'exit') transport.lifecycle = undefined;
+    if (defect === 'replacement') raw.client = new FakeTransport();
+    if (defect === 'lifecycle') transport.lifecycle = {};
+    if (defect === 'missing-reply') {
+      transport.setConfigOption.mockImplementation(async (_id: string, key: string) => key === 'mode' ? { configOptions: options() } : {});
+      await executor.setEffort('high');
+    }
+    if (defect === 'mismatch') { selected.model = 'unexpected'; callbacks.onConfigOptions?.(options()); }
+    await expect(executor.verifySettingsSelection('candidate', 'high')).rejects.toThrow('unavailable or mismatched');
+    raw.client = original;
+  });
+
+  it.each(['pending-reply', 'before-approval', 'after-approval'] as const)(
+    'does not adopt an unrelated lifecycle change during %s', async boundary => {
+      await settingsHost();
+      await executor.setEffort('high');
+      if (boundary === 'pending-reply') {
+        const mutate = transport.setConfigOption.getMockImplementation()!;
+        transport.setConfigOption.mockImplementation(async (id: string, key: string, value: string) => {
+          transport.lifecycle = {};
+          const response = await mutate(id, key, value);
+          // Simulate cancellation/replacement while the correlated reply is pending.
+          transport.lifecycle = {};
+          return response;
+        });
+      } else {
+        const raw = executor as any;
+        const approval = raw.applyApprovalMode.bind(executor);
+        vi.spyOn(raw, 'applyApprovalMode').mockImplementation(async (...args) => {
+          if (boundary === 'before-approval') transport.lifecycle = {};
+          await approval(...args);
+          if (boundary === 'after-approval') transport.lifecycle = {};
+        });
+      }
+      await executor.setEffort('high');
+      await expect(executor.verifySettingsSelection('candidate', 'high')).rejects.toThrow('unavailable or mismatched');
+    });
+
+  it('requires an advertised and confirmed auto/default effort value', async () => {
+    const { options } = await settingsHost();
+    await executor.setEffort('high');
+    const mutate = transport.setConfigOption.getMockImplementation()!;
+    transport.setConfigOption.mockImplementation(async (_id: string, key: string, value: string) => key === 'mode'
+      ? mutate(_id, key, value) : { configOptions: options() });
+    await executor.setEffort('auto');
+    await expect(executor.verifySettingsSelection('candidate', undefined, undefined, true)).rejects.toThrow();
+    transport.setConfigOption.mockImplementation(mutate);
+    await executor.setEffort('auto');
+    await expect(executor.verifySettingsSelection('candidate', undefined, undefined, true)).resolves.toBeUndefined();
+  });
+
+  if (_backend === 'Kimi') it('confirms a controlled reload on the exact saved Kimi session', async () => {
+    await settingsHost(); await executor.setEffort('high'); await executor.listModels();
+    const before = await fs.readFile((executor as any).sessionFilePath);
+    const allocations = transport.newSession.mock.calls.length;
+    expect((await executor.setModel('candidate')).success).toBe(true);
+    expect(transport.loadSession).toHaveBeenCalledWith('control-session', directory);
+    expect(transport.newSession).toHaveBeenCalledTimes(allocations);
+    await expect(executor.verifySettingsSelection('candidate', 'high')).resolves.toBeUndefined();
+    expect(await fs.readFile((executor as any).sessionFilePath)).toEqual(before);
+  });
+
+  it('confirms native auto even when the selectable list omits the default', async () => {
+    const { options } = await settingsHost(); await executor.setEffort('high');
+    callbacks.onConfigOptions?.(options().map(option => option.id === 'model' || option.id === 'mode'
+      ? option : { ...option, options: [{ value: 'high', name: 'High' }] }));
+    transport.setConfigOption.mockClear();
+    expect(await executor.setEffort('auto')).toMatchObject({ success: true });
+    expect(transport.setConfigOption).toHaveBeenCalled();
+    await expect(executor.verifySettingsSelection('candidate', undefined, undefined, true)).resolves.toBeUndefined();
+  });
+
+  it('keeps a healthy host usable after a known no-RPC effort refusal', async () => {
+    await settingsHost(); await executor.setEffort('high'); transport.setConfigOption.mockClear();
+    const result = await applySettingsSelection(executor, _backend.toLowerCase() as any, 'effort', 'invalid', {}, false,
+      () => executor.setEffort('invalid'));
+    expect(result).toMatchObject({ success: false, settingsMutation: 'none' });
+    expect(transport.setConfigOption).not.toHaveBeenCalled();
+    expect((executor as any).settingsBlocked).toBe(false);
+    expect((await executor.setEffort('high')).success).toBe(true);
   });
 
   it('resolves delegated prompts after resume, missing-session fallback and reset', async () => {

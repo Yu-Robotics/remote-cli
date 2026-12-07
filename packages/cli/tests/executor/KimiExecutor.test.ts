@@ -10,6 +10,13 @@ import type { AcpEventCallbacks, AcpTransport } from '../../src/executor/acp/Acp
 import type { AcpConfigOption, AcpContentBlock, AcpSessionResult } from '../../src/executor/acp/AcpTypes';
 import { kimiModeOption } from './kimiAcpFixture';
 
+const isolation = vi.hoisted(() => ({ home: '' }));
+vi.mock('os', async load => {
+  const actual = await load<typeof import('os')>();
+  const homedir = () => isolation.home;
+  return { ...actual, homedir, default: { ...actual, homedir } };
+});
+
 const originalHome = process.env.HOME;
 
 const configOptions: AcpConfigOption[] = [
@@ -25,6 +32,8 @@ const configOptions: AcpConfigOption[] = [
 ];
 
 class FakeKimiTransport implements AcpTransport {
+  private lifecycle = {};
+  sessionLifecycle = () => this.lifecycle;
   initialize = vi.fn().mockResolvedValue({ protocolVersion: 1 });
   newSession = vi.fn(async (): Promise<AcpSessionResult> => ({ sessionId: 'session-kimi', configOptions }));
   loadSession = vi.fn(async (): Promise<AcpSessionResult> => ({ configOptions }));
@@ -48,6 +57,8 @@ describe('KimiExecutor', () => {
 
   beforeEach(async () => {
     home = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'kimi-executor-test-')));
+    isolation.home = home;
+    vi.stubEnv('HOME', home); vi.stubEnv('USERPROFILE', home);
     vi.spyOn(os, 'homedir').mockReturnValue(home);
     project = path.join(home, 'project');
     await fs.mkdir(project);
@@ -72,7 +83,7 @@ describe('KimiExecutor', () => {
 
   afterEach(async () => {
     await executor.destroy();
-    vi.restoreAllMocks();
+    vi.restoreAllMocks(); vi.unstubAllEnvs();
     await fs.rm(home, { recursive: true, force: true });
     if (originalHome === undefined) delete process.env.HOME;
     else process.env.HOME = originalHome;
@@ -279,10 +290,18 @@ describe('KimiExecutor', () => {
     expect(transport.setConfigOption).toHaveBeenCalledWith('session-kimi', 'thinking', 'high');
   });
 
-  it('maps auto effort to Kimi automatic thinking selection', async () => {
+  it('maps advertised auto effort to Kimi automatic thinking selection', async () => {
+    const state = structuredClone(configOptions);
+    (state.find(option => option.id === 'thinking')!.options as any[]).push({ value: 'on', name: 'Automatic' });
+    transport.newSession.mockImplementation(async () => ({ sessionId: 'session-kimi', configOptions: state }));
+    transport.setConfigOption.mockImplementation(async (_sessionId, id, value) => {
+      state.find(option => option.id === id)!.currentValue = value;
+      return { configOptions: state };
+    });
     await executor.listModels();
     await expect(executor.setEffort('auto')).resolves.toMatchObject({ success: true });
     expect(transport.setConfigOption).toHaveBeenCalledWith('session-kimi', 'thinking', 'on');
+    await expect(executor.verifySettingsSelection(undefined, undefined, undefined, true)).resolves.toBeUndefined();
   });
 
   it('queries Kimi account usage independently from the ACP conversation', async () => {

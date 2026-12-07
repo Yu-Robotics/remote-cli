@@ -53,6 +53,10 @@ export interface ExecuteOptions {
 }
 
 export interface ExecuteResult {
+  /** Explicit backend proof that a refused settings request admitted no native mutation. */
+  settingsMutation?: 'none';
+  /** Confirmed native model selection superseded the old effort override. */
+  clearedEffort?: boolean;
   /** The pinned AGY turn returned a verified native failure terminal. */
   confirmedHostScheduleFailure?: true;
   /** Preference saved without starting a detached AGY conversation. */
@@ -211,6 +215,19 @@ export interface IExecutor {
   compactWhenFull?(onStream?: (chunk: string) => void): Promise<ExecuteResult>;
   /** Switch the active model for this executor. */
   configureAgyRecoveryModel?(model: string | undefined, persist: () => Promise<void>): Promise<ExecuteResult | undefined>;
+  /** Explicit proof for a sessionless settings preview; absence of this method is refusal. */
+  canPreviewSettings?(): boolean;
+  /** A local-only effort reset lease; revalidate before disk admission and memory update. */
+  prepareOfflineEffortReset?(): { assertCurrent(): void; apply(): void };
+  withSavedSettingsControl?<T>(run: () => Promise<T>): Promise<T>;
+  assertSettingsControlCurrent?(): void;
+  reconcileModelEffort?(model: string | undefined, savedEffort: string): Promise<{ cleared: boolean; effort: string }>;
+  prepareMetadataCleanup?(identity: string): () => Promise<void>;
+  cachedSettingsModels?(): readonly ExecutorModelInfo[] | undefined;
+  /** Confirm the final control selection without submitting a prompt. */
+  verifySettingsSelection?(model: string | undefined, effort: string | undefined, provider?: string, resetEffort?: boolean): Promise<void>;
+  /** Refuse further execution after an unconfirmed partial control/persistence outcome. */
+  fenceSettings?(): void;
   setModel?(model: string, onStream?: (chunk: string) => void): Promise<ExecuteResult>;
   /** Clear a model override so the backend default is used. */
   clearModel?(): Promise<void> | void;

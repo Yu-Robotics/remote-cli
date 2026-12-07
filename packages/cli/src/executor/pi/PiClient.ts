@@ -53,8 +53,15 @@ export class PiClient implements PiTransport {
     this.options = { ...this.options, ...partial };
   }
 
+  runningProcessIdentity(): object | undefined { return this.proc ?? undefined; }
+
   isRunning(): boolean {
     return this.proc !== null;
+  }
+
+  isOfflineSettingsIdle(): boolean {
+    return !this.proc && !this.startPromise && !this.stopPromise
+      && !this.unconfirmedStopProc && this.pending.size === 0;
   }
 
   onEvent(handler: (event: Record<string, any>) => void): () => void {

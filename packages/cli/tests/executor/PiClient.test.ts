@@ -297,17 +297,25 @@ describe('PiClient process lifecycle', () => {
     vi.mocked(spawn).mockReturnValue(proc as any);
 
     const client = new PiClient({ command: 'pi', killEscalationMs: 200 });
+    expect(client.runningProcessIdentity()).toBeUndefined();
     await client.start();
+    expect(client.runningProcessIdentity()).toBe(proc);
+    const request = client.bindRunningProcess();
     let stopped = false;
     const stopping = client.stop().then(() => { stopped = true; });
     await Promise.resolve();
     expect(proc.kill).toHaveBeenCalled();
     expect(stopped).toBe(false);
+    expect(client.runningProcessIdentity()).toBeUndefined();
+    expect(client.isOfflineSettingsIdle()).toBe(false); // Missing transport is not exit proof.
+    await expect(request({ type: 'get_state' })).rejects.toThrow('exited');
+    expect(spawn).toHaveBeenCalledOnce();
     proc.exitCode = 0;
     proc.emit('exit', 0, null);
     proc.emit('close', 0, null);
     await stopping;
     expect(client.isRunning()).toBe(false);
+    expect(client.isOfflineSettingsIdle()).toBe(true);
   });
 
   it('rejects an unconfirmed stop when the process never exits', async () => {
@@ -354,12 +362,17 @@ describe('PiClient process lifecycle', () => {
     });
     vi.mocked(spawn).mockReturnValue(proc as any);
     const client = new PiClient({ command: 'pi', killEscalationMs: 10 });
+    expect(client.isOfflineSettingsIdle()).toBe(true);
     await client.start();
+    expect(client.isOfflineSettingsIdle()).toBe(false);
     await expect(client.stop()).rejects.toThrow('exit could not be confirmed');
     await expect(client.waitForExit()).rejects.toThrow('exit could not be confirmed');
+    expect(client.isRunning()).toBe(false);
+    expect(client.isOfflineSettingsIdle()).toBe(false);
     proc.exitCode = 0;
     proc.emit('exit', 0, null);
     await expect(client.waitForExit()).resolves.toBeUndefined();
+    expect(client.isOfflineSettingsIdle()).toBe(true);
   });
 
   it('keeps a session reset blocked until the previous Pi process actually exits', async () => {

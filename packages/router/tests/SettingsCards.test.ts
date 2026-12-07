@@ -104,6 +104,63 @@ describe('SettingsCards', () => {
     return prepared!;
   }
 
+  it.each(['epoch', 'route'] as const)('rejects a definitive result after %s ownership changes during validation', async reason => {
+    let current = true; transport.captureOwnership = () => () => current;
+    transport.notifyFallback = vi.fn(async () => 'receipt');
+    const prepared = present(modelMenu());
+    await cards.click('owner', 'card-1', clickPayload(prepared.elements, 'apply', 'sonnet'));
+    await flush(); transport.update.mockClear();
+    const request = transport.send.mock.calls.at(-1)[1];
+    transport.ownsDevice.mockImplementationOnce(async () => { current = false; return reason === 'epoch'; });
+    await cards.resolve('device', { ...request, type: 'settings_result', success: true });
+    await flush();
+    expect(transport.update).not.toHaveBeenCalled();
+    expect(transport.notifyFallback).not.toHaveBeenCalled();
+  });
+
+  it('delivers unknown and later definitive outcomes separately when all card updates fail', async () => {
+    transport.captureOwnership = () => () => true;
+    transport.notifyFallback = vi.fn(async () => 'receipt');
+    transport.update.mockRejectedValue(new Error('synthetic unavailable'));
+    const prepared = present(modelMenu());
+    await cards.click('owner', 'card-1', clickPayload(prepared.elements, 'apply', 'sonnet'));
+    await vi.advanceTimersByTimeAsync(20_001);
+    expect(transport.notifyFallback).toHaveBeenCalledTimes(1);
+    expect(JSON.stringify(transport.notifyFallback.mock.calls[0])).toContain('unknown');
+    const request = transport.send.mock.calls.at(-1)[1];
+    await cards.resolve('device', { ...request, type: 'settings_result', success: true }); await flush();
+    expect(transport.notifyFallback).toHaveBeenCalledTimes(2);
+    expect(JSON.stringify(transport.notifyFallback.mock.calls[1])).toContain('confirmed');
+  });
+
+  it.each(['null', 'throw', 'success'] as const)('records only receipted fallback delivery (%s)', async outcome => {
+    transport.captureOwnership = () => () => true;
+    transport.notifyFallback = vi.fn(async () => { if (outcome === 'throw') throw new Error('unavailable'); return outcome === 'null' ? null : 'receipt'; });
+    transport.update.mockRejectedValue(new Error('unavailable'));
+    const prepared = present(modelMenu());
+    await cards.click('owner', 'card-1', clickPayload(prepared.elements, 'apply', 'sonnet'));
+    await vi.advanceTimersByTimeAsync(20_001);
+    const state = [...(cards as any).menus.values()][0];
+    expect(state.pending.delivered.has('unknown')).toBe(outcome === 'success');
+    expect(state.pending.sending.size).toBe(0);
+    await cards.click('owner', 'card-1', { id: state.id, rev: state.revision, op: 'retry' });
+    await vi.advanceTimersByTimeAsync(20_001);
+    expect(transport.notifyFallback).toHaveBeenCalledTimes(outcome === 'success' ? 1 : 2);
+  });
+
+  it.each(['updated', 'stale', 'superseded'] as const)('suppresses fallback for %s outcomes', async reason => {
+    let current = true;
+    transport.captureOwnership = () => () => current;
+    transport.notifyFallback = vi.fn(async () => 'receipt');
+    if (reason !== 'updated') transport.update.mockRejectedValue(new Error('unavailable'));
+    const prepared = present(modelMenu());
+    await cards.click('owner', 'card-1', clickPayload(prepared.elements, 'apply', 'sonnet'));
+    if (reason === 'stale') current = false;
+    if (reason === 'superseded') present(modelMenu({ snapshotId: 'newer' }), 'new-card');
+    await vi.advanceTimersByTimeAsync(20_001);
+    expect(transport.notifyFallback).not.toHaveBeenCalled();
+  });
+
   it('labels the original device and makes all-thread scope device-local', async () => {
     transport.deviceLabel = (_owner: string, device: string) => `Source ${device}`;
     const prepared = present(backendMenu());
@@ -410,6 +467,7 @@ describe('SettingsCards', () => {
         expect(text).toContain('Open a new settings card.');
         await expect(cards.click('owner', 'card-1', { id: 'stale' })).rejects.toThrow();
         cards.destroy();
+        cards = new SettingsCards(transport);
       }
     });
 

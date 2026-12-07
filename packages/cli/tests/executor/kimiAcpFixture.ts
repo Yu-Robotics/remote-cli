@@ -16,6 +16,7 @@ export function withKimiModes(transport: AcpTransport): AcpTransport {
   };
   return {
     initialize: () => transport.initialize(),
+    ...(transport.sessionLifecycle ? { sessionLifecycle: () => transport.sessionLifecycle!() } : {}),
     newSession: async (...args) => session(await transport.newSession(...args)),
     loadSession: async (...args) => session(await transport.loadSession(...args)),
     setConfigOption: async (...args) => {

@@ -79,7 +79,7 @@ vi.mock('../../src/executor/acp/AcpClient', async importOriginal => ({ ...await 
   async initialize() { await native.initializeWait; return native.agentVersion ? { agentInfo: { name: 'Antigravity ACP Server', version: native.agentVersion } } : {}; }
   state() { return { sessionId: this.session, configOptions: [
     { id: 'model', category: 'model', type: 'select', currentValue: this.model },
-    { id: 'thought_level', category: 'thought_level', type: 'select', currentValue: this.thought },
+    { id: 'thought_level', category: 'thought_level', type: 'select', currentValue: this.thought, options: ['low', 'medium', 'high'].map(value => ({ value, name: value })) },
     { id: 'mode', category: 'mode', type: 'select', currentValue: this.mode },
   ] }; }
   async configure(configId: string, value: string) {
@@ -218,6 +218,58 @@ function initialRuntime(overrides: Partial<ConstructorParameters<typeof AgyAcpRu
     retainScheduleOwner: vi.fn(), mapTool: (name, input) => ({ name, input }), ...overrides });
   runtimes.add(runtime); return { runtime, pointer, saveSession, ownedSessionClosed };
 }
+
+describe('secondary AGY model settings parity', () => {
+  it.each(['accepted', 'rejected', 'effort-changed'] as const)('handles the thread-2 preference shape: %s', async outcome => {
+    const threads = await ThreadManager.initialize(home), thread = threads.getDefaultThread();
+    await threads.updateThread(thread.id, { workingDirectory: cwd, backend: 'codex',
+      models: { codex: 'keep-codex', agy: 'obsolete-thread-model' },
+      efforts: outcome === 'effort-changed' ? { agy: 'high' } : undefined });
+    const config = { type: 'codex' as const, agy: { model: 'obsolete-global-model' } };
+    const guard = new DirectoryGuard([cwd]), pool = new ThreadExecutorPool(threads, guard, config);
+    const send = vi.fn();
+    const cli = new MessageHandler({ send, onClose: () => {}, isConnected: () => true } as any, pool, threads, guard,
+      { get: (key: string) => key === 'executor' ? config : undefined, getConfigDir: () => home } as any);
+    vi.spyOn(cli as any, 'detectBackends').mockResolvedValue([{ id: 'codex', label: 'Codex', installed: true }, { id: 'agy', label: 'AGY', installed: true }]);
+    vi.spyOn((cli as any).delegation.registry, 'list').mockResolvedValue(['codex', 'agy'].map(backend => ({ backend, installed: true, worker: true, readOnly: false, version: '1.0.0' })));
+    vi.spyOn(AgyExecutor.prototype, 'listModels').mockResolvedValue([{ id: 'candidate', displayName: 'Candidate' }]);
+    const reader = (cli as any).settingsCatalogReader, read = reader.read.bind(reader);
+    vi.spyOn(reader, 'read').mockImplementation((...args: any[]) => args[3] === 'codex'
+      ? Promise.resolve({ choices: [], effectiveSource: 'unknown', supportsReset: false }) : read(...args));
+    const service = (cli as any).settingsService, open = service.open.bind(service);
+    let openingError: unknown;
+    vi.spyOn(service, 'open').mockImplementation(async (...args) => { try { return await open(...args); } catch (error) { openingError = error; throw error; } });
+    const retained = path.join(home, 'retained-worker-proof.json'); await fs.writeFile(retained, 'retained');
+    try {
+      await cli.handleMessage({ type: 'binding_confirm', data: { success: true, capabilities: { settingsCards: true } } } as any);
+      await cli.handleMessage({ type: 'command', messageId: randomUUID(), threadId: thread.id, openId: 'owner', content: '/model', timestamp: Date.now() } as any);
+      let menu = send.mock.calls.map(([frame]) => frame.settingsMenu).filter(Boolean).at(-1);
+      expect(openingError).toBeUndefined();
+      expect(send.mock.calls.at(-1)?.[0].error).toBeUndefined();
+      expect(menu.targetBackend).toBe('codex');
+      await cli.handleMessage({ type: 'settings_action', messageId: 'target', snapshotId: menu.snapshotId,
+        threadId: thread.id, openId: 'owner', operation: 'view', targetBackend: 'agy', timestamp: Date.now() } as any);
+      menu = send.mock.calls.map(([frame]) => frame.menu).filter(Boolean).at(-1);
+      expect(menu.targetBackend).toBe('agy');
+      native.settingFailure = outcome === 'rejected';
+      await cli.handleMessage({ type: 'settings_action', messageId: 'apply', snapshotId: menu.snapshotId,
+        threadId: thread.id, openId: 'owner', operation: 'apply', value: 'candidate', timestamp: Date.now() } as any);
+      const result = send.mock.calls.map(([frame]) => frame).filter(frame => frame.type === 'settings_result').at(-1);
+      expect(result.success).toBe(outcome !== 'rejected');
+      if (outcome === 'effort-changed') {
+        expect(result.notice).toContain('previous effort override was removed');
+        expect(result.notice).toContain('no manual reset');
+      }
+      expect(threads.getThread(thread.id)?.models).toEqual({ codex: 'keep-codex', agy: outcome === 'rejected' ? 'obsolete-thread-model' : 'candidate' });
+      expect(threads.getThread(thread.id)?.efforts?.agy).toBeUndefined();
+      expect(native.clients.flatMap(client => client.controls).every(([, value]) => !value.startsWith('obsolete'))).toBe(true);
+      expect(native.clients.flatMap(client => client.controls).some(([key]) => key === 'thought_level')).toBe(false);
+      expect(native.clients.flatMap(client => client.prompts)).toEqual([]);
+      expect(await fs.readFile(retained, 'utf8')).toBe('retained');
+      expect(threads.getThread(thread.id)?.backend).toBe('codex');
+    } finally { await cli.destroy(); await pool.destroyAll(); }
+  });
+});
 
 describe('AGY production fresh-session entry (synthetic native records)', () => {
   it.each([false, true].flatMap(worker =>

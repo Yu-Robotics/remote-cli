@@ -127,6 +127,7 @@ export class DshExecutor extends AcpExecutor {
           deleteSession: id => transport.deleteSession(id),
           sendCancel: id => transport.sendCancel(id),
           destroy: () => transport.destroy(),
+          ...(transport.sessionLifecycle ? { sessionLifecycle: () => transport.sessionLifecycle!() } : {}),
           ...(transport.waitForExit ? { waitForExit: () => transport.waitForExit!() } : {}),
           ...(transport.waitForManagedProcessGroupExit ? { waitForManagedProcessGroupExit: () => transport.waitForManagedProcessGroupExit!() } : {}),
           prompt: async (id, blocks, assertCurrent) => {

@@ -109,6 +109,18 @@ export class ThreadExecutorPool {
   /** Cleanup may inspect an existing executor without resuming a blocked binding. */
   getExistingExecutor(threadId: string): IExecutor | undefined { return this.executors.get(threadId); }
 
+  /** Retire only the exact, still sessionless object validated under settings admission. */
+  async retireColdSettingsExecutor(threadId: string, expected: IExecutor): Promise<void> {
+    this.threadManager.contextResets.assertReady(threadId);
+    if (this.executors.get(threadId) !== expected || this.isThreadBusy(threadId) || expected.canPreviewSettings?.() !== true) {
+      throw new Error('The settings host changed; the saved preference may require fresh confirmation.');
+    }
+    await expected.destroy();
+    await expected.waitForExit?.();
+    if (this.executors.get(threadId) !== expected) throw new Error('The settings host changed during retirement.');
+    this.executors.delete(threadId);
+  }
+
   async assertThreadDeletionAllowed(threadId: string): Promise<void> {
     this.threadManager.contextResets.assertReady(threadId);
     const executor = this.executors.get(threadId);

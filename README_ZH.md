@@ -8,6 +8,29 @@
 
 [English Documentation](README.md)
 
+## Model settings recovery
+
+Model discovery and settings controls can use native defaults without replaying obsolete
+remote-cli startup preferences. Ordinary commands, workers and timers keep their configured
+model; `/clear` preserves preferences. Saved offline ACP and Pi controls load the exact
+selected conversation, preserving history, approval policy and scheduling identity. A missing
+or mismatched session is an error; settings never allocate a replacement to evade recovery.
+AGY also retains its guarded deferred model-confirmation path.
+
+A model change confirms the native final model and effort. A compatible retained effort stays
+saved. If the native model selects another valid effort, the model and removal of the obsolete
+effort override are saved together, with an explicit notice; no separate effort-reset command
+is required. Claude and Codex retain their existing compatibility rules. `/effort auto` can
+also clear an idle saved offline effort without starting a model. Active work or uncertain
+ownership still blocks controls. Known non-mutating refusals preserve healthy hosts;
+unconfirmed partial changes block execution without deleting history or inventing rollback.
+
+Settled previews release supported native metadata sessions and remove only captured owned
+local metadata after confirmed exit. Existing backend cleanup limitations and uncertain
+resources remain retained; there is no history or shared-HOME sweep. Timeouts remain bounded,
+including when native promises do not settle. When every settings-card update fails, a current
+user request can receive a separate confirmation notice. A timeout is not proof of failure.
+
 ## 功能特性
 
 - 🌍 **远程控制**：通过手机随时随地控制本地开发环境

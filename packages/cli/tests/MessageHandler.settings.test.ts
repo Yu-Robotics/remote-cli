@@ -9,20 +9,32 @@ import { DirectoryGuard } from '../src/security/DirectoryGuard';
 import type { Thread } from '../src/thread/types';
 import type { SettingsActionMessage, SettingsBackend, SettingsMenu } from '../src/types/Settings';
 
+const isolation = vi.hoisted(() => ({ home: '' }));
+vi.mock('os', async load => {
+  const actual = await load<typeof import('os')>();
+  const homedir = () => isolation.home;
+  return { ...actual, homedir, default: { ...actual, homedir } };
+});
+
 const BACKENDS: SettingsBackend[] = ['claude', 'codex', 'opencode', 'kimi', 'zcode', 'pi', 'agy', 'dsh'];
 
 async function fixture(temporaryRoot = tmpdir()) {
   // Temporary roots may contain platform aliases; the browser requires canonical roots.
   const cwd = await realpath(await mkdtemp(path.join(temporaryRoot, 'settings-handler-')));
+  isolation.home = cwd;
+  vi.stubEnv('HOME', cwd); vi.stubEnv('USERPROFILE', cwd);
   vi.spyOn(os, 'homedir').mockReturnValue(cwd);
   const threads: Thread[] = ['thread-a', 'thread-b'].map(id => ({ id, name: id, workingDirectory: cwd, sessionId: null,
     createdAt: 0, lastActiveAt: 0, models: { codex: 'saved-codex', claude: 'saved-claude' }, efforts: { agy: 'low' } }));
   let config: any = { type: 'codex', claude: { model: 'global-claude' } };
-  let closed: (() => void) | undefined;
+  const closed: Array<() => void> = [];
   const busy = new Set<string>();
   const executor = {
     execute: vi.fn(async () => ({ success: true, output: 'Done' })),
     getCurrentWorkingDirectory: vi.fn(() => cwd), setWorkingDirectory: vi.fn(async () => {}),
+    canPreviewSettings: vi.fn(() => false), isProcessRunning: vi.fn(() => true),
+    verifySettingsSelection: vi.fn(async () => {}), fenceSettings: vi.fn(),
+    reconcileModelEffort: vi.fn(async (_model: string | undefined, effort: string) => ({ cleared: false, effort })),
     setModel: vi.fn(async () => ({ success: true })), clearModel: vi.fn(async () => {}),
     setEffort: vi.fn(async () => ({ success: true })), resetContext: vi.fn(async () => {}),
     abort: vi.fn(async () => true), destroy: vi.fn(async () => {}),
@@ -36,7 +48,18 @@ async function fixture(temporaryRoot = tmpdir()) {
     updateThread: vi.fn(async (id: string, fields: Partial<Thread>) => { const thread = threads.find(entry => entry.id === id)!; Object.assign(thread, fields); return thread; }),
     clearBackendOverrides: vi.fn(async () => { threads.forEach(thread => { delete thread.backend; }); }),
   };
+  Object.assign(manager, { updatePreference: vi.fn(async (id: string, backend: string, kind: string, value: string | undefined, guard: (thread: Thread) => void, clearModelEffort = false) => {
+    const fresh = manager.getThread(id)!; guard(fresh);
+    if (clearModelEffort) { fresh.efforts = { ...fresh.efforts }; delete fresh.efforts[backend as SettingsBackend]; }
+    const field = kind === 'model' ? 'models' : kind === 'effort' ? 'efforts' : 'speeds';
+    const values: any = { ...(fresh as any)[field] };
+    if (kind === 'speed') values[backend] = value ?? null;
+    else if (value === undefined || kind === 'effort' && value === 'auto') delete values[backend]; else values[backend] = value;
+    return manager.updateThread(id, { [field]: Object.keys(values).length ? values : undefined,
+      ...(backend === 'claude' && kind === 'model' ? { model: value } : {}) });
+  }) });
   const pool = {
+    retireColdSettingsExecutor: vi.fn(async () => {}),
     getExistingExecutor: vi.fn(() => executor), getExecutor: vi.fn(() => executor), getBackendKey: vi.fn((id: string) => threads.find(thread => thread.id === id)?.backend ?? (config.type === 'auto' ? 'claude' : config.type)),
     getSummaries: vi.fn(() => threads.map(thread => ({ id: thread.id, name: thread.name, status: busy.has(thread.id) ? 'running' : 'idle' }))),
     isThreadBusy: vi.fn((id: string) => busy.has(id)), setThreadBusy: vi.fn((id: string, value: boolean) => { value ? busy.add(id) : busy.delete(id); }),
@@ -51,7 +74,7 @@ async function fixture(temporaryRoot = tmpdir()) {
     }),
   };
   const ws = { send: vi.fn(), trackTask: vi.fn(), hasPendingTaskResults: vi.fn(() => false), isConnected: vi.fn(() => true),
-    onClose: vi.fn((callback: () => void) => { closed = callback; }) };
+    onClose: vi.fn((callback: () => void) => { closed.push(callback); }) };
   const configManager = { get: vi.fn((key: string) => key === 'executor' ? config : undefined),
     set: vi.fn(async (key: string, value: unknown) => { if (key === 'executor') config = value; }),
     getConfigDir: vi.fn(() => path.join(cwd, 'config')), getAll: vi.fn(() => ({ executor: config })), save: vi.fn(async () => {}) };
@@ -79,7 +102,7 @@ async function fixture(temporaryRoot = tmpdir()) {
     return results().at(-1);
   };
   return { handler, cwd, threads, busy, executor, preview, manager, pool, ws, reader, configManager, send, open, action, responses, results,
-    setConfig: (value: any) => { config = value; }, close: () => closed!() };
+    setConfig: (value: any) => { config = value; }, close: () => closed.forEach(callback => callback()) };
 }
 
 describe('settings cards command integration', () => {
@@ -95,7 +118,120 @@ describe('settings cards command integration', () => {
     })));
     await f.handler.handleMessage({ type: 'binding_confirm', data: { success: true, capabilities: { settingsCards: true, delegationCards: true } } } as any);
   });
-  afterEach(async () => { await f.handler.destroy(); await rm(f.cwd, { recursive: true, force: true }); vi.restoreAllMocks(); });
+  afterEach(async () => { await f.handler.destroy(); await rm(f.cwd, { recursive: true, force: true }); vi.restoreAllMocks(); vi.unstubAllEnvs(); });
+
+  it.each(['agy', 'opencode', 'kimi', 'zcode', 'dsh', 'pi', 'claude', 'codex'] as const)('uses an isolated preview for cold legacy %s model discovery', async backend => {
+    f.threads[0].backend = backend;
+    f.executor.isProcessRunning.mockReturnValue(false);
+    // Legacy text connections still need cold discovery recovery, without inference.
+    (f.handler as any).settingsCardsSupported = false;
+    f.executor.listModels.mockClear();
+    const list = vi.fn(async () => [{ id: 'preview-default', displayName: 'Default', isCurrent: true }]);
+    f.preview.listModels = list;
+    await f.send('/model');
+    expect(list).toHaveBeenCalledOnce();
+    expect(f.executor.listModels).not.toHaveBeenCalled();
+    expect(f.responses().at(-1).output).toContain('preview-default');
+    expect(f.responses().at(-1).output).not.toContain('preview-default ★');
+    expect(f.pool.retireColdSettingsExecutor).not.toHaveBeenCalled();
+  });
+
+  it('does not fence or evict a cold host that became live during preview', async () => {
+    f.threads[0].backend = 'agy'; f.executor.canPreviewSettings.mockReturnValue(true);
+    f.preview.setModel.mockImplementationOnce(async () => { f.executor.canPreviewSettings.mockReturnValue(false); return { success: true }; });
+    expect((await f.action(await f.open('model'))).success).toBe(false);
+    expect(f.executor.fenceSettings).not.toHaveBeenCalled();
+    expect(f.pool.retireColdSettingsExecutor).not.toHaveBeenCalled();
+    expect(f.manager.updateThread).not.toHaveBeenCalled();
+  });
+
+  it('uses a default preview for the exact cold main, persists, then retires only that object', async () => {
+    f.threads[0].backend = 'agy'; f.threads[0].models!.agy = 'obsolete';
+    f.executor.canPreviewSettings.mockReturnValue(true); f.executor.isProcessRunning.mockReturnValue(false);
+    const menu = await f.open('model');
+    const result = await f.action(menu);
+    expect(result.success).toBe(true);
+    expect(f.executor.setModel).not.toHaveBeenCalled();
+    expect(f.preview.setModel).toHaveBeenCalledWith('model-a', undefined);
+    expect(f.preview.reconcileModelEffort).toHaveBeenCalledWith('model-a', 'low');
+    expect(f.preview.setEffort).not.toHaveBeenCalled();
+    expect(f.threads[0].models?.agy).toBe('model-a');
+    expect(f.pool.retireColdSettingsExecutor).toHaveBeenCalledWith('thread-a', f.executor);
+  });
+
+  it.each(['agy', 'opencode', 'kimi', 'zcode', 'dsh', 'pi'] as const)('resets saved offline %s effort through text and cards without native startup or eviction', async backend => {
+    f.threads[0].backend = backend;
+    f.threads[0].models![backend] = 'obsolete';
+    f.executor.isProcessRunning.mockReturnValue(false);
+    (f.handler as any).detectBackends.mockResolvedValue(BACKENDS.map(value => ({ id: value, label: value, installed: true })));
+    let cachedEffort: string | undefined = 'high';
+    const apply = vi.fn(() => { cachedEffort = undefined; });
+    Object.assign(f.executor, { prepareOfflineEffortReset: () => ({ assertCurrent: () => {}, apply }) });
+    for (const card of [false, true]) {
+      cachedEffort = 'high'; f.threads[0].efforts = { ...f.threads[0].efforts, [backend]: 'high' };
+      if (card) {
+        f.reader.read.mockRejectedValueOnce(new Error('Obsolete model'));
+        expect((await f.action(await f.open('effort'), { operation: 'reset', value: undefined })).success).toBe(true);
+      } else {
+        await f.send('/effort auto'); expect(f.responses().at(-1).success).toBe(true);
+      }
+      expect(cachedEffort).toBeUndefined();
+      expect(f.threads[0].efforts?.[backend]).toBeUndefined();
+      expect(f.threads[0].models?.[backend]).toBe('obsolete');
+    }
+    expect(apply).toHaveBeenCalledTimes(2);
+    expect(f.executor.setEffort).not.toHaveBeenCalled();
+    expect(f.reader.withExecutor).not.toHaveBeenCalled();
+    expect(f.pool.retireColdSettingsExecutor).not.toHaveBeenCalled();
+  });
+
+  it('refuses offline effort reset when pending native ownership cannot be excluded', async () => {
+    f.threads[0].backend = 'agy'; f.executor.isProcessRunning.mockReturnValue(false);
+    Object.assign(f.executor, { prepareOfflineEffortReset: () => { throw new Error('Pending native request'); } });
+    const before = structuredClone(f.threads[0]);
+    await f.send('/effort auto');
+    expect(f.responses().at(-1).success).toBe(false);
+    expect(f.threads[0].efforts).toEqual(before.efforts);
+    expect(f.threads[0].models).toEqual(before.models);
+    expect(f.manager.updateThread.mock.calls.every(([, change]) => !('efforts' in change))).toBe(true);
+    expect(f.executor.fenceSettings).not.toHaveBeenCalled();
+  });
+
+  it('refuses a saved host without affirmative offline control capability or loading a replacement', async () => {
+    f.threads[0].backend = 'agy'; f.executor.isProcessRunning.mockReturnValue(false);
+    const result = await f.action(await f.open('model'));
+    expect(result.success).toBe(false); expect(f.executor.setModel).not.toHaveBeenCalled();
+    expect(f.reader.withExecutor).not.toHaveBeenCalled();
+  });
+
+  it('fences replies by connection epoch while retaining the admitted preference outcome', async () => {
+    let release!: () => void;
+    f.executor.setModel.mockImplementationOnce(async () => { await new Promise<void>(resolve => { release = resolve; }); return { success: true }; });
+    const menu = await f.open('model'); const request = f.action(menu);
+    await vi.waitFor(() => expect(release).toBeTypeOf('function'));
+    const before = f.results().length; f.close(); release(); await request;
+    expect(f.results()).toHaveLength(before);
+    expect(f.threads[0].models?.codex).toBe('model-a');
+  });
+
+  it('refuses stale cold-main identity before writing the preference', async () => {
+    f.threads[0].backend = 'agy'; f.executor.canPreviewSettings.mockReturnValue(true);
+    f.preview.setModel.mockImplementationOnce(async () => { f.pool.getExistingExecutor.mockReturnValue({ ...f.executor }); return { success: true }; });
+    const result = await f.action(await f.open('model'));
+    expect(result.success).toBe(false); expect(f.threads[0].models?.agy).toBeUndefined();
+    expect(f.pool.retireColdSettingsExecutor).not.toHaveBeenCalled();
+  });
+
+  it('refuses a native session change before preference persistence and fences the divergent host', async () => {
+    const getSessionId = vi.fn(() => 'original');
+    Object.assign(f.executor, { getSessionId });
+    f.executor.setModel.mockImplementationOnce(async () => { getSessionId.mockReturnValue('replacement'); return { success: true }; });
+    const result = await f.action(await f.open('model'));
+    expect(result.success).toBe(false);
+    expect(f.manager.updateThread).not.toHaveBeenCalled();
+    expect(f.executor.fenceSettings).toHaveBeenCalledOnce();
+    expect(f.threads[0].models?.codex).toBe('saved-codex');
+  });
 
   it('keeps busy-thread settings and directory cards fenced after the global update lock is released', async () => {
     const model = await f.open('model');
@@ -397,7 +533,7 @@ describe('settings cards command integration', () => {
     expect(f.preview.setEffort).toHaveBeenCalledWith('high');
     expect(f.threads[0].efforts?.agy).toBe('high');
     expect((await f.action(set.menu, { operation: 'reset', value: undefined })).success).toBe(true);
-    expect(f.preview.setEffort).toHaveBeenLastCalledWith('auto');
+    expect(f.preview.setEffort).toHaveBeenCalledTimes(1); // Cold reset needs no native model startup.
     expect(f.threads[0].efforts).toBeUndefined();
   });
 

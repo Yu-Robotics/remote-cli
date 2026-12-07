@@ -300,7 +300,7 @@ export class ClaudePersistentExecutor extends EventEmitter implements IExecutor 
   abortStatusMessage(): string | undefined { return this.lastAbortMessage; }
   hasPendingScheduleMutation(): boolean { return this.sessionSchedules?.cleanupMutationPending ?? false; }
   checkHostScheduleSession(id: string): void {
-    if (!id || this.sessionId !== id || this.delegationWorker || this.isDestroyed || this.isStopping
+    if (this.settingsBlocked || !id || this.sessionId !== id || this.delegationWorker || this.isDestroyed || this.isStopping
       || this.abortOperation || this.hasPendingCancellation() || this.modelChange || this.hasUncertainShutdown()
       || this.scheduleCleanupHost || this.reviewedCleanupActive || this.currentScheduleManagement
       || this.sessionSchedules?.hasJobs || this.sessionSchedules?.hasPendingMutation || this.sessionSchedules?.busy
@@ -682,14 +682,14 @@ export class ClaudePersistentExecutor extends EventEmitter implements IExecutor 
   }
 
   async withNativeScheduleOperation<T>(id: string, current: () => boolean, run: () => Promise<T>, inTurn: boolean): Promise<T> {
-    if (this.modelChange || this.hasPendingCancellation() || this.delegationWorker || this.isDestroyed || this.isStopping || this.sandbox.isRestricted()) throw new Error('Native schedule owner or sandbox is unavailable.');
+    if (this.settingsBlocked || this.modelChange || this.hasPendingCancellation() || this.delegationWorker || this.isDestroyed || this.isStopping || this.sandbox.isRestricted()) throw new Error('Native schedule owner or sandbox is unavailable.');
     if (!inTurn) await this.listModels();
     if (this.modelChange) throw new Error('Native model change is pending or unconfirmed.');
     if (!this.scheduleHooksReady) throw new Error('Native scheduling hooks are not initialized.');
     const adapter = this.schedules(), child = this.claudeProcess;
     const invocation = inTurn ? adapter.invocationLease() : () => true;
     return adapter.inToolOperation(id, () => current() && invocation() && this.claudeProcess === child
-      && !this.isDestroyed && !this.isStopping && !this.abortOperation, run, inTurn);
+      && !this.settingsBlocked && !this.isDestroyed && !this.isStopping && !this.abortOperation, run, inTurn);
   }
   nativeScheduleAction(id: string) { return this.sessionSchedules?.action(id); }
   private async readNativeScheduleTimezone(): Promise<string> {
@@ -1682,6 +1682,16 @@ export class ClaudePersistentExecutor extends EventEmitter implements IExecutor 
 
       // Handle native Claude Control response packets (models catalog, etc.).
       // These bypass raw stdout logging to prevent any potential account/credential leakage.
+      // Keep native receipts and jobs intact, but deny new input on a divergent host.
+      if (this.settingsBlocked && parsedMessage.type === 'control_request'
+        && (parsedMessage as any).request?.subtype === 'hook_callback'
+        && (parsedMessage as any).request.input?.hook_event_name === 'UserPromptSubmit') {
+        this.claudeProcess?.stdin?.write(JSON.stringify({ type: 'control_response', response: {
+          subtype: 'success', request_id: (parsedMessage as any).request_id,
+          response: { decision: 'block', reason: 'Native settings are unconfirmed. Recover the context before execution.' },
+        } }) + '\n');
+        return;
+      }
       if (this.sessionSchedules?.accept(parsedMessage)) return;
       if (this.turnLedger.supported(this.claudeProcess?.pid) && parsedMessage.type === 'result'
         && !parsedMessage.parent_tool_use_id && !this.turnLedger.joined(parsedMessage, this.turnLedger.foreground)) return;
@@ -2315,6 +2325,11 @@ export class ClaudePersistentExecutor extends EventEmitter implements IExecutor 
    * Process the command queue
    */
   private async processQueue(): Promise<void> {
+    if (this.settingsBlocked) {
+      for (const command of this.commandQueue.splice(0)) command.resolve({ success: false,
+        error: 'Native settings are unconfirmed. Execution is blocked; use explicit context recovery.' });
+      return;
+    }
     const cleanup = this.cleanupAdmission() && this.commandQueue[0]?.options.nativeScheduleManagement;
     if (this.isDestroyed || this.modelChange || ((this.abortOperation || this.hasPendingCancellation()) && !cleanup) || this.hasUncertainShutdown() || this.isProcessing || this.isStarting || this.sessionSchedules?.busy || this.commandQueue.length === 0) {
       return;
@@ -2525,6 +2540,7 @@ export class ClaudePersistentExecutor extends EventEmitter implements IExecutor 
     prompt: string,
     options: PersistentClaudeOptions = {}
   ): Promise<PersistentClaudeResult> {
+    if (this.settingsBlocked) throw new Error('Native settings are unconfirmed. Execution is blocked; use explicit context recovery.');
     if (this.isDestroyed) return { success: false, error: 'Executor has been destroyed' };
     if (this.modelChange) return { success: false, error: 'Native model change is pending or unconfirmed. Retry /model after its reply, or use /clear (session-only schedules will be lost).' };
     if (((this.abortOperation || this.hasPendingCancellation()) && !(this.cleanupAdmission() && options.nativeScheduleManagement && options.nativeScheduleCurrent?.()))
@@ -2820,6 +2836,7 @@ export class ClaudePersistentExecutor extends EventEmitter implements IExecutor 
    * prompts interrupted during startup are not replayed into the fresh context.
    */
   resetContext(): void {
+    this.settingsBlocked = false;
     this.cancelInputWaiters();
     this.nativeCreationEpoch++;
     console.log('[ClaudePersistent] Resetting session context');
@@ -2843,6 +2860,9 @@ export class ClaudePersistentExecutor extends EventEmitter implements IExecutor 
   }
 
   /** Switch only the session selection. Never recycle a live host to change a model. */
+  private settingsBlocked = false;
+  fenceSettings(): void { this.settingsBlocked = true; }
+
   async setModel(model: string, _onStream?: (chunk: string) => void): Promise<PersistentClaudeResult> {
     return this.changeModel(model);
   }

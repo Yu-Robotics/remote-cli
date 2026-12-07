@@ -1,3 +1,4 @@
+import { applySettingsSelection } from '../../src/settings/SettingsSelection';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { promises as fs } from 'fs';
 import os from 'os';
@@ -5,6 +6,13 @@ import path from 'path';
 import { DirectoryGuard } from '../../src/security/DirectoryGuard';
 import { PiExecutor } from '../../src/executor/PiExecutor';
 import type { PiLaunchOptions, PiRpcResponse, PiTransport } from '../../src/executor/pi/PiTypes';
+
+const isolation = vi.hoisted(() => ({ home: '' }));
+vi.mock('os', async load => {
+  const actual = await load<typeof import('os')>();
+  const homedir = () => isolation.home;
+  return { ...actual, homedir, default: { ...actual, homedir } };
+});
 
 
 const models = [
@@ -116,6 +124,10 @@ class FakePiTransport implements PiTransport {
     return this.running;
   }
 
+  isOfflineSettingsIdle(): boolean {
+    return !this.running;
+  }
+
   updateLaunch(partial: Partial<PiLaunchOptions>): void {
     this.launch = { ...this.launch, ...partial };
   }
@@ -133,9 +145,9 @@ describe('PiExecutor', () => {
 
   beforeEach(async () => {
     home = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'pi-executor-test-')));
+    isolation.home = home;
+    vi.stubEnv('HOME', home); vi.stubEnv('USERPROFILE', home);
     vi.spyOn(os, 'homedir').mockReturnValue(home);
-    vi.stubEnv('HOME', home);
-    vi.stubEnv('USERPROFILE', home);
     project = path.join(home, 'project');
     await fs.mkdir(project);
     executor = new PiExecutor(new DirectoryGuard([home]), {
@@ -154,6 +166,133 @@ describe('PiExecutor', () => {
     await fs.rm(home, { recursive: true, force: true });
     vi.restoreAllMocks();
     vi.unstubAllEnvs();
+  });
+
+  it('preserves a healthy host after an unresolved model refusal and accepts a later valid model', async () => {
+    await executor.listModels();
+    // Exercise the resolver refusal contract without changing native alias fallback.
+    vi.spyOn(executor as any, 'resolveModel').mockResolvedValueOnce(null);
+    const failed = await applySettingsSelection(executor, 'pi', 'model', 'unknown-model', {}, false,
+      () => executor.setModel('unknown-model'));
+    expect(failed).toMatchObject({ success: false, settingsMutation: 'none' });
+    expect(transport.request.mock.calls.some(([command]) => command.type === 'set_model')).toBe(false);
+    expect((executor as any).settingsBlocked).toBe(false);
+    const starts = transport.starts;
+    const request = transport.request.getMockImplementation()!;
+    transport.request.mockImplementation(async command => command.type === 'get_state'
+      ? { type: 'response', command: 'get_state', success: true, data: { model: models[1] } }
+      : request(command));
+    const success = await applySettingsSelection(executor, 'pi', 'model', 'anthropic/claude-sonnet-4', {}, false,
+      () => executor.setModel('anthropic/claude-sonnet-4'));
+    expect(success.success).toBe(true);
+    expect(transport.starts).toBe(starts);
+    expect((executor as any).settingsBlocked).toBe(false);
+  });
+
+  it.each(['cold', 'lost', 'replaced'] as const)('does not claim a no-mutation refusal after a %s transport', async state => {
+    if (state !== 'cold') await executor.listModels();
+    const resolve = (executor as any).resolveModel.bind(executor);
+    vi.spyOn(executor as any, 'resolveModel').mockImplementation(async value => {
+      await resolve(value);
+      return null;
+    });
+    const request = transport.request.getMockImplementation()!;
+    transport.request.mockImplementation(async command => {
+      const response = await request(command);
+      if (command.type === 'get_available_models') {
+        if (state === 'lost') transport.running = false;
+        if (state === 'replaced') {
+          const replacement = new FakePiTransport(transport.launch);
+          replacement.running = true;
+          (executor as any).client = replacement;
+        }
+      }
+      return response;
+    });
+    const result = await executor.setModel('unknown-model');
+    expect(result.success).toBe(false);
+    expect(result.settingsMutation).toBeUndefined();
+    expect(transport.request.mock.calls.some(([command]) => command.type === 'set_model')).toBe(false);
+  });
+
+  it('preserves native alias fallback and fences an unconfirmed native model rejection', async () => {
+    await executor.listModels();
+    const request = transport.request.getMockImplementation()!;
+    transport.request.mockImplementation(async command => command.type === 'set_model'
+      ? { type: 'response', command: 'set_model', success: false, error: 'Native rejection' }
+      : request(command));
+    const result = await applySettingsSelection(executor, 'pi', 'model', 'native-only-alias', {}, false,
+      () => executor.setModel('native-only-alias'));
+    expect(transport.request).toHaveBeenCalledWith({ type: 'set_model', provider: undefined, modelId: 'native-only-alias' });
+    expect(result.success).toBe(false);
+    expect(result.settingsMutation).toBeUndefined();
+    expect((executor as any).settingsBlocked).toBe(true);
+  });
+
+  it.each(['missing-model', 'failed-reply', 'provider', 'effort'] as const)('rejects %s during final native selection verification', async defect => {
+    await executor.listModels();
+    const request = transport.request.getMockImplementation()!;
+    transport.request.mockImplementation(async command => command.type === 'get_state'
+      ? { type: 'response', command: 'get_state', success: defect !== 'failed-reply',
+        data: { model: defect === 'missing-model' ? undefined : models[1], thinkingLevel: 'high' } }
+      : request(command));
+    await expect(executor.verifySettingsSelection(undefined, defect === 'effort' ? 'low' : 'high',
+      defect === 'provider' ? 'other-provider' : undefined)).rejects.toThrow('unavailable or mismatched');
+  });
+
+  it.each(['invalid', 'unavailable', 'rejected', 'transport-error'] as const)(
+    'distinguishes known no-mutation refusal from uncertain %s effort outcomes', async outcome => {
+      await executor.listModels();
+      const request = transport.request.getMockImplementation()!;
+      transport.request.mockImplementation(async command => {
+        if (command.type === 'get_available_thinking_levels' && outcome === 'unavailable') {
+          return { type: 'response', command: String(command.type), success: true, data: { levels: [] } };
+        }
+        if (command.type === 'set_thinking_level') {
+          if (outcome === 'transport-error') throw new Error('Synthetic transport failure');
+          return { type: 'response', command: String(command.type), success: false };
+        }
+        return request(command);
+      });
+      const value = outcome === 'invalid' ? 'invalid' : 'high';
+      const result = await applySettingsSelection(executor, 'pi', 'effort', value, {}, false,
+        () => executor.setEffort(value));
+      expect(result.success).toBe(false);
+      const noMutation = outcome === 'invalid' || outcome === 'unavailable';
+      expect((executor as any).settingsBlocked).toBe(!noMutation);
+      expect(transport.request.mock.calls.some(([command]) => command.type === 'set_thinking_level')).toBe(!noMutation);
+      expect(result.settingsMutation).toBe(noMutation ? 'none' : undefined);
+    });
+
+  it.each([false, undefined])('refuses cold preview without affirmative transport retirement proof (%s)', async proof => {
+    expect(executor.canPreviewSettings()).toBe(true);
+    if (proof === undefined) (transport as any).isOfflineSettingsIdle = undefined;
+    else vi.spyOn(transport, 'isOfflineSettingsIdle').mockReturnValue(false);
+    expect(transport.isRunning()).toBe(false);
+    expect(executor.canPreviewSettings()).toBe(false);
+    expect(transport.starts).toBe(0);
+    expect(executor.getSessionId()).toBeNull();
+  });
+
+  it('requires native state confirmation and preserves files while fencing a mismatched model', async () => {
+    expect(executor.canPreviewSettings()).toBe(true);
+    await executor.setModel('anthropic/claude-sonnet-4');
+    const request = transport.request.getMockImplementation()!;
+    transport.request.mockImplementation(async command => command.type === 'get_state'
+      ? { type: 'response', command: 'get_state', success: true, data: { model: models[1], thinkingLevel: 'high' } }
+      : request(command));
+    await expect(executor.verifySettingsSelection('anthropic/claude-sonnet-4', 'high')).resolves.toBeUndefined();
+    transport.request.mockImplementation(async command => command.type === 'get_state'
+      ? { type: 'response', command: 'get_state', success: true, data: { model: models[0], thinkingLevel: 'high' } }
+      : request(command));
+    await expect(executor.verifySettingsSelection('anthropic/claude-sonnet-4', 'high')).rejects.toThrow('mismatched');
+    const pointer = path.join(home, '.remote-cli', 'pi-sessions', 'thread-pi.json');
+    const before = await fs.readFile(pointer);
+    executor.fenceSettings();
+    expect(() => executor.checkHostScheduleSession(executor.getSessionId()!)).toThrow();
+    expect(executor.canPreviewSettings()).toBe(false);
+    await expect(executor.execute('blocked')).rejects.toThrow('settings are unconfirmed');
+    expect(await fs.readFile(pointer)).toEqual(before);
   });
 
   it('resolves prompt context after native state refresh rather than using a stale pointer', async () => {

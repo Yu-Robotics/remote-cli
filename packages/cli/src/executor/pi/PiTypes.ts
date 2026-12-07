@@ -49,6 +49,10 @@ export interface PiTransport {
   waitForExit?(): Promise<void>;
   waitForManagedProcessGroupExit?(): Promise<void>;
   isRunning(): boolean;
+  /** Identity of the currently owned process, absent when stopped. */
+  runningProcessIdentity?(): object | undefined;
+  /** No process, pending request, startup, or unconfirmed shutdown owns settings. */
+  isOfflineSettingsIdle?(): boolean;
   updateLaunch?(partial: Partial<PiLaunchOptions>): void;
 }
 

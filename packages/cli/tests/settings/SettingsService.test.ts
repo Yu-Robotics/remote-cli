@@ -34,6 +34,23 @@ function fixture() {
 }
 
 describe('immutable settings menus and acknowledged mutations', () => {
+  it('does not offer effort Reset on catalog failure without a saved effort', async () => {
+    const f = fixture(); f.states.get('thread-a')!.configuredEfforts = {};
+    vi.mocked(f.dependencies.catalog).mockRejectedValue(new Error('Unavailable'));
+    const menu = await f.service.open('effort', 'thread-a', 'owner');
+    expect(menu.supportsReset).toBe(false);
+  });
+
+  it('keeps effort Reset usable when obsolete model discovery fails', async () => {
+    const f = fixture();
+    f.states.get('thread-a')!.configuredEfforts.agy = 'high';
+    vi.mocked(f.dependencies.catalog).mockRejectedValue(new Error('Synthetic stale model'));
+    const menu = await f.service.open('effort', 'thread-a', 'owner-a', 'agy');
+    expect(menu.supportsReset).toBe(true); expect(menu.choices).toEqual([]);
+    expect((await f.service.action(f.action(menu, { operation: 'reset', value: undefined }))).success).toBe(true);
+    expect(f.dependencies.preference).toHaveBeenCalledWith('thread-a', 'agy', 'effort', undefined);
+  });
+
   it('gates speed snapshots and actions, validates separate immutable choices, and distinguishes receipt digests', async () => {
     const f = fixture();
     f.catalog.speed = { choices: [{ value: 'model-a', label: 'Native Fast' }, { value: 'default', label: 'Standard' }] };
@@ -151,6 +168,18 @@ describe('immutable settings menus and acknowledged mutations', () => {
     expect((await f.service.action(f.action(menu))).error).toContain('stale');
     expect((await f.service.action(f.action(viewed.menu!))).success).toBe(true);
     expect(f.dependencies.preference).toHaveBeenCalledWith('thread-a', 'agy', 'model', 'model-a');
+  });
+
+  it('explains a model switch that reconciles the saved effort without exposing native output', async () => {
+    const f = fixture();
+    const menu = await f.service.open('model', 'thread-a', 'owner-a', 'agy');
+    vi.mocked(f.dependencies.preference).mockResolvedValueOnce({ success: true, clearedEffort: true,
+      output: 'Private native diagnostic that must not enter the card' });
+    const result = await f.service.action(f.action(menu));
+    expect(result.success).toBe(true);
+    expect(result.notice).toContain('previous effort override was removed');
+    expect(result.notice).toContain('no manual reset');
+    expect(result.notice).not.toContain('Private native');
   });
 
   it('acknowledges a persisted AGY preference awaiting native confirmation', async () => {

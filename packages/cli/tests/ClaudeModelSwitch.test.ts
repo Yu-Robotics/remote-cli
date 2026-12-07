@@ -109,6 +109,16 @@ function handlerFixture() {
   const manager: any = { contextResets: new ThreadContextReset(path.join(root, 'resets')),
     getThread: () => thread, getDefaultThread: () => thread, listThreads: () => [thread],
     updateThread: vi.fn(async (_id, fields) => Object.assign(thread, fields)), clearBackendSessionPointers: vi.fn(async () => {}) };
+  Object.assign(manager, { updatePreference: vi.fn(async (id: string, backend: string, kind: string, value: string | undefined, guard: (thread: any) => void) => {
+    const fresh = manager.getThread(id)!; guard(fresh);
+    const field = kind === 'model' ? 'models' : kind === 'effort' ? 'efforts' : 'speeds';
+    const values: any = { ...(fresh as any)[field] };
+    if (kind === 'speed') values[backend] = value ?? null;
+    else if (value === undefined || kind === 'effort' && value === 'auto') delete values[backend]; else values[backend] = value;
+    return manager.updateThread(id, { [field]: Object.keys(values).length ? values : undefined,
+      ...(backend === 'claude' && kind === 'model' ? { model: value } : {}) });
+  }) });
+
   const pool = new ThreadExecutorPool(manager, new DirectoryGuard([root]), { type: 'claude-persistent' }, () => executor);
   pool.getExecutor(thread.id);
   const ws: any = { send: vi.fn(), isConnected: () => true, hasPendingTaskResults: () => false, trackTask: vi.fn() };
@@ -129,6 +139,23 @@ function handlerFixture() {
 }
 
 describe('Claude in-process model ownership', () => {
+  it('fences uncertain settings without erasing jobs or allowing queued or native scheduled input', async () => {
+    await warm(); const job = await reserve();
+    const before = await fs.readFile(raw.sessionFilePath);
+    const resolve = vi.fn(); raw.commandQueue.push({ resolve, options: {} });
+    executor.fenceSettings();
+    await raw.processQueue();
+    expect(resolve).toHaveBeenCalledWith(expect.objectContaining({ success: false }));
+    await expect(executor.execute('blocked')).rejects.toThrow('settings are unconfirmed');
+    expect(() => executor.checkHostScheduleSession('synthetic-session')).toThrow();
+    await expect(executor.withNativeScheduleOperation('blocked', () => true, async () => {}, false)).rejects.toThrow();
+    scheduled(job, false);
+    expect(wire.filter(row => row.response?.request_id === 'wake-hook').at(-1).response.response.decision).toBe('block');
+    expect(raw.sessionSchedules.hasJobs).toBe(true);
+    expect(await fs.readFile(raw.sessionFilePath)).toEqual(before);
+    expect(child.kill).not.toHaveBeenCalled();
+  });
+
   it('selects and clears cold preferences without spawning, including effort validation', async () => {
     expect((await executor.setModel('opus')).success).toBe(true);
     expect(executor.getExecutionMetadata()).toMatchObject({ model: 'opus', modelSource: 'configured' });

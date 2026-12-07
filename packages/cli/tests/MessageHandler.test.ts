@@ -58,6 +58,7 @@ function buildHandler(mockExecutorOverrides: Record<string, any> = {}) {
     resetContext: vi.fn(),
     abort: vi.fn().mockResolvedValue(true),
     destroy: vi.fn().mockResolvedValue(undefined),
+    isProcessRunning: () => true, verifySettingsSelection: vi.fn(async () => {}), fenceSettings: vi.fn(),
     ...mockExecutorOverrides,
   };
 
@@ -94,6 +95,16 @@ function buildHandler(mockExecutorOverrides: Record<string, any> = {}) {
     updateThread: vi.fn().mockImplementation(async (id: string, updates: any) => ({ ...defaultThread, ...updates })),
     getSessionFilePath: vi.fn().mockReturnValue('/tmp/session.jsonl'),
   } as unknown as ThreadManager;
+
+  Object.assign(mockThreadManager, { updatePreference: vi.fn(async (id: string, backend: string, kind: string, value: string | undefined, guard: (thread: any) => void) => {
+    const fresh = mockThreadManager.getThread(id)!; guard(fresh);
+    const field = kind === 'model' ? 'models' : kind === 'effort' ? 'efforts' : 'speeds';
+    const values: any = { ...(fresh as any)[field] };
+    if (kind === 'speed') values[backend] = value ?? null;
+    else if (value === undefined || kind === 'effort' && value === 'auto') delete values[backend]; else values[backend] = value;
+    return mockThreadManager.updateThread(id, { [field]: Object.keys(values).length ? values : undefined,
+      ...(backend === 'claude' && kind === 'model' ? { model: value } : {}) });
+  }) });
 
   const mockThreadPool = {
     getExecutor: vi.fn().mockReturnValue(mockExecutor),

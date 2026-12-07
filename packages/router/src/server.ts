@@ -409,6 +409,13 @@ export class RouterServer {
       ownsDevice: async (openId, deviceId) => (await this.bindingManager.getDeviceBinding(deviceId))?.openId === openId,
       available: (deviceId, kind) => this.settingsConnections.get(deviceId)?.(kind) === true,
       speedAvailable: deviceId => this.settingsConnections.get(deviceId)?.('speed') === true,
+      captureOwnership: (openId, deviceId) => {
+        const { epoch } = this.selections.capture(openId, deviceId);
+        const connection = this.settingsConnections.get(deviceId);
+        return () => !!connection && this.settingsConnections.get(deviceId) === connection
+          && this.selections.isOwnershipCurrent(openId, deviceId, epoch);
+      },
+      notifyFallback: (openId, elements, header) => this.feishuLongConnHandler.sendTaskNotificationCard(openId, elements, header),
       send: (deviceId, message) => this.connectionHub.sendToDevice(deviceId, message),
       update: (cardId, elements, header) => this.feishuLongConnHandler.updateApprovalCard(cardId, elements, header),
     });
