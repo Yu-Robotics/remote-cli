@@ -146,16 +146,29 @@ describe('global workspace maintenance inventory and lifecycle', () => {
     expect(opendir.mock.calls.every(([directory]) => directory === path.join(root, 'lanes'))).toBe(true);
     expect(factory).not.toHaveBeenCalled();
   });
-  it.each(process.platform === 'win32' ? ['metadata'] : ['metadata', 'rename'])(
+  it.each(process.platform === 'win32' ? ['metadata', 'unsafe-inode'] : ['metadata', 'unsafe-inode', 'rename'])(
     'treats a fresh installation as an empty inventory and refuses a changed root (%s)', async mode => {
     expect(await manager.workspaceManager.nextMaintenancePage()).toEqual({ items: [], held: 0, hasMore: false });
-    await seed(11); await manager.workspaceManager.nextMaintenancePage();
+    await seed(11);
+    const directory = path.join(root, 'lanes');
+    const lstat = fs.lstat.bind(fs);
+    const stat = await lstat(directory);
+    if (mode === 'unsafe-inode') {
+      stat.ino = 2 ** 54;
+      expect(stat.ino + 1).toBe(stat.ino); // Reproduce the old mock's rounding failure on every host.
+      vi.spyOn(fs, 'lstat').mockImplementation(async (...args) => args[0] === directory ? stat : lstat(...args));
+    }
+    await manager.workspaceManager.nextMaintenancePage();
     if (mode === 'rename') {
       await fs.rename(path.join(root, 'lanes'), path.join(root, 'old-lanes')); await fs.mkdir(path.join(root, 'lanes'));
     } else {
       // Windows cannot rename an open directory. Exercise the identity guard without weakening it.
-      const stat = await fs.lstat(path.join(root, 'lanes'));
-      vi.spyOn(fs, 'lstat').mockResolvedValueOnce(Object.assign(Object.create(Object.getPrototypeOf(stat)), stat, { ino: stat.ino + 1 }));
+      // Inode Numbers may exceed MAX_SAFE_INTEGER, where adding one need not change the value.
+      const ino = stat.ino === 0 ? 1 : 0;
+      expect(Number.isSafeInteger(ino)).toBe(true);
+      expect(ino).not.toBe(stat.ino);
+      vi.spyOn(fs, 'lstat').mockImplementation(async (...args) => args[0] === directory
+        ? Object.assign(Object.create(Object.getPrototypeOf(stat)), stat, { ino }) : lstat(...args));
     }
     await expect(manager.workspaceManager.nextMaintenancePage()).rejects.toThrow('replaced');
   });

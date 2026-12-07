@@ -1285,6 +1285,14 @@ describe('R2 delegation recovery: Part B sidecar retirement, R6/G1 AGY logical r
 
   describe('Part A: bounded same-handle exit reaper and exact-once resource release', () => {
     it('A1 & A5: re-probes same owned executor handle without process.kill, resumes finalization once, releases slot/lease/detached maps, and pumps queued work', async () => {
+      const started = performance.now();
+      type Phase = 'reprobe-confirmed' | 'collect-start' | 'collect-complete' | 'collect-failed' | 'resources-released' | 'release-timeout';
+      const phases: Phase[] = [];
+      const mark = (phase: Phase) => {
+        phases.push(phase);
+        // Closed phase names and elapsed time only: no task identifiers, paths or native output.
+        console.info('[Exit reaper fixture]', JSON.stringify({ phase, elapsedMs: Math.round(performance.now() - started) }));
+      };
       let groupFailuresRemaining = 2;
       let groupCalls = 0;
       let killCallsDuringReprobe = -1;
@@ -1307,6 +1315,7 @@ describe('R2 delegation recovery: Part B sidecar retirement, R6/G1 AGY logical r
               groupCalls++;
               if (groupFailuresRemaining-- > 0) throw new Error('Transient group still exiting');
               killCallsDuringReprobe = killSpy.mock.calls.length;
+              mark('reprobe-confirmed');
             }
           }),
           resetContext: vi.fn(),
@@ -1315,7 +1324,20 @@ describe('R2 delegation recovery: Part B sidecar retirement, R6/G1 AGY logical r
         };
       }, { reprobeDelaysMs: [20, 20, 20, 20, 20] });
 
-      const collectSpy = vi.spyOn(manager.workspaceManager, 'collect');
+      const collect = manager.workspaceManager.collect.bind(manager.workspaceManager);
+      let collectionCalls = 0;
+      const collectSpy = vi.spyOn(manager.workspaceManager, 'collect').mockImplementation(async (...args) => {
+        const traced = ++collectionCalls === 1;
+        if (traced) mark('collect-start');
+        try {
+          const result = await collect(...args); // Keep real Git capture and verification.
+          if (traced) mark('collect-complete');
+          return result;
+        } catch (error) {
+          if (traced) mark('collect-failed');
+          throw error;
+        }
+      });
       const parent = makeParent('parta-retry');
       const scope = manager.begin(parent);
       const task = await scope.invoke('remote_cli_delegate', { backend: 'agy', objective: 'Transient slow exit' }, 'a1-launch') as { taskId: string };
@@ -1338,14 +1360,22 @@ describe('R2 delegation recovery: Part B sidecar retirement, R6/G1 AGY logical r
       // Clear any process.kill(-gitPid, 0) calls from earlier git spawns before observing re-probe calls.
       killSpy.mockClear();
 
-      // Wait for bounded re-probe to succeed automatically without recreating manager.
-      await vi.waitFor(() => {
-        expect((manager as any).running).toBe(0);
-        expect((manager as any).workspaces.size).toBe(0);
-        expect((manager as any).detachedScopes.size).toBe(0);
-        expect((manager as any).detachedThreads.size).toBe(0);
-        expect((manager as any).liveTaskIds.has(task.taskId)).toBe(false);
-      }, { timeout: 5_000 });
+      // This includes real Git capture/verification and durable release after the 20ms re-probes.
+      // Use the complex-fixture 30s aggregate budget without changing any runtime deadline.
+      try {
+        await vi.waitFor(() => {
+          expect((manager as any).running).toBe(0);
+          expect((manager as any).workspaces.size).toBe(0);
+          expect((manager as any).detachedScopes.size).toBe(0);
+          expect((manager as any).detachedThreads.size).toBe(0);
+          expect((manager as any).liveTaskIds.has(task.taskId)).toBe(false);
+        }, { timeout: 30_000 });
+        mark('resources-released');
+      } catch (error) {
+        mark('release-timeout');
+        throw error;
+      }
+      expect(phases).toEqual(['reprobe-confirmed', 'collect-start', 'collect-complete', 'resources-released']);
 
       (manager as any).pumps.delete(pumpSpy);
       expect(pumpSpy).toHaveBeenCalled();
@@ -1370,7 +1400,7 @@ describe('R2 delegation recovery: Part B sidecar retirement, R6/G1 AGY logical r
         .resolves.toMatchObject({ state: 'succeeded' });
       await nextScope.close();
       await expect(manager.destroy()).resolves.toBeUndefined();
-    });
+    }, 90_000); // Two bounded 25s result waits, the 30s release wait, and real Git setup/teardown.
 
     it('A2: stops timers after bounded attempts when exit never confirms, keeps overlapping quarantine only, preserves files, and destroy() still rejects', async () => {
       let groupCalls = 0;

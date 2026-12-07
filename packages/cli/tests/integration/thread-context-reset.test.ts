@@ -19,7 +19,7 @@ import type { IExecutor } from '../../src/executor/IExecutor';
 import type { ExecutorConfig } from '../../src/types/config';
 import { DshExecutor } from '../../src/executor/DshExecutor';
 import { runGit } from '../../src/delegation/GitCheckpoint';
-import { completedLegacyDiscard } from '../../src/delegation/LegacyWorkspaceCleanup';
+import { completedLegacyDiscard, LegacyWorkspaceCleanup } from '../../src/delegation/LegacyWorkspaceCleanup';
 
 vi.mock('../../src/delegation/OwnershipRuntime', async importOriginal => {
   const actual = await importOriginal<typeof import('../../src/delegation/OwnershipRuntime')>();
@@ -349,9 +349,23 @@ describe('thread-wide conversation reset', () => {
     expect((pool.getExecutor(threadId) as any).saved).toBeNull();
   });
 
-  it.each(['/clear', '/new'])('recovers with %s after aborting a worker before its required export exists', async command => {
+  it.each(['/clear', '/new'].flatMap(command =>
+    (process.platform === 'linux' ? ['native', 'unsupported-mounts'] : ['native']).map(cleanup => ({ command, cleanup }))))(
+    'recovers with $command after aborting a worker before its required export exists ($cleanup)', async ({ command, cleanup }) => {
     // Exercise export finalization with synthetic process-group evidence on every host.
     (delegation.workspaceManager as any).disposalSupported = true;
+    const canDiscard = process.platform === 'linux' && cleanup === 'native';
+    const unavailableMounts = vi.fn(async (): Promise<string[]> => {
+      throw new Error('Mount-boundary verification is unavailable on this platform; discard is disabled');
+    });
+    if (cleanup === 'unsupported-mounts') {
+      // Run the real ownership/exit checks, injecting only the unsupported mount capability.
+      const discard = LegacyWorkspaceCleanup.prototype.discardFailedWorker;
+      vi.spyOn(LegacyWorkspaceCleanup.prototype, 'discardFailedWorker').mockImplementation(function (this: LegacyWorkspaceCleanup, ...args) {
+        expect(this.root).toBe(path.join(home, '.remote-cli'));
+        return discard.call(new LegacyWorkspaceCleanup(this.root, { mountPoints: unavailableMounts }), ...args);
+      });
+    }
     await runGit(project, ['init', '-b', 'main']);
     await runGit(project, ['config', 'user.name', 'Test User']);
     await runGit(project, ['config', 'user.email', 'test@example.com']);
@@ -406,25 +420,40 @@ describe('thread-wide conversation reset', () => {
       const artifact = await delegation.workspaceManager.describe(task.taskId);
       const workspaceRoot = path.join(home, '.remote-cli', 'delegation-workspaces');
       const discarded = await completedLegacyDiscard(workspaceRoot, workerLane.id, task.taskId);
-      if (process.platform === 'linux') {
+      expect(artifact).toBeUndefined(); // Missing required exports fail before artifact creation on every platform.
+      if (canDiscard) {
         // A verified completed receipt proves both checkout and Git registration removal.
         expect(discarded).toBeDefined();
         expect(scope.getRetainedResults()[0].error).toContain('Failed worker contents were discarded');
         await expect(fs.lstat(workerDirectory)).rejects.toMatchObject({ code: 'ENOENT' });
-        expect(artifact).toBeUndefined();
         expect(await delegation.pendingArtifactContext(threads.getThread(threadId)!, project)).toBe('');
       } else {
         expect(discarded).toBeUndefined();
         expect(scope.getRetainedResults()[0].error).toContain('Cleanup remains held');
         expect(await fs.readFile(partialFile, 'utf8')).toBe('partial worker output\n');
-        expect(artifact).toMatchObject({ taskId: task.taskId, disposition: 'pending', successful: false });
-        expect(await delegation.pendingArtifactContext(threads.getThread(threadId)!, project)).toContain(task.taskId);
+        await expect(fs.lstat(path.join(workspaceRoot, 'artifacts', `${task.taskId}.json`))).rejects.toMatchObject({ code: 'ENOENT' });
+        const held = JSON.parse(await fs.readFile(path.join(workspaceRoot, 'lanes', `${workerLane.id}.json`), 'utf8'));
+        expect(held).toMatchObject({ laneId: workerLane.id, taskId: task.taskId, blocked: true,
+          failedCollection: { taskId: task.taskId, state: 'cancelled' },
+          exitConfirmation: { taskId: task.taskId, contextGeneration: workerLane.contextGeneration ?? 0 },
+          cleanup: { reason: 'capture-failed', retryable: false } });
+        expect(held.exitConfirmation.confirmedAt).toBeGreaterThan(0);
+        expect(held.cleanup.updatedAt).toBeGreaterThanOrEqual(held.exitConfirmation.confirmedAt);
+        expect(held.directory).toBe(workerDirectory);
+        expect((await delegation.laneStore.lanesForThread(threadId))[0]).toMatchObject({
+          shutdownConfirmedGeneration: workerLane.contextGeneration ?? 0,
+          nativeGroupExitGeneration: workerLane.contextGeneration ?? 0 });
+        const pending = await delegation.pendingArtifactContext(threads.getThread(threadId)!, project);
+        expect(pending).toContain(task.taskId);
+        expect(JSON.parse(pending.slice(pending.lastIndexOf('\n') + 1))).toContainEqual({
+          taskId: task.taskId, backend: 'stored-worker', status: 'unavailable' });
+        if (cleanup === 'unsupported-mounts') expect(unavailableMounts).toHaveBeenCalled();
       }
 
       expect(await send(command)).toMatchObject({ success: true });
       expect(existsSync(pointer('codex', threadId))).toBe(false);
       expect(await fs.readFile(pointer('codex', workerLane.executorThreadId), 'utf8')).toBe('old worker conversation');
-      if (process.platform !== 'linux') expect(await fs.readFile(partialFile, 'utf8')).toBe('partial worker output\n');
+      if (!canDiscard) expect(await fs.readFile(partialFile, 'utf8')).toBe('partial worker output\n');
       expect(await completedLegacyDiscard(workspaceRoot, workerLane.id, task.taskId)).toEqual(discarded);
       expect(await fs.readFile(archive, 'utf8')).toBe('preserved fixture');
       expect(await fs.readFile(path.join(project, 'source.txt'), 'utf8')).toBe('original source\n');
