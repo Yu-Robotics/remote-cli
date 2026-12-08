@@ -13,6 +13,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 - Corrected deployment, protocol, security, backend-switching, and release instructions; marked superseded plans and test reports as historical.
 
+## [1.6.325] - 2026-12-08
+
+### Changed
+- Raise the thread capacity from 10 to 20 per device, including the default thread, on both CLI and Router. Existing catalogs, ordering, per-device selection and deletion safeguards remain unchanged.
+- Keep ten-thread card previews and manager pages; show an explicit overflow hint on reply cards and preserve access to threads 11–20 through the paginated manager.
+
 ## [1.6.324] - 2026-12-08
 
 ### Fixed

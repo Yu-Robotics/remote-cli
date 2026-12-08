@@ -2953,7 +2953,7 @@ Typed `/device <index|id>` and `/device switch <index|id>` remain compatibility 
 
 ## Unified devices and threads
 
-Use `/thread`, `/thread list`, or **Manage threads** to open the Router manager, including when the selected device is offline. Browse five devices or ten threads per page. Unknown, stale and unavailable inventories never mean an empty device. Refresh only queries status; it does not start a model task.
+Use `/thread`, `/thread list`, or **Manage threads** to open the Router manager, including when the selected device is offline. Browse five devices or ten threads per page. Devices with 11–20 threads use a second page; compact reply cards show ten thread buttons and direct you to `/thread` or **Manage threads** for the rest. Unknown, stale and unavailable inventories never mean an empty device. Refresh only queries status; it does not start a model task.
 
 From Router 1.6.321, ordinary reply cards keep thread-selection buttons and **+ New**, with one **Manage threads** entry at the bottom. Per-device refresh and management controls remain in `/thread`; collapsed, offline and overflow navigation stay available.
 
@@ -2963,7 +2963,7 @@ From 1.6.318, expanded groups use the same compact layout on reply cards and in 
 
 Slow controls acknowledge that verification is pending and send one eventual outcome. If a selection or command succeeded but its card update failed, do not repeat the action; reopen `/thread` to verify the current state. Long multibyte results split within complete UTF-8 card limits while retaining source controls and file access.
 
-Selecting a thread saves its device and exact thread together for future top-level messages. Replying to an existing result still addresses its original device/thread, even after switching devices. Expired or revoked origins fail explicitly. Each online device keeps its own tasks, schedules, files, sessions and ten-thread limit. Scheduled results from several devices can arrive independently in the same chat without changing selection.
+Selecting a thread saves its device and exact thread together for future top-level messages. Replying to an existing result still addresses its original device/thread, even after switching devices. Expired or revoked origins fail explicitly. Each online device keeps its own tasks, schedules, files, sessions and 20-thread limit (including the default thread, from CLI and Router 1.6.325). Scheduled results from several devices can arrive independently in the same chat without changing selection.
 
 Device details offer **Edit alias**, **Clear alias**, **+ New**, and per-thread **Manage** controls. Use `/device alias <selector> <alias>` or `/device alias-clear <selector>` with a full device ID or the stable suffix displayed in device details. Aliases contain 1–48 plain characters. They do not rename the OS host or a thread. Legacy `/device <index>` selection remains supported. Clear/delete confirmations retain CLI ownership and history checks; older peers use explicit CLI commands when safe manager deletion is unavailable. Scoped command menus apply only to their original device. The **+ New** button creates and selects a thread; typing `/thread new <name>`, including in a quoted reply or scoped menu, creates a thread without changing selection. Reply to its result card to continue there.
 

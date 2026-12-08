@@ -5,7 +5,7 @@
 
 import type { BackendKey } from '../types/config';
 
-export const MAX_THREADS = 10;
+export const MAX_THREADS = 20;
 export const DEFAULT_THREAD_NAME = 'default';
 export const THREAD_NAME_REGEX = /^[a-zA-Z0-9][a-zA-Z0-9-]{0,28}[a-zA-Z0-9]$|^[a-zA-Z0-9]$/;
 

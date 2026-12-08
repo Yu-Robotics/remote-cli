@@ -172,6 +172,25 @@ describe('ThreadManager', () => {
       await expect(manager.createThread('dup', tmpDir)).rejects.toThrow(/already exists/);
     });
 
+    it('persists 20 threads, rejects the 21st and reuses a deleted slot', async () => {
+      for (let i = 1; i < 20; i++) await manager.createThread(`thread-${i}`, tmpDir);
+      const before = manager.listThreads();
+      expect(before).toHaveLength(20); // The default thread occupies one slot.
+      const reloaded = await ThreadManager.initialize(tmpDir);
+      expect(reloaded.listThreads()).toEqual(before);
+      await expect(reloaded.createThread('overflow', tmpDir)).rejects.toThrow('Maximum 20 threads');
+      const deleted = before.find(thread => thread.name === 'thread-10')!;
+      await reloaded.deleteThread(deleted.id);
+      const replacement = await reloaded.createThread('replacement', tmpDir);
+      const saved = await ThreadManager.initialize(tmpDir);
+      expect(saved.listThreads()).toHaveLength(20);
+      expect(saved.getThread(deleted.id)).toBeUndefined();
+      expect(saved.getThread(replacement.id)).toEqual(replacement);
+      expect(saved.listThreads().filter(thread => thread.id !== replacement.id))
+        .toEqual(before.filter(thread => thread.id !== deleted.id));
+      await expect(saved.createThread('overflow-again', tmpDir)).rejects.toThrow('Maximum 20 threads');
+    });
+
     it('throws when MAX_THREADS reached', async () => {
       for (let i = 1; i < MAX_THREADS; i++) {
         await manager.createThread(`thread-${i}`, tmpDir);

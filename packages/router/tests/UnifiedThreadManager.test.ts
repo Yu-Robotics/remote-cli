@@ -255,8 +255,32 @@ describe('unified device and thread manager', () => {
       expect.objectContaining({ deviceId: 'b' }), expect.any(Function), false, threads.map(thread => thread.id));
     const limit = manager.newThread(binding('b')).catch(error => error);
     await manager.response('b', socket as any, { messageId: JSON.parse(socket.send.mock.calls.at(-1)[0]).messageId,
-      status: { threads: Array.from({ length: 10 }, (_, i) => ({ id: `thread-${i}`, name: i ? `thread-${i}` : 'default', status: 'idle' })) } });
+      status: { threads: Array.from({ length: 20 }, (_, i) => ({ id: `thread-${i}`, name: i ? `thread-${i}` : 'default', status: 'idle' })) } });
     expect((await limit).message).toContain('limit'); expect(command).toHaveBeenCalledOnce();
+  });
+
+  it('admits 20 threads per device, rejects 21 and admits a slot freed by deletion', async () => {
+    const a = connect('a', false), b = connect('b', false);
+    const request = async (id: string, socket: any, count: number) => {
+      const result = manager.newThread(binding(id)).catch(error => error);
+      await manager.response(id, socket, { messageId: JSON.parse(socket.send.mock.calls.at(-1)[0]).messageId,
+        status: { threads: Array.from({ length: count }, (_, i) => ({
+          id: `${id}-${i}`, name: i ? `thread-${i}` : 'default', status: 'idle',
+        })) } });
+      return result;
+    };
+    expect(await request('a', a, 19)).toContain('Creating');
+    expect((await request('a', a, 20)).message).toContain('limit');
+    expect(command).toHaveBeenCalledTimes(1);
+    // A full device does not spend another device's slots for the same owner.
+    expect(await request('b', b, 19)).toContain('Creating');
+    expect(command.mock.calls.at(-1)[1]).toBe('b');
+    expect((await request('b', b, 20)).message).toContain('limit');
+    expect(command).toHaveBeenCalledTimes(2);
+    // The fresh CLI catalog is authoritative after an independently confirmed deletion.
+    expect(await request('a', a, 19)).toContain('Creating');
+    expect(command).toHaveBeenCalledTimes(3);
+    expect(command.mock.calls.at(-1)[7]).toHaveLength(19);
   });
 
   it('rejects superseded new-thread intent and timed-out inventory without replay', async () => {
@@ -370,7 +394,7 @@ describe('unified device and thread manager', () => {
   });
 
   it('keeps response overflow linked to the exact device with refresh and thread pagination in its manager', async () => {
-    connect('a', false); connect('b', false); await inventory('b', 11); await sourceCard();
+    connect('a', false); connect('b', false); await inventory('b', 20); await sourceCard();
     const controls = manager.responseControls('owner', 'a', sourceElements)!;
     const response = (manager as any).responses.get(controls.token);
     expect([...response.offers.values()].filter((offer: any) => offer.op === 'select')).toHaveLength(10);
@@ -387,9 +411,22 @@ describe('unified device and thread manager', () => {
       .toEqual([expect.objectContaining({ binding: expect.objectContaining({ deviceId: 'b' }) })]);
     await click('detail');
     expect(JSON.stringify(patch.mock.calls.at(-1)[1])).toContain('Page 2 / 2');
-    expect(JSON.stringify(patch.mock.calls.at(-1)[1])).toContain('b Project 10');
+    expect(JSON.stringify(patch.mock.calls.at(-1)[1])).toContain('b Project 19');
+    const secondPage = [...detail.offers.values()].filter((offer: any) => offer.op === 'select');
+    expect(secondPage.map((offer: any) => offer.threadId)).toEqual(
+      Array.from({ length: 10 }, (_, index) => `b-thread-${index + 10}`));
+    expect(cardNodes(patch.mock.calls.at(-1)[1])).toBeLessThanOrEqual(180);
     expect(store.getUserBinding('owner')?.activeDeviceId).toBe('a');
     expect(command).not.toHaveBeenCalled();
+    const selecting = click('select');
+    const socket = sockets.get('b');
+    await manager.response('b', socket, { messageId: JSON.parse(socket.send.mock.calls.at(-1)[0]).messageId,
+      status: { threads: Array.from({ length: 20 }, (_, i) => ({ id: `b-thread-${i}`, name: i ? `b Project ${i}` : 'default', status: 'idle' })) } });
+    await selecting;
+    expect(bindings.getThreadSelection('owner', 'b')).toMatchObject({ status: 'valid', threadId: 'b-thread-19' });
+    const restored = new JsonStore(path.join(root, 'bindings.json'), 0); await restored.initialize();
+    expect(new BindingManager(restored).getThreadSelection('owner', 'b')).toMatchObject({ status: 'valid', threadId: 'b-thread-19' });
+    await restored.flush();
   });
 
   it.each([0, 1, 2, 3, 4, 7])('renders %i online devices adaptively without probing collapsed groups', async count => {
@@ -460,7 +497,7 @@ describe('unified device and thread manager', () => {
   });
 
   it.each(['fresh', 'stale', 'offline'])('preserves nested New and selection availability for %s inventories', async state => {
-    connect('a', false); connect('b', false); await inventory('b', 10);
+    connect('a', false); connect('b', false); await inventory('b', 20);
     if (state === 'stale') vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 31000);
     if (state === 'offline') hub.unregisterConnection('b');
     await manager.open('owner', 'b');

@@ -173,8 +173,8 @@ export interface ResponseMessage extends WSMessage {
   };
 }
 
-/** Maximum number of threads allowed per user (mirrors CLI-side MAX_THREADS). */
-export const MAX_THREADS = 10;
+/** Maximum number of threads per device, including default (mirrors CLI-side MAX_THREADS). */
+export const MAX_THREADS = 20;
 
 /**
  * Thread runtime summary.

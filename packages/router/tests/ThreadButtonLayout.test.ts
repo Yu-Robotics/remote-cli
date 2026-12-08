@@ -52,6 +52,9 @@ describe('shared thread button presentation', () => {
 
   it.each([
     [MAX_THREADS - 1, false, false, '+ New', false],
+    [10, false, false, '+ New', false],
+    [19, false, false, '+ New', false],
+    [20, false, false, '+ New (max)', true],
     [MAX_THREADS, false, false, '+ New (max)', true],
     [MAX_THREADS + 1, false, false, '+ New (max)', true],
     [MAX_THREADS, false, true, '+ New', false],

@@ -1,4 +1,4 @@
-import { buttonRows, packButtonRuns, threadButtonLabel, orderThreadsForDisplay, newThreadPresentation } from '../feishu/ThreadButtonLayout';
+import { THREADS_PER_PAGE, buttonRows, packButtonRuns, threadButtonLabel, orderThreadsForDisplay, newThreadPresentation } from '../feishu/ThreadButtonLayout';
 import { adaptiveDeviceLayout, withinCardBudget } from './AdaptiveDeviceLayout';
 import { randomUUID } from 'crypto';
 import type { WebSocket } from 'ws';
@@ -254,13 +254,13 @@ export class UnifiedThreadManager {
     const active = this.deps.store.getUserBinding(card.owner)?.activeDeviceId;
     const selected = this.deps.bindings.getThreadSelection(card.owner, device);
     const threads: any[] = [];
-    for (const thread of orderThreadsForDisplay(view.threads ?? []).slice(0, 10)) {
+    for (const thread of orderThreadsForDisplay(view.threads ?? []).slice(0, THREADS_PER_PAGE)) {
       const chosen = active === device && (selected.status === 'valid' ? selected.threadId === thread.id : selected.status === 'none' && thread.name === 'default');
       threads.push({ ...this.offer(card, threadButtonLabel(thread, chosen), { op: 'select', binding, threadId: thread.id }, !online), type: chosen ? 'primary' : 'default' });
     }
     const next = newThreadPresentation(view.threads?.length ?? 0, !online, view.stale);
     elements.push(...buttonRows([...threads, this.offer(card, next.label, { op: 'new', binding }, next.disabled)]));
-    const overflow = (view.threads?.length ?? 0) > 10;
+    const overflow = (view.threads?.length ?? 0) > THREADS_PER_PAGE;
     if (!card.response) elements.push(this.offer(card, 'Refresh threads', { op: 'refresh', binding }));
     if (!card.response || overflow) {
       elements.push(this.offer(card, overflow ? 'More threads' : 'Threads & device', { op: 'detail', binding }));
@@ -336,9 +336,9 @@ export class UnifiedThreadManager {
       elements.push(this.offer(card, 'All devices', { op: 'overview', page: 0 }), this.offer(card, 'Refresh', { op: 'refresh', binding }),
         this.offer(card, next.label, { op: 'new', binding }, next.disabled),
         this.offer(card, 'Edit alias', { op: 'alias', binding }), this.offer(card, 'Clear alias', { op: 'alias-clear', binding }));
-      const threads = orderThreadsForDisplay(view.threads ?? []), pages = Math.max(1, Math.ceil(threads.length / 10));
+      const threads = orderThreadsForDisplay(view.threads ?? []), pages = Math.max(1, Math.ceil(threads.length / THREADS_PER_PAGE));
       card.page = Math.min(card.page, pages - 1);
-      for (const thread of threads.slice(card.page * 10, card.page * 10 + 10)) {
+      for (const thread of threads.slice(card.page * THREADS_PER_PAGE, (card.page + 1) * THREADS_PER_PAGE)) {
         const chosen = active?.deviceId === card.device && (selected?.status === 'valid' ? selected.threadId === thread.id : selected?.status === 'none' && thread.name === 'default');
         elements.push(markdown(`${escapeDeviceLabel(threadButtonLabel(thread, chosen))} · ${thread.status}`),
           this.offer(card, 'Select', { op: 'select', binding, threadId: thread.id }, !route),

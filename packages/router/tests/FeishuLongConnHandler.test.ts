@@ -2446,7 +2446,7 @@ describe('FeishuLongConnHandler', () => {
       handler.workerContexts = cards;
       const id = cards.register({ openId: 'owner', deviceId: 'device', threadId: 't0', laneId: 'lane', generation: 1 })!;
       const control = workerContextControl(id);
-      const threads = Array.from({ length: 10 }, (_, index) => ({ id: `t${index}`, name: `thread-${index + 1}`, status: 'idle' as const }));
+      const threads = Array.from({ length: 20 }, (_, index) => ({ id: `t${index}`, name: `thread-${index + 1}`, status: 'idle' as const }));
       const controls = (handler as any).createThreadSwitchElements(threads, 't0', 'thread-1 · project');
       const prefix = Array.from({ length: total - 4 - (handler as any).countTaggedNodes(controls)
         - (handler as any).countTaggedNodes(control) }, (_, index) => ({ tag: 'markdown', content: `Body ${index}` }));
@@ -2559,8 +2559,22 @@ describe('FeishuLongConnHandler', () => {
       expect(getButtons(switched)[1]).toMatchObject({ type: 'primary', disabled: false });
     });
 
+    it.each([11, 19, 20])('keeps compact response controls truthful with %s threads', count => {
+      const threads = Array.from({ length: count }, (_, index) => ({
+        id: `synthetic-${index}`, name: `thread-${index + 1}`, status: 'idle' as const,
+      }));
+      const elements = (handler as any).createThreadSwitchElements(threads, threads.at(-1)!.id);
+      const buttons = getButtons(elements);
+      expect(buttons.filter((button: any) => button.behaviors[0].value.action === 'switch_thread')).toHaveLength(10);
+      expect(buttons.at(-1)).toMatchObject({ disabled: count === 20,
+        text: { content: count === 20 ? '+ New (max)' : '+ New' } });
+      expect(JSON.stringify(elements)).toContain(`Showing 10 of ${count} threads`);
+      expect(JSON.stringify(elements)).toContain('/thread');
+      expect((handler as any).countTaggedNodes(elements)).toBeLessThanOrEqual(180);
+    });
+
     it('keeps all thread controls together at a continuation boundary and after switching', async () => {
-      const threads = Array.from({ length: 10 }, (_, index) => ({
+      const threads = Array.from({ length: 20 }, (_, index) => ({
         id: `t${index}`, name: `thread-${index + 1}`, status: 'idle' as const,
       }));
       const content = Array.from({ length: 165 }, () => ({ tag: 'markdown', content: 'Result' }));
@@ -3905,6 +3919,28 @@ describe('FeishuLongConnHandler', () => {
   });
 
   describe('handleSlashCommandPassthrough', () => {
+    it.each([10, 19, 20])('checks the destination device catalog when creating with %s existing threads', async count => {
+      const device = { deviceId: 'synthetic-device' };
+      mockBindingManager.getUserBinding.mockResolvedValue({ devices: [device] });
+      mockBindingManager.getActiveDevice.mockResolvedValue(device);
+      mockConnectionHub.isDeviceOnline.mockReturnValue(true);
+      mockConnectionHub.sendToDevice.mockResolvedValue(true);
+      mockClient.im.message.create.mockResolvedValue({ data: { message_id: 'synthetic-card' } });
+      handler.onNewThreadCatalog = vi.fn(async () => Array.from({ length: count }, (_, i) => ({
+        id: `thread-${i}`, name: i ? `thread-${i}` : 'default', status: 'idle' as const,
+      })));
+      const reply = vi.spyOn(handler as any, 'replyToMessage').mockResolvedValue(undefined);
+      await (handler as any).handleSlashCommandPassthrough('synthetic-owner', 'synthetic-message', '/thread new', '/thread');
+      expect(handler.onNewThreadCatalog).toHaveBeenCalledWith('synthetic-owner', device.deviceId);
+      if (count === 20) {
+        expect(mockConnectionHub.sendToDevice).not.toHaveBeenCalled();
+        expect(reply).toHaveBeenCalledWith('synthetic-message', expect.stringContaining('thread limit'));
+      } else {
+        expect(mockConnectionHub.sendToDevice).toHaveBeenCalledWith(device.deviceId,
+          expect.objectContaining({ content: '/thread new', isSlashCommand: true }));
+      }
+    });
+
     it.each(['default', 'selected', 'reply', 'app', 'old peer', 'replaced peer'])('forwards ordinary text with the correct recovery authority: %s', async target => {
       const device = { deviceId: 'fixture-device' };
       mockBindingManager.getUserBinding.mockResolvedValue({ devices: [device] });
