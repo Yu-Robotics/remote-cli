@@ -57,9 +57,11 @@ export function bootIdentity(): BootIdentity {
   } else if (process.platform === 'darwin') {
     boot = execFileSync('/usr/sbin/sysctl', ['-n', 'kern.bootsessionuuid'], { encoding: 'utf8', timeout: 5000 }).trim();
   } else if (process.platform === 'win32') {
+    // Cold PowerShell/CIM startup can exceed ten seconds on a busy Windows host.
+    // Keep a finite deadline and propagate failure; never infer a boot identity.
     boot = execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command',
       '(Get-CimInstance Win32_OperatingSystem).LastBootUpTime.ToUniversalTime().ToString("o")'],
-    { encoding: 'utf8', timeout: 10_000, windowsHide: true }).trim();
+    { encoding: 'utf8', timeout: 30_000, windowsHide: true }).trim();
   } else throw new Error('Delegation crash recovery is unsupported on this operating system');
   if (!boot || boot.length > 256 || !host || !namespace) throw new Error('Delegation boot identity is unavailable');
   return cachedBoot = { host, boot, namespace };

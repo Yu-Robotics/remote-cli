@@ -24,6 +24,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Recover interrupted archive publication without adopting foreign links; reuse unchanged historical evidence, resume ready-lane removal in bounded slices, and keep repository waits outside global delegation admission.
 - Bound archive capture, fair background retries and reference-safe collection of unexposed derived evidence. Historical or interrupted captures retain independent edits; quota pressure never authorizes their erasure.
 
+### Compatibility
+- Allow bounded cold Windows CIM boot-identity discovery while preserving failure fencing. Use a Git-version-independent merge-state fixture and align native integration test deadlines with the complete release matrix.
+
 ## [1.6.323] - 2026-12-07
 
 ### Fixed

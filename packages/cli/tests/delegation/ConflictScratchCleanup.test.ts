@@ -57,7 +57,12 @@ describe.skipIf(process.platform !== 'linux')('production failed-integration cle
       if (kind === 'branch') await runGit(r.directory, ['symbolic-ref', 'HEAD', 'refs/heads/synthetic-active-resolution']);
       const artifact = await read(f.artifactFile);
       if (kind === 'head') await runGit(r.directory, ['update-ref', '--no-deref', 'HEAD', artifact.output]);
-      if (kind === 'merge') await runGit(r.directory, ['update-ref', 'MERGE_HEAD', artifact.input.commit]);
+      if (kind === 'merge') {
+        // MERGE_HEAD is a pseudoref; recent Git versions reject update-ref for it.
+        const mergeHead = await gitText(r.directory, ['rev-parse', '--git-path', 'MERGE_HEAD']);
+        await fs.writeFile(path.resolve(r.directory, mergeHead), artifact.input.commit + '\n');
+        expect(await gitText(r.directory, ['rev-parse', 'MERGE_HEAD'])).toBe(artifact.input.commit);
+      }
       if (kind === 'missing-export') await write(f.artifactFile, { ...artifact, exports: [{ path: 'report.txt', sha256: 'a'.repeat(64), bytes: 1 }] });
       await expect(f.cleanup().close(r.id, r.source)).rejects.toThrow();
       expect(await exists(r.directory)).toBe(true); expect(await exists(evidence(r.id))).toBe(false);
