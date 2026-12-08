@@ -31,7 +31,13 @@ export interface CodexDeletionTarget {
 }
 export type NativeSessionDeletionTarget = CodexDeletionTarget | OwnedHistoryTarget | OpenCodeDeletionTarget | DshDeletionTarget | AgyDeletionTarget | ZCodeOwnedTarget;
 export type NativeDeletionState = 'pending' | 'waiting-exit' | 'held' | 'unsupported' | 'uncertain' | 'deleted';
-export interface NativeDeletionResult { state: NativeDeletionState; reason: string }
+export type NativeDeletionHoldCode = 'missing-or-conflicting-identity';
+export const NATIVE_IDENTITY_HOLD_REASON = 'Exact owned native session creation identity is unavailable or conflicting';
+export interface NativeDeletionResult { state: NativeDeletionState; reason: string; code?: NativeDeletionHoldCode }
+export function isIdentityOnlyNativeHold(result: NativeDeletionResult | undefined): boolean {
+  return result?.state === 'held' && (result.code === 'missing-or-conflicting-identity'
+    || result.code === undefined && result.reason === NATIVE_IDENTITY_HOLD_REASON);
+}
 export interface NativeDeletionRequest {
   version: 1; threadId: string; throughGeneration: number; home: NativeDirectoryIdentity;
 }

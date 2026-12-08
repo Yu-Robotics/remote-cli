@@ -709,6 +709,20 @@ preserved. Active workers, conflicting ownership, and unsafe filesystem boundari
 remain excluded from automatic removal. macOS and Windows retain their existing
 conservative workspace policy. This behavior requires a CLI upgrade.
 
+From CLI 1.6.324 on supported Linux filesystems, background maintenance reclaims
+confirmed disposable leftovers across repositories, including retired workspaces,
+verified interrupted removals and empty failed exports. Exact worker-group exit,
+source identity, durable output and exclusive ownership remain required; a collection
+timestamp alone is not exit proof. Native history and permanent retirement are preserved.
+Failed merge scratch is compactly archived before removal, preserving original artifacts,
+conflict stages and independent bytes. Pending Apply retries create fresh scratch;
+retained/applied Apply semantics are unchanged. Historical or interrupted archives are
+not evicted merely because an artifact was applied. Only freshly generated, unexposed
+failed-merge evidence may expire after 30 days or after confirmed application/delivery;
+original worker output remains durable. Bounded quotas and automatic backoff retain
+uncertain or valuable data, and supported-platform restrictions remain in force.
+A Router-only upgrade does not perform this local CLI maintenance.
+
 From CLI 1.6.322, startup schedules background recovery of eligible failed
 checkouts across all repositories, threads and workspace generations, without a
 conversation or manual command. It does not wait for deletion before connecting, and long removals do not block

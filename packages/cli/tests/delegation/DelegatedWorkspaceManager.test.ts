@@ -142,7 +142,7 @@ describe('owned worktrees and explicit artifact integration', { timeout: 30_000 
     expect(await gitText(source.root, ['rev-parse', 'HEAD'])).toBe(fixture.head);
   });
 
-  it('merges independent committed worker outputs but leaves conflicting changes in a recovery worktree', async () => {
+  it('merges independent outputs and closes a disposable failed integration attempt', async () => {
     const baseline = await manager.baseline(source);
     const first = await prepare();
     const { lane } = await lanes.acquire({ threadId: owner.threadId, backend: 'dsh', workingDirectory: source.cwd, workspaceGeneration: 0 });
@@ -158,7 +158,14 @@ describe('owned worktrees and explicit artifact integration', { timeout: 30_000 
     const conflicts = await apply(second);
     expect(conflicts).toMatchObject({ applied: false, conflicts: ['source.txt'], disposition: 'pending' });
     expect(await fs.readFile(path.join(source.cwd, 'source.txt'))).toEqual(before);
-    expect(await fs.readFile(path.join(conflicts.recoveryDirectory, 'source.txt'), 'utf8')).toContain('<<<<<<<');
+    if (process.platform === 'linux') {
+      expect(conflicts.scratchReclaimed).toBe(true);
+      expect(conflicts.recoveryDirectory).toBeUndefined();
+      const directory = path.join(fixture.directory, 'workspaces', 'failed-integrations', conflicts.failedAttempt);
+      const intent = JSON.parse(await fs.readFile(path.join(directory, 'intent.json'), 'utf8'));
+      const saved = intent.files.find((file: { name: string }) => file.name === 'source.txt');
+      expect(await fs.readFile(path.join(directory, saved.capture), 'utf8')).toContain('<<<<<<<');
+    } else expect(await fs.readFile(path.join(conflicts.recoveryDirectory, 'source.txt'), 'utf8')).toContain('<<<<<<<');
     expect(await gitText(source.root, ['ls-files', '-u'])).toBe('');
   }, 30_000);
 

@@ -1,3 +1,5 @@
+import { permitsFailedWorkspaceDisposal, permitsWorkspaceReclamation } from './WorkspaceExitProof';
+import { NATIVE_IDENTITY_HOLD_REASON } from './NativeSessionDeletion';
 import { CAPTURE_FAILURE_REASONS } from './WorkspaceDisposal';
 import { OutputLinks } from '../output/OutputLinks';
 import type { VerifiedOutputExport } from '../output/OutputSnapshots';
@@ -458,7 +460,7 @@ export class DelegationManager {
     const operation = (async () => {
       await this.ensureOwnership();
       await this.laneStore.initialize();
-      let failed = 0, removed = 0;
+      let failed = 0, removed = 0, scratchHasMore = false, reclamationHasMore = false;
       if (!this.workspaceMaintenanceItems.length) {
         const page = await this.workspaceManager.nextMaintenancePage();
         this.workspaceMaintenanceItems = page.items;
@@ -474,6 +476,23 @@ export class DelegationManager {
         try {
           if (item.discarded || item.checkoutState === 'reclaimed') await this.workspaceManager.clearMaintenanceRetry(item.taskId);
           await this.retireMissingArtifactObligations([item]);
+          if (item.discarded && !this.isTaskOwnedOrQuarantined(item.taskId, item.cwd)) {
+            const admitted = await this.withAdmission(async () => {
+              if (this.stopping || this.maintenanceLanes.has(item.laneId) || this.isTaskOwnedOrQuarantined(item.taskId, item.cwd)) return false;
+              const lane = await this.laneStore.getLane(item.laneId);
+              if (lane && ['running', 'preparing'].includes(lane.state)) return false;
+              this.maintenanceLanes.add(item.laneId); return true;
+            });
+            if (admitted) {
+              const checkActive = () => {
+                if (this.stopping || !this.maintenanceLanes.has(item.laneId) || this.isTaskOwnedOrQuarantined(item.taskId, item.cwd)) {
+                  throw new Error('Failed export maintenance admission changed');
+                }
+              };
+              try { if (await this.workspaceManager.reconcileEmptyFailedExport(item.laneId, item.taskId, checkActive)) removed++; }
+              finally { this.maintenanceLanes.delete(item.laneId); }
+            }
+          }
           if (item.discarded || item.retired || item.recovery || item.checkoutState === 'reclaimed'
             || this.isTaskOwnedOrQuarantined(item.taskId, item.cwd)) continue;
           const lane = await this.withAdmission(async () => {
@@ -485,22 +504,53 @@ export class DelegationManager {
           });
           if (!lane || lane.threadId !== item.threadId || lane.workingDirectory !== item.cwd
             || lane.workspaceGeneration !== item.workspaceGeneration || ['running', 'preparing'].includes(lane.state)
-            || lane.nativeDeleteRequested || lane.contextResetPending || lane.nativeMaintenanceExitUnconfirmed
+            || lane.nativeDeleteRequested && !(this.failedArtifactCandidate(item) ? permitsFailedWorkspaceDisposal(lane) : permitsWorkspaceReclamation(lane))
+            || lane.contextResetPending || lane.nativeMaintenanceExitUnconfirmed
             || lane.nativeHistoryExitUnconfirmed) continue;
-          if (this.failedArtifactCandidate(item)) {
+          if (item.cleanup?.reason === 'lfs-payload-unverified' && permitsWorkspaceReclamation(lane)
+            && await this.workspaceManager.maintenanceRetryDue(item.taskId)) {
+            await this.workspaceManager.recordMaintenanceRetry(item.taskId);
+            if (await this.workspaceManager.revalidateLfsHold(item.laneId, item.taskId)) {
+              if (await this.workspaceManager.reclaim(item.taskId)) removed++;
+            } else failed++;
+          } else if (this.failedArtifactCandidate(item)) {
             if (await this.workspaceManager.maintenanceRetryDue(item.taskId)) {
               if (await this.discardUnavailableArtifacts([item])) removed++; else failed++;
             }
           } else if (item.disposalPolicy === 1 && item.recoverable && item.exitConfirmed && !item.blocked
             && !item.pendingTaskId && ['applied', 'retained'].includes(item.disposition ?? '')
             && await this.workspaceManager.maintenanceRetryDue(item.taskId)) {
-            await this.workspaceManager.recordMaintenanceRetry(item.taskId);
-            if (await this.workspaceManager.reclaim(item.taskId)) removed++; else failed++;
+            if (await this.workspaceManager.reclaim(item.taskId)) removed++;
+            else {
+              const current = await this.workspaceManager.getLaneCloseout(item.laneId);
+              const continuation = current?.taskId === item.taskId && current.checkoutState === 'reclaiming'
+                && current.cleanup?.reason === 'partial-recovery-yield' && current.cleanup.retryable;
+              // Budget yields are progress, not safety failures. Keep the short cadence without
+              // consuming the persisted failure backoff, and reserve again on the next page.
+              await this.workspaceManager.recordMaintenanceRetry(item.taskId, continuation);
+              if (continuation) reclamationHasMore = true; else failed++;
+            }
           }
         } catch { failed++; }
         finally { if (reserved) this.maintenanceLanes.delete(item.laneId); }
       }
-      return { removed, failed, hasMore: this.workspaceMaintenanceHasMore || !!this.workspaceMaintenanceItems.length };
+      if (!this.stopping) {
+        const scratch = await this.workspaceManager.maintainIntegrationScratch(record =>
+          !this.stopping && !this.isTaskOwnedOrQuarantined(record.taskId, record.source.cwd), 4, async (record, operation) => {
+            const admitted = await this.withAdmission(async () => {
+              if (this.stopping || this.maintenanceLanes.has(record.laneId)
+                || this.isTaskOwnedOrQuarantined(record.taskId, record.source.cwd)) return false;
+              const lane = await this.laneStore.getLane(record.laneId);
+              if (lane && (['running', 'preparing'].includes(lane.state) || lane.nativeDeletion?.state === 'pending')) return false;
+              this.maintenanceLanes.add(record.laneId); return true;
+            });
+            if (!admitted) return false;
+            try { return await operation(); }
+            finally { this.maintenanceLanes.delete(record.laneId); }
+          });
+        removed += scratch.removed; failed += scratch.held; scratchHasMore = scratch.hasMore;
+      }
+      return { removed, failed, hasMore: this.workspaceMaintenanceHasMore || !!this.workspaceMaintenanceItems.length || scratchHasMore || reclamationHasMore };
     })();
     this.workspaceMaintenance = operation;
     try { return await operation; } finally { this.workspaceMaintenance = undefined; }
@@ -1070,6 +1120,8 @@ export class DelegationManager {
           const acquired = await this.withAdmission(async () => {
             await this.ensureOwnership();
             assertStartable();
+            // Keep availability observation and the preparing transition inside the same
+            // admission gate used by maintenance reservations.
             return this.laneStore.acquire(identity, { ...(source ? { pooled: true } : {}),
               excluded: new Set([...this.maintenanceLanes, ...(source ? await this.workspaceManager.unavailableLanes() : [])]) });
           });
@@ -1890,7 +1942,7 @@ ${prompt}`));
         } else if (lane.nativeGroupExitGeneration !== (lane.contextGeneration ?? 0)) {
           result = { state: 'waiting-exit', reason: 'Owned worker process-group exit is unconfirmed' };
         } else if ((!lane.nativeSession && !lane.nativeSessionHistory?.length) || lane.nativeSessionConflict) {
-          result = { state: 'held', reason: 'Exact owned native session creation identity is unavailable or conflicting' };
+          result = { state: 'held', code: 'missing-or-conflicting-identity', reason: NATIVE_IDENTITY_HOLD_REASON };
         } else {
           result = { state: 'deleted', reason: 'All owned native session identities were deleted' };
           const targets = [...(lane.nativeSessionHistory ?? []), ...(lane.nativeSession ? [lane.nativeSession] : [])];
@@ -1955,7 +2007,7 @@ ${prompt}`));
       if (this.scopes.size || this.detachedScopes.size || this.running || this.workspaces.size) return { removed: 0, failed: 0 };
       await this.retireRequestedNativeSessions();
       await this.workspaceManager.retryReclamation({ limit: 25,
-        excludedLaneIds: new Set((await this.laneStore.nativeDeletionCandidates(true)).map(lane => lane.id)) });
+        excludedLaneIds: new Set((await this.laneStore.nativeDeletionCandidates(true)).filter(lane => !permitsWorkspaceReclamation(lane)).map(lane => lane.id)) });
       return this.removeWorkerLanes(await this.laneStore.cleanupCandidates(), true);
     });
     this.maintenance = operation;
@@ -2114,7 +2166,7 @@ ${prompt}`));
       this.disposalReservations.add(item.taskId);
       try {
         const lane = await this.laneStore.getLane(item.laneId);
-        if (!lane || lane.state !== 'dirty' || lane.nativeDeleteRequested || lane.contextResetPending
+        if (!lane || lane.state !== 'dirty' || !permitsFailedWorkspaceDisposal(lane) || lane.contextResetPending
           || lane.nativeHistoryExitUnconfirmed || lane.nativeMaintenanceExitUnconfirmed) continue;
         if (!await this.workspaceManager.maintenanceRetryDue(item.taskId)) continue;
         attempted++;

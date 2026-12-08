@@ -303,6 +303,7 @@ describe('legacy verified worker checkout reclamation and recreation', { timeout
     await intent();
     if (condition === 'removed') await runGit(fixture.root, ['worktree', 'remove', workspace.directory]);
     manager = new DelegatedWorkspaceManager(path.join(fixture.directory, 'workspaces'));
+    expect((await manager.unavailableLanes()).has(lane.id)).toBe(false);
     expect((await recreate()).cwd).toBe(workspace.cwd);
     expect(await record()).toMatchObject({ checkoutState: 'present' });
   });

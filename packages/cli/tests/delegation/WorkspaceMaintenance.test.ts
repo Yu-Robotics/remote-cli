@@ -39,6 +39,11 @@ describe('global workspace maintenance inventory and lifecycle', () => {
     }
     return records;
   }
+  it('keeps the short cadence for scratch backlog after the workspace cursor ends', async () => {
+    vi.spyOn(manager.workspaceManager, 'nextMaintenancePage').mockResolvedValue({ items: [], held: 0, hasMore: false });
+    vi.spyOn(manager.workspaceManager, 'maintainIntegrationScratch').mockResolvedValue({ removed: 0, held: 0, hasMore: true });
+    expect(await manager.reconcileWorkspacePage()).toEqual({ removed: 0, failed: 0, hasMore: true });
+  });
   it('accepts DT_UNKNOWN entries only after lstat validation and refuses a symlink record', async context => {
     const records = await seed(1);
     const original = fs.opendir.bind(fs);
@@ -182,11 +187,27 @@ describe('global workspace maintenance inventory and lifecycle', () => {
       clock++; expect(await restored.maintenanceRetryDue(task)).toBe(true);
     }
   });
+  it('keeps continuation retries short across restart without erasing genuine failure backoff', async () => {
+    await seed(0); const task = randomUUID(); let clock = Date.now(); vi.spyOn(Date, 'now').mockImplementation(() => clock);
+    await manager.workspaceManager.recordMaintenanceRetry(task);
+    clock += 60_000;
+    for (let slice = 0; slice < 5; slice++) {
+      const restored = new DelegatedWorkspaceManager(root);
+      await restored.recordMaintenanceRetry(task, true);
+      const retry = JSON.parse(await fs.readFile(path.join(root, 'reclamation-retries', `${task}.json`), 'utf8'));
+      expect(retry.attempts).toBe(1);
+      clock += 9_999; expect(await restored.maintenanceRetryDue(task)).toBe(false);
+      clock++; expect(await new DelegatedWorkspaceManager(root).maintenanceRetryDue(task)).toBe(true);
+    }
+    await manager.workspaceManager.recordMaintenanceRetry(task);
+    clock += 299_999; expect(await manager.workspaceManager.maintenanceRetryDue(task)).toBe(false);
+    clock++; expect(await manager.workspaceManager.maintenanceRetryDue(task)).toBe(true);
+  });
   const mockPage = () => {
     const item: WorkspaceArtifactSummary = { taskId: randomUUID(), laneId: randomUUID(), threadId: 'old-parent', cwd: home,
       workspaceGeneration: 3, failedCollection: true, recoverable: false, checkoutState: 'present', disposalPolicy: 1 };
     vi.spyOn(manager.workspaceManager, 'nextMaintenancePage').mockResolvedValue({ items: [item], hasMore: false, held: 0 });
-    vi.spyOn(manager.laneStore, 'getLane').mockResolvedValue({ id: item.laneId, state: 'dirty', threadId: item.threadId,
+    vi.spyOn(manager.laneStore, 'getLane').mockResolvedValue({ id: item.laneId, state: 'dirty', contextGeneration: 0, shutdownConfirmedGeneration: 0, nativeGroupExitGeneration: 0, threadId: item.threadId,
       workspaceGeneration: item.workspaceGeneration, workingDirectory: home } as any);
     vi.spyOn(manager.workspaceManager, 'maintenanceRetryDue').mockResolvedValue(true);
     vi.spyOn(manager.workspaceManager, 'recordMaintenanceRetry').mockResolvedValue();

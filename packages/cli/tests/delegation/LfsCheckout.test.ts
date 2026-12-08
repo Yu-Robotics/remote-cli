@@ -189,6 +189,88 @@ describe.skipIf(!nativeLfs)('local LFS checkout recovery proof', { timeout: 30_0
     expect(await fs.readFile(file())).toEqual(payload);
   });
 
+  async function staleHold() {
+    await fs.writeFile(file(), pointer(payload));
+    await runGit(workspace.directory, ['add', 'asset.bin']);
+    await manager.confirmWorkerExit(workspace, 0);
+    await fs.unlink(object());
+    await expect(collect()).rejects.toThrow('lfs-payload-unverified');
+    const artifactFile = path.join(storage(), 'artifacts', workspace.taskId + '.json');
+    await manager.preserveLane(workspace.laneId);
+    // Seed the historical delivered-but-unverified schema; current Apply correctly refuses it.
+    const artifact = JSON.parse(await fs.readFile(artifactFile, 'utf8'));
+    artifact.disposition = 'applied'; await fs.writeFile(artifactFile, JSON.stringify(artifact));
+    const laneFile = path.join(storage(), 'lanes', workspace.laneId + '.json');
+    const saved = JSON.parse(await fs.readFile(laneFile, 'utf8')); delete saved.pendingTaskId;
+    await fs.writeFile(laneFile, JSON.stringify(saved));
+    await fs.writeFile(object(), payload);
+    const native = path.join(fixture.directory, 'delegation-workers', workspace.laneId + '.json');
+    await fs.mkdir(path.dirname(native), { recursive: true });
+    const lane = { id: workspace.laneId, threadId: workspace.threadId, workingDirectory: workspace.source.cwd,
+      workspaceGeneration: workspace.workspaceGeneration, state: 'dirty', contextGeneration: 0,
+      shutdownConfirmedGeneration: 0, nativeGroupExitGeneration: 0, nativeDeleteRequested: true,
+      nativeDeletion: { state: 'deleted', reason: 'Synthetic exact deletion' } };
+    await fs.writeFile(native, JSON.stringify(lane));
+    return { native, lane, artifactFile, artifact };
+  }
+  it('revalidates a stale LFS hold only after full byte proof and exact group exit', async () => {
+    const { native } = await staleHold(), before = await fs.readFile(native);
+    expect(await manager.revalidateLfsHold(workspace.laneId, workspace.taskId)).toBe(true);
+    expect(await manager.reclaim(workspace.taskId)).toBe(true);
+    await expect(fs.lstat(workspace.directory)).rejects.toHaveProperty('code', 'ENOENT');
+    expect(await fs.readFile(native)).toEqual(before); expect(await fs.readFile(object())).toEqual(payload);
+  });
+  it.each(['missing-group', 'wrong-group', 'pending-delete', 'waiting-exit'])('refuses %s despite a collection closeout timestamp', async reason => {
+    const { native, lane, artifact } = await staleHold();
+    expect(artifact.closeout.exitConfirmedAt).toBeGreaterThan(0);
+    if (reason === 'missing-group') delete (lane as any).nativeGroupExitGeneration;
+    if (reason === 'wrong-group') lane.nativeGroupExitGeneration = 1;
+    if (reason === 'pending-delete') lane.nativeDeletion.state = 'pending';
+    if (reason === 'waiting-exit') lane.nativeDeletion.state = 'waiting-exit';
+    await fs.writeFile(native, JSON.stringify(lane));
+    await expect(manager.revalidateLfsHold(workspace.laneId, workspace.taskId)).rejects.toThrow();
+    expect(await fs.readFile(file())).toEqual(pointer(payload));
+    expect((await fs.lstat(workspace.directory)).isDirectory()).toBe(true);
+  });
+  it('resumes the artifact-first update after interruption without clearing a hold prematurely', async () => {
+    const { artifactFile } = await staleHold();
+    const rename = fs.rename.bind(fs); let hit = false;
+    const spy = vi.spyOn(fs, 'rename').mockImplementation(async (source, target) => {
+      await rename(source, target);
+      if (!hit && target === artifactFile) { hit = true; throw new Error('Synthetic artifact receipt interruption'); }
+    });
+    await expect(manager.revalidateLfsHold(workspace.laneId, workspace.taskId)).rejects.toThrow(); spy.mockRestore();
+    expect(hit).toBe(true);
+    expect((JSON.parse(await fs.readFile(path.join(storage(), 'lanes', workspace.laneId + '.json'), 'utf8'))).blocked).toBe(true);
+    expect(await manager.revalidateLfsHold(workspace.laneId, workspace.taskId)).toBe(true);
+    expect(await manager.reclaim(workspace.taskId)).toBe(true);
+  });
+
+  it.each([false, true])('partial unregistered recovery verifies surviving shared LFS bytes (corrupt=%s)', async corrupt => {
+    await staleHold(); expect(await manager.revalidateLfsHold(workspace.laneId, workspace.taskId)).toBe(true);
+    const artifact = JSON.parse(await fs.readFile(path.join(storage(), 'artifacts', workspace.taskId + '.json'), 'utf8'));
+    const fileName = path.join(storage(), 'lanes', workspace.laneId + '.json');
+    const saved = JSON.parse(await fs.readFile(fileName, 'utf8'));
+    saved.checkoutState = 'reclaiming'; saved.reclamation = { taskId: artifact.taskId, output: artifact.output, tree: artifact.tree };
+    await fs.writeFile(fileName, JSON.stringify(saved));
+    const gitdir = (await fs.readFile(path.join(workspace.directory, '.git'), 'utf8')).trim().slice(8);
+    await fs.unlink(path.join(workspace.directory, '.git')); await fs.rm(gitdir, { recursive: true });
+    if (corrupt) await fs.writeFile(object(), 'corrupt synthetic payload');
+    expect(await manager.reclaim(workspace.taskId)).toBe(!corrupt);
+    expect(await fs.lstat(workspace.directory).then(() => true, error => { if (error.code === 'ENOENT') return false; throw error; })).toBe(corrupt);
+    expect(await fs.readFile(object())).toEqual(corrupt ? Buffer.from('corrupt synthetic payload') : payload);
+  });
+
+  it('charges pointer and shared payload reads to an optional bounded recovery budget', async () => {
+    await fs.writeFile(file(), pointer(payload)); let bytes = 0;
+    await verifier().verify(file(), await blob(), '100644', count => { bytes += count; });
+    expect(bytes).toBe(pointer(payload).length + payload.length);
+    await expect(verifier().verify(file(), await blob(), '100644', count => {
+      if (count > pointer(payload).length) throw new Error('Synthetic shared-read budget exhausted');
+    })).rejects.toThrow('lfs-payload-unverified');
+    expect(await fs.readFile(object())).toEqual(payload);
+  });
+
   it('does not itself recreate a missing object from materialized checkout bytes', async () => {
     await fs.unlink(object());
     await expect(verifier().verify(file(), await blob(), '100644')).rejects.toThrow('lfs-payload-unverified');

@@ -11,6 +11,10 @@ export function testWorkerLimits(parallelism: number) {
 const workers = testWorkerLimits(os.availableParallelism?.() ?? os.cpus().length);
 
 export const realGitTestFiles = [
+  'tests/delegation/CleanupRevision.test.ts',
+  'tests/delegation/CleanupContinuity.test.ts',
+  'tests/delegation/AutomaticCleanup.test.ts',
+  'tests/delegation/ConflictScratchCleanup.test.ts',
   'tests/delegation/GitCheckpoint.test.ts',
   'tests/delegation/SharedSymlinks.test.ts',
   'tests/delegation/gitFixture.test.ts',

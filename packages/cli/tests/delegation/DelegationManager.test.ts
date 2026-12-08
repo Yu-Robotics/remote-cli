@@ -1852,6 +1852,7 @@ describe('managed agent delegation', () => {
       vi.spyOn(manager.laneStore, 'getLane').mockImplementation(async id => {
         const item = items.find(value => value.laneId === id);
         return item ? { id, state: 'dirty', threadId: item.threadId, workingDirectory: item.cwd,
+          contextGeneration: 0, shutdownConfirmedGeneration: 0, nativeGroupExitGeneration: 0,
           workspaceGeneration: item.workspaceGeneration } as any : undefined;
       });
       // Scheduling uses synthetic inventory; real disposal guards have separate regressions.

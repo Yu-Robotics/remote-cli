@@ -13,6 +13,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 - Corrected deployment, protocol, security, backend-switching, and release instructions; marked superseded plans and test reports as historical.
 
+## [1.6.324] - 2026-12-08
+
+### Fixed
+- Reclaim eligible retired delegation workspaces across repositories under exact process-exit, source, artifact and ownership proofs; preserve native history, retirement flags and uncertain recovery state.
+- Reserve independently copied durable artifact backups before removal. Resume interrupted partial checkout removal using immutable Git modes, blob bytes and LFS payload verification, without changing the source index.
+- Revalidate stale LFS holds only with exact worker-group exit proof; remove only identity-bound empty failed exports with nonrecursive removal.
+- Preserve failed integration evidence as bounded compact archives before reclaiming scratch worktrees. Pending retries use fresh scratch; retained and applied artifacts keep their existing no-op semantics.
+- Keep partially reclaimed ready lanes out of foreground acquisition until recovery completes; continue bounded removal slices without consuming safety-failure retries or delaying new work.
+- Recover interrupted archive publication without adopting foreign links; reuse unchanged historical evidence, resume ready-lane removal in bounded slices, and keep repository waits outside global delegation admission.
+- Bound archive capture, fair background retries and reference-safe collection of unexposed derived evidence. Historical or interrupted captures retain independent edits; quota pressure never authorizes their erasure.
+
 ## [1.6.323] - 2026-12-07
 
 ### Fixed

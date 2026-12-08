@@ -1,3 +1,7 @@
+import { ConflictScratchCleanup } from './ConflictScratchCleanup';
+import { readCleanupFile } from './ExclusiveCleanupFile';
+import { permitsWorkspaceReclamation } from './WorkspaceExitProof';
+import { partialRefState, removePartialReclaim } from './PartialReclaimRecovery';
 import { SharedLinkCapture, parseSharedSymlinkGrants, validateSharedLocations, readNativeSharedLink, sharedLinkBlob, type SharedLinkOptions } from './SharedSymlinks';
 import { AsyncLocalStorage } from 'async_hooks';
 import type { DelegationOwnership } from './DelegationOwnership';
@@ -19,6 +23,7 @@ import { settleWorkspaceExports } from './WorkspaceExportTransaction';
 import { assertDisposableTree, exportWorkspaceFiles, verifyWorkspaceExports, type WorkspaceExport,
   WorkspaceCleanupError, MANUAL_RECOVERY_REASONS } from './WorkspaceDisposal';
 
+const sameSource = (a: DelegatedWorkspaceSource, b: DelegatedWorkspaceSource) => JSON.stringify(a) === JSON.stringify(b);
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const RECORD_BYTES = 128 * 1024;
 const INVENTORY_LIMIT = 10_000;
@@ -89,6 +94,9 @@ export interface IntegrationScratchReceipt {
   state: 'allocating' | 'present' | 'conflict' | 'cleanup-pending' | 'reclaimed';
   updatedAt: number;
   holdReason?: string;
+  failedAttempt?: string;
+  archiveState?: 'gc-reclaimed' | 'retained';
+  archiveGcHash?: string;
 }
 
 export interface DelegatedWorkspaceSource {
@@ -123,7 +131,7 @@ export interface DelegatedWorkspace {
   failedCollection?: { taskId: string; state: 'failed' | 'cancelled' | 'timed_out' | 'interrupted' };
 }
 
-interface Artifact {
+export interface Artifact {
   taskId: string;
   laneId: string;
   threadId: string;
@@ -229,10 +237,20 @@ export class DelegatedWorkspaceManager {
         const record = await this.read<DelegatedWorkspace>('lanes', id);
         if (!record || record.blocked || record.pendingTaskId || record.cleanup
           && !(record.checkoutState === 'reclaiming' && record.cleanup.retryable)) blocked.add(id);
-        else this.assertLifecycle(record);
+        else {
+          this.assertLifecycle(record);
+          if (await this.partialReclamationPending(record)) blocked.add(id);
+        }
       } catch { blocked.add(id); }
     }
     return blocked;
+  }
+
+  /** An unfinished physical removal must finish before acquisition changes its exit generation. */
+  private async partialReclamationPending(workspace: DelegatedWorkspace): Promise<boolean> {
+    return workspace.checkoutState === 'reclaiming'
+      && (workspace.cleanup?.reason === 'partial-recovery-yield'
+        || await this.pathExists(workspace.directory) && !await this.pathExists(path.join(workspace.directory, '.git')));
   }
 
   async prepare(lane: DelegatedWorkerLane, source: DelegatedWorkspaceSource,
@@ -261,6 +279,8 @@ export class DelegatedWorkspaceManager {
           && !(previous.checkoutState === 'reclaiming' && previous.cleanup.retryable)) {
         throw new Error('Worker workspace has unresolved artifacts or a changed identity');
       }
+      // Recheck under lane/repository ownership, before resolving or mutating the saved intent.
+      if (await this.partialReclamationPending(previous)) throw new Error('Worker workspace reclamation is still in progress');
       previous = await this.resolveReclamation(previous);
     }
     if (previous && previous.checkoutState !== 'reclaimed') {
@@ -840,21 +860,21 @@ export class DelegatedWorkspaceManager {
   async maintenanceRetryDue(taskId: string): Promise<boolean> {
     const retry = await this.readSnapshot<{ taskId: string; attempts: number; nextAt: number }>('reclamation-retries', taskId);
     if (!retry) return true;
-    if (retry.taskId !== taskId || !Number.isInteger(retry.attempts) || retry.attempts < 1
+    if (retry.taskId !== taskId || !Number.isInteger(retry.attempts) || retry.attempts < 0
       || !Number.isFinite(retry.nextAt)) throw new Error('Invalid reclamation retry receipt');
     return retry.nextAt <= Date.now();
   }
 
-  async recordMaintenanceRetry(taskId: string): Promise<void> {
+  async recordMaintenanceRetry(taskId: string, continuation = false): Promise<void> {
     await this.initialize();
     const previous = await this.readSnapshot<{ taskId: string; attempts: number; nextAt: number }>('reclamation-retries', taskId);
-    if (previous && (previous.taskId !== taskId || !Number.isInteger(previous.attempts) || previous.attempts < 1)) {
+    if (previous && (previous.taskId !== taskId || !Number.isInteger(previous.attempts) || previous.attempts < 0)) {
       throw new Error('Invalid reclamation retry receipt');
     }
-    const attempts = Math.min(4, (previous?.attempts ?? 0) + 1);
+    const attempts = Math.min(4, (previous?.attempts ?? 0) + (continuation ? 0 : 1));
     await this.safeDirectory(path.join(this.directory, 'reclamation-retries'));
     await this.write('reclamation-retries', taskId, { taskId, attempts,
-      nextAt: Date.now() + [60_000, 300_000, 900_000, 3_600_000][attempts - 1] }, true);
+      nextAt: Date.now() + (continuation ? 10_000 : [60_000, 300_000, 900_000, 3_600_000][attempts - 1]) }, true);
   }
 
   /** Best effort after exact completion. Never follow or erase an unverified retry record. */
@@ -874,6 +894,73 @@ export class DelegatedWorkspaceManager {
     const directory = await this.exportDirectory(taskId);
     await verifyWorkspaceExports(directory, artifact.exports ?? []);
     return (artifact.exports ?? []).map(entry => ({ ...entry, file: path.join(directory, entry.sha256) }));
+  }
+
+  private readonly activeScratch = new Set<string>();
+  private scratchCursor = 0;
+  private scratchGcCursor = 0;
+
+  private scratchCleanup(checkActive: () => void = () => undefined): ConflictScratchCleanup {
+    return new ConflictScratchCleanup(this.directory, {
+      readRecord: async id => {
+        const record = await this.readSnapshot<IntegrationScratchReceipt>('scratch', id);
+        if (!record) throw new Error('Scratch receipt is missing');
+        return record;
+      },
+      writeRecord: record => this.write('scratch', record.id, { ...record, updatedAt: Date.now() }),
+      registration: record => this.registration(record.source, record.directory),
+      artifact: async record => {
+        const artifact = await this.read<Artifact>('artifacts', record.taskId);
+        if (!artifact || artifact.laneId !== record.laneId || !sameSource(artifact.source, record.source)) throw new Error('Scratch artifact binding changed');
+        await this.validateArtifact(artifact, { threadId: artifact.threadId, cwd: record.source.cwd, workspaceGeneration: artifact.workspaceGeneration });
+        if (await gitText(record.source.root, ['rev-parse', `refs/remote-cli/tasks/${artifact.taskId}`]) !== artifact.output
+          || await gitText(record.source.root, ['rev-parse', `refs/remote-cli/worker-history/${artifact.taskId}`]) !== artifact.originalHead) throw new Error('Scratch output reference changed');
+        return artifact;
+      },
+      checkActive: async record => {
+        checkActive(); await this.beforeMutation?.();
+        const workerFile = path.join(path.dirname(this.directory), 'delegation-workers', `${record.laneId}.json`);
+        try {
+          const lane = JSON.parse((await readCleanupFile(workerFile)).toString()) as DelegatedWorkerLane;
+          if (lane.nativeDeletion?.state === 'pending') throw new WorkspaceCleanupError('scratch-busy', true);
+        } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
+      },
+    });
+  }
+
+  /** Independent cursor, bounded work, and caller admission protect foreground integrations. */
+  async maintainIntegrationScratch(canAdmit: (record: IntegrationScratchReceipt) => boolean, limit = 4,
+    reserve: (record: IntegrationScratchReceipt, operation: () => Promise<boolean>) => Promise<boolean> = (_record, operation) => operation(),
+  ): Promise<{ removed: number; held: number; hasMore: boolean }> {
+    if (!this.disposalSupported) return { removed: 0, held: 0, hasMore: false };
+    const inventory = await this.enumerateIntegrationScratch();
+    const ordered = inventory.items.filter(item => item.archiveState !== 'gc-reclaimed' && item.archiveState !== 'retained').sort((a, b) => a.id.localeCompare(b.id));
+    const captures = ordered.filter(item => ['conflict', 'cleanup-pending'].includes(item.state));
+    const archives = ordered.filter(item => item.state === 'reclaimed' && item.failedAttempt);
+    let removed = 0, held = 0;
+    const slice = async (items: IntegrationScratchReceipt[], maximum: number, gc: boolean) => {
+      for (let count = 0; count < Math.min(maximum, items.length); count++) {
+        const cursor = gc ? this.scratchGcCursor++ : this.scratchCursor++;
+        const record = items[cursor % items.length];
+        if (this.activeScratch.has(record.id) || !canAdmit(record)) continue;
+        const check = () => { if (this.activeScratch.has(record.id) || !canAdmit(record)) throw new WorkspaceCleanupError('scratch-busy', true); };
+        try {
+          if (!await this.maintenanceRetryDue(record.id)) continue;
+          const changed = await reserve(record, async () => {
+            await this.recordMaintenanceRetry(record.id);
+            return this.withRepository(record.source, async () => gc
+              ? this.scratchCleanup(check).gc(record.id, record.source)
+              : this.scratchCleanup(check).close(record.id, record.source));
+          });
+          if (changed) { removed++; await this.clearMaintenanceRetry(record.id); }
+          // Unchanged H2 archives and refused admissions retain bounded retry backoff.
+        } catch { held++; }
+      }
+    };
+    // Free eligible derived archives before new captures encounter quota pressure.
+    await slice(archives, 10, true);
+    await slice(captures, Math.max(0, Math.min(4, limit)), false);
+    return { removed, held, hasMore: inventory.incomplete || archives.length > 10 || captures.length > Math.max(0, Math.min(4, limit)) };
   }
 
   async enumerateIntegrationScratch(): Promise<{ items: IntegrationScratchReceipt[]; incomplete: boolean }> {
@@ -1069,12 +1156,13 @@ export class DelegatedWorkspaceManager {
         : /checkout file|Saved checkout|file mode|blob|bytes/i.test(detail) ? 'tracked-files-changed'
         : /identity|reference|registration|receipt|locked|no longer/.test(detail) ? 'identity-or-registration-changed' : fallback;
       if (reason === 'preserved-for-recovery' && workspace.cleanup) return;
-      const attempts = Math.min(CLEANUP_ATTEMPTS, (workspace.cleanup?.attempts ?? 0) + 1);
+      const continuation = reason === 'partial-recovery-yield';
+      const attempts = Math.min(CLEANUP_ATTEMPTS, (workspace.cleanup?.attempts ?? 0) + (continuation ? 0 : 1));
       const retryable = error instanceof WorkspaceCleanupError && error.retryable;
       await this.write('lanes', laneId, { ...workspace,
         ...(MANUAL_RECOVERY_REASONS.has(reason) ? { failedCollection: undefined } : failureState && workspace.exitConfirmation?.taskId === taskId
           ? { failedCollection: { taskId, state: failureState } } : {}), cleanup: { reason, attempts, retryable, updatedAt: Date.now(),
-        ...(retryable && attempts < CLEANUP_ATTEMPTS ? { nextRetryAt: Date.now() + 1000 * 2 ** attempts } : {}) } }, true);
+        ...(retryable && attempts < CLEANUP_ATTEMPTS ? { nextRetryAt: Date.now() + (continuation ? 10_000 : 1000 * 2 ** attempts) } : {}) } }, true);
     } catch { console.warn('[Delegation] Cleanup hold could not be persisted; the checkout remains protected'); }
   }
 
@@ -1142,6 +1230,50 @@ export class DelegatedWorkspaceManager {
     }
   }
 
+  async reconcileEmptyFailedExport(laneId: string, taskId: string, checkActive?: () => void): Promise<boolean> {
+    if (!this.disposalSupported || !this.ownership) return false;
+    return new LegacyWorkspaceCleanup(path.dirname(this.directory)).reconcileEmptyFailedExport(laneId, taskId, this.ownership, checkActive);
+  }
+
+  private async verifyReclamationExit(workspace: DelegatedWorkspace): Promise<Buffer> {
+    const bytes = await readCleanupFile(path.join(path.dirname(this.directory), 'delegation-workers', `${workspace.laneId}.json`));
+    const lane = JSON.parse(bytes.toString()) as DelegatedWorkerLane;
+    if (!permitsWorkspaceReclamation(lane) || lane.id !== workspace.laneId || lane.threadId !== workspace.threadId
+      || lane.workingDirectory !== workspace.source.cwd || lane.workspaceGeneration !== workspace.workspaceGeneration
+      || workspace.exitConfirmation?.taskId !== workspace.taskId
+      || workspace.exitConfirmation.contextGeneration !== (lane.contextGeneration ?? 0)
+      || !(workspace.exitConfirmation.confirmedAt > 0)) throw new WorkspaceCleanupError('child-exit-unconfirmed');
+    return bytes;
+  }
+
+  async revalidateLfsHold(laneId: string, taskId: string): Promise<boolean> {
+    if (!this.disposalSupported) return false;
+    return this.withLane(laneId, async () => {
+      const workspace = await this.read<DelegatedWorkspace>('lanes', laneId);
+      if (!workspace || workspace.taskId !== taskId) return false;
+      return this.withRepository(workspace.source, async () => {
+        const artifact = await this.read<Artifact>('artifacts', taskId);
+        if (!artifact || workspace.cleanup?.reason !== 'lfs-payload-unverified' || !workspace.blocked
+          || artifact.disposalPolicy !== 1 || artifact.successful !== true || artifact.recovery
+          || !artifact.closeout || !['applied', 'retained'].includes(artifact.disposition)) return false;
+        const proof = await this.verifyReclamationExit(workspace);
+        const ready = { ...workspace, blocked: false, cleanup: undefined };
+        const recovered = { ...artifact, closeout: { ...artifact.closeout, recoverable: true } };
+        await this.validateReclamationArtifact(ready, recovered); await this.verifyCheckout(ready, recovered);
+        const unchanged = async (expected: Artifact) => {
+          if (!proof.equals(await this.verifyReclamationExit(workspace))
+            || JSON.stringify(await this.read('lanes', laneId)) !== JSON.stringify(workspace)
+            || JSON.stringify(await this.read('artifacts', taskId)) !== JSON.stringify(expected)) throw new Error('LFS recovery state changed');
+        };
+        await unchanged(artifact);
+        await this.write('artifacts', taskId, recovered);
+        await unchanged(recovered); await this.verifyCheckout(ready, recovered); await unchanged(recovered);
+        await this.write('lanes', laneId, ready);
+        return true;
+      });
+    });
+  }
+
   private async reclaimLocked(taskId: string, laneId: string): Promise<boolean> {
     const workspace = await this.read<DelegatedWorkspace>('lanes', laneId);
     const artifact = await this.read<Artifact>('artifacts', taskId);
@@ -1159,6 +1291,48 @@ export class DelegatedWorkspaceManager {
       if (await this.registration(workspace.source, workspace.directory)) throw new WorkspaceCleanupError('partial-registration');
       await this.write('lanes', laneId, { ...workspace, checkoutState: 'reclaimed', cleanup: undefined });
       return true;
+    }
+    if (workspace.checkoutState === 'reclaiming' && !await this.registration(workspace.source, workspace.directory)) {
+      return this.withRepository(workspace.source, async () => {
+        const proof = await this.verifyReclamationExit(workspace);
+        const sourceIdentity = await Promise.all([workspace.source.root, workspace.source.commonDirectory].map(async file => {
+          const stat = await fs.lstat(file); return [stat.dev, stat.ino];
+        }));
+        const refs = [workspace.taskRef, this.outputRef(taskId), this.inputRef(taskId), `refs/remote-cli/worker-history/${taskId}`];
+        const refState = await partialRefState(workspace.source.commonDirectory, refs);
+        // Metadata-only checks must not reinitialize storage or spawn Git per removed file.
+        const unchanged = async (kind: 'lanes' | 'artifacts', id: string, expected: unknown) =>
+          JSON.stringify(JSON.parse((await readCleanupFile(path.join(this.directory, kind, `${id}.json`), RECORD_BYTES)).toString()))
+            === JSON.stringify(expected);
+        const verifyLocal = async () => {
+          await this.beforeMutation?.();
+          const currentIdentity = await Promise.all([workspace.source.root, workspace.source.commonDirectory].map(async file => {
+            const stat = await fs.lstat(file); return [stat.dev, stat.ino];
+          }));
+          if (await this.pathExists(workspace.directory)) {
+            const stat = await fs.lstat(workspace.directory);
+            if (!stat.isDirectory() || stat.isSymbolicLink() || stat.dev !== workspace.checkoutIdentity?.dev
+              || stat.ino !== workspace.checkoutIdentity?.ino) throw new Error('Partial checkout identity changed');
+          }
+          if (JSON.stringify(sourceIdentity) !== JSON.stringify(currentIdentity)
+            || !await unchanged('artifacts', taskId, artifact)
+            || !await unchanged('lanes', laneId, workspace)
+            || !proof.equals(await this.verifyReclamationExit(workspace))
+            || await partialRefState(workspace.source.commonDirectory, refs) !== refState
+            || await this.pathExists(path.join(workspace.directory, '.git'))) throw new Error('Partial reclamation authority changed');
+        };
+        const verify = async () => {
+          await this.validateReclamationArtifact(workspace, artifact);
+          if (await this.registration(workspace.source, workspace.directory)) throw new Error('Partial registration changed');
+          await verifyLocal();
+        };
+        await verify();
+        await removePartialReclaim(workspace, artifact.tree, this.directory, verify, verifyLocal);
+        await verify();
+        if (await this.pathExists(workspace.directory)) throw new Error('Partial reclamation removal incomplete');
+        await this.write('lanes', laneId, { ...workspace, checkoutState: 'reclaimed', cleanup: undefined });
+        return true;
+      });
     }
     await this.verifyCheckout(workspace, artifact);
     const intent: DelegatedWorkspace = { ...workspace, checkoutState: 'reclaiming',
@@ -1443,6 +1617,19 @@ export class DelegatedWorkspaceManager {
         if (!conflicts.length) throw error;
         preserve = true;
         await recordScratch('conflict', 'integration-conflict');
+        if (this.disposalSupported) {
+          this.activeScratch.add(scratchId);
+          try {
+            await this.scratchCleanup(() => owner.checkActive?.()).close(scratchId, scratch.source, true);
+            return { ...await this.view(artifact), applied: false, conflicts: conflicts.slice(0, 60),
+              conflictsTruncated: conflicts.length > 60, failedAttempt: scratchId, scratchReclaimed: true,
+              detail: 'Merge failed. Original output and compact attempt evidence are preserved; temporary files were reclaimed.' };
+          } catch {
+            return { ...await this.view(artifact), applied: false, conflicts: conflicts.slice(0, 60),
+              conflictsTruncated: conflicts.length > 60, failedAttempt: scratchId, scratchReclaimed: false,
+              detail: 'Merge failed. Original output is preserved; guarded temporary cleanup will retry automatically.' };
+          } finally { this.activeScratch.delete(scratchId); }
+        }
         return { ...await this.view(artifact), applied: false, conflicts: conflicts.slice(0, 60),
           conflictsTruncated: conflicts.length > 60, recoveryDirectory: integrationDirectory,
           detail: 'Merge conflicts are isolated here. The delivery workspace has not been changed.' };

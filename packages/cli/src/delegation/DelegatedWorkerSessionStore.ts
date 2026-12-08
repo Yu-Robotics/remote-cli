@@ -158,6 +158,7 @@ function validateLane(value: unknown): value is DelegatedWorkerLane {
     && (lane.nativeGroupExitGeneration === undefined || validGeneration(lane.nativeGroupExitGeneration)
       && lane.nativeGroupExitGeneration === (lane.contextGeneration ?? 0))
     && (lane.nativeDeletion === undefined || lane.nativeDeletion && typeof lane.nativeDeletion.reason === 'string'
+      && (lane.nativeDeletion.code === undefined || lane.nativeDeletion.code === 'missing-or-conflicting-identity')
       && ['pending', 'waiting-exit', 'held', 'unsupported', 'uncertain', 'deleted'].includes(lane.nativeDeletion.state))
     && (lane.cleanupPending === undefined || typeof lane.cleanupPending === 'boolean')
     && (lane.cleanupAttempts === undefined || validGeneration(lane.cleanupAttempts))

@@ -1,3 +1,5 @@
+import { readCleanupFile, writeExclusiveCleanupFile } from './ExclusiveCleanupFile';
+import { permitsFailedWorkspaceDisposal } from './WorkspaceExitProof';
 import { createHash, randomUUID } from 'crypto';
 import { execFile } from 'child_process';
 import { constants } from 'fs';
@@ -427,6 +429,50 @@ export class LegacyWorkspaceCleanup {
    * its own maintenance lease and the SAME native repository lease as the daemon.
    * The pending compatible tombstone fences old-binary lane admission before loss.
    */
+  async reconcileEmptyFailedExport(laneId: string, taskId: string, owner: CleanupOwnership, checkActive?: () => void): Promise<boolean> {
+    checkActive?.();
+    if (!UUID.test(laneId) || !UUID.test(taskId)) throw new Error('Invalid failed export target');
+    const marker = await completedLegacyDiscard(this.workspaceRoot, laneId, taskId);
+    if (!marker) return false;
+    const workspaceFile = path.join(this.workspaceRoot, 'lanes', `${laneId}.json`);
+    const workspaceBytes = await readCleanupFile(workspaceFile);
+    const workspace = metadata(workspaceBytes) as DelegatedWorkspace;
+    return owner.withRepository(workspace.source.commonDirectory, async () => {
+      checkActive?.();
+      if (!(await readCleanupFile(workspaceFile)).equals(workspaceBytes)) throw new Error('Failed export binding changed');
+      const workerFile = path.join(this.workerRoot, `${laneId}.json`);
+      const workerBytes = await readCleanupFile(workerFile), worker = metadata(workerBytes);
+      if (!permitsFailedWorkspaceDisposal(worker) || worker.id !== laneId || worker.threadId !== workspace.threadId
+        || worker.workspaceGeneration !== workspace.workspaceGeneration || worker.workingDirectory !== workspace.source.cwd) return false;
+      const intentFile = path.join(this.workerRoot, 'failed-disposal-intents', `${laneId}.json`);
+      const bytes = await readCleanupFile(intentFile), intent = metadata(bytes);
+      const proof = JSON.stringify([worker.id, worker.executorThreadId, worker.threadId, worker.workingDirectory,
+        worker.workspaceGeneration, worker.contextGeneration ?? 0, worker.nativeGroupExitGeneration, worker.shutdownConfirmedGeneration]);
+      if (digest(bytes) !== marker.planHash || intent.proof !== proof
+        || intent.item?.taskId !== taskId || intent.item?.laneId !== laneId) return false;
+      if (intent.artifactHash !== undefined) {
+        if (!HASH.test(intent.artifactHash) || digest(await readCleanupFile(path.join(this.workerRoot,
+          'failed-disposal-intents', `${laneId}.artifact.json`))) !== intent.artifactHash) return false;
+      } else if (await this.exists(path.join(this.workspaceRoot, 'artifacts', `${taskId}.json`))) return false;
+      const parent = path.join(this.workspaceRoot, 'exports'), directory = path.join(parent, taskId);
+      if (!await this.exists(directory)) return false;
+      await canonicalDirectory(parent); await canonicalDirectory(directory);
+      const source = workspace.source;
+      if (await fs.realpath(source.root) !== source.root
+        || await gitText(source.root, ['rev-parse', '--show-toplevel']) !== source.root
+        || await fs.realpath(path.resolve(source.root, await gitText(source.root, ['rev-parse', '--git-common-dir']))) !== source.commonDirectory) return false;
+      const before = await fs.lstat(directory);
+      if (before.dev !== (await fs.lstat(parent)).dev || process.getuid && before.uid !== process.getuid() || (await fs.readdir(directory)).length) return false;
+      const after = await fs.lstat(directory);
+      if (before.dev !== after.dev || before.ino !== after.ino || !(await readCleanupFile(workerFile)).equals(workerBytes)
+        || !(await readCleanupFile(workspaceFile)).equals(workspaceBytes) || !(await readCleanupFile(intentFile)).equals(bytes)
+        || (await completedLegacyDiscard(this.workspaceRoot, laneId, taskId))?.planHash !== marker.planHash) return false;
+      checkActive?.();
+      try { await fs.rmdir(directory); syncDirectory(parent); return true; }
+      catch (error) { if (['ENOTEMPTY', 'EEXIST', 'ENOENT'].includes((error as NodeJS.ErrnoException).code ?? '')) return false; throw error; }
+    });
+  }
+
   async discardFailedWorker(laneId: string, taskId: string, owner?: CleanupOwnership): Promise<{ removed: true }> {
     if (!UUID.test(laneId) || !UUID.test(taskId)) throw new Error('Invalid failed-worker target');
     await canonicalDirectory(this.root); await canonicalDirectory(this.workerRoot);
@@ -596,30 +642,38 @@ export class LegacyWorkspaceCleanup {
           }
           if (await this.exists(item.directory)) await assertDisposableTree(item.directory, mounts, false);
         };
+        const reserveBackup = async () => {
+          if (!artifactHash) return;
+          let backup: Buffer | undefined;
+          try { backup = await boundedRead(backupFile); } catch (error) { if (!missing(error)) throw error; }
+          if (backup) {
+            if (digest(backup) !== artifactHash) throw new Error('Failed artifact backup already exists');
+            await writeExclusiveCleanupFile(backupFile, backup);
+          } else {
+            const original = await readCleanupFile(artifactFile);
+            if (digest(original) !== artifactHash) throw new Error('Failed artifact changed before preservation');
+            await writeExclusiveCleanupFile(backupFile, original);
+          }
+        };
         await verify();
+        await reserveBackup();
         await settleWorkspaceExports(path.join(this.workspaceRoot, 'exports', taskId), false);
         await fs.mkdir(path.dirname(this.markerPath(item)), { recursive: true, mode: 0o700 });
         syncDirectory(this.workerRoot);
         try { await this.verifyIntent(item, planHash); }
         catch (error) { if (!missing(error)) throw error; await this.tombstone(item, planHash, 'pending', 'Authorized terminal failed-worker disposal; native history is preserved'); }
         await verify();
+        await reserveBackup();
         if (await this.exists(item.directory) || await this.exists(item.registration)) {
           await (this.dependencies.remove ?? (async (source, target) => runGit(source, ['worktree', 'remove', '--force', target]).then(() => undefined)))(item.sourceRoot, item.directory);
         }
         await this.confirmRemoved(item);
         await verify();
+        await reserveBackup();
         if (artifactHash && await this.exists(artifactFile)) {
-          if (await this.exists(backupFile)) throw new Error('Failed artifact backup already exists');
-          if (digest(await boundedRead(artifactFile)) !== artifactHash) throw new Error('Failed artifact changed before preservation');
-          await fs.rename(artifactFile, backupFile);
-          const handle = await fs.open(backupFile, 'r');
-          try { await handle.sync(); } finally { await handle.close(); }
-          if (digest(await boundedRead(backupFile)) !== artifactHash) throw new Error('Failed artifact backup changed');
-          if (process.platform !== 'win32') {
-            for (const directory of [path.dirname(artifactFile), path.dirname(backupFile)]) {
-              const handle = await fs.open(directory, 'r'); try { await handle.sync(); } finally { await handle.close(); }
-            }
-          }
+          if (digest(await readCleanupFile(artifactFile)) !== artifactHash) throw new Error('Failed artifact changed before preservation');
+          await fs.unlink(artifactFile);
+          syncDirectory(path.dirname(artifactFile));
         }
         await this.tombstone(item, planHash, 'removed', 'Authorized terminal failed-worker disposal; native history is preserved');
         return { removed: true };

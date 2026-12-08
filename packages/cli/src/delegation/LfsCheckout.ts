@@ -16,7 +16,7 @@ function inside(root: string, file: string): boolean {
 function hold(): never { throw new WorkspaceCleanupError('lfs-payload-unverified'); }
 
 /** Hash bounded chunks without filters, following neither file nor parent symlinks. */
-async function hashFile(file: string, sizes: readonly number[], mode?: string): Promise<{ size: number; sha256: string }> {
+async function hashFile(file: string, sizes: readonly number[], mode?: string, charge?: (bytes: number) => void): Promise<{ size: number; sha256: string }> {
   const parent = path.dirname(file);
   if (await fs.realpath(parent) !== parent) hold();
   const before = await fs.lstat(file);
@@ -34,7 +34,7 @@ async function hashFile(file: string, sizes: readonly number[], mode?: string): 
     while (size <= before.size) {
       const { bytesRead } = await handle.read(buffer, 0, Math.min(buffer.length, before.size - size + 1), null);
       if (!bytesRead) break;
-      size += bytesRead;
+      size += bytesRead; charge?.(bytesRead);
       hash.update(buffer.subarray(0, bytesRead));
     }
     if (size !== before.size || !same(await handle.stat()) || !same(await fs.lstat(file))
@@ -71,7 +71,18 @@ export class LfsCheckoutVerifier {
     return directory;
   }
 
-  async verify(file: string, blob: string, mode: string): Promise<void> {
+  /** Partial checkout recovery has no Git registration; pin the verified surviving source store. */
+  async useSurvivingSourceMedia(): Promise<void> {
+    const common = await fs.realpath(path.resolve(this.sourceRoot, await gitText(this.sourceRoot, ['rev-parse', '--git-common-dir'])));
+    const lines = (await gitText(this.sourceRoot, ['lfs', 'env'])).split(/\r?\n/).filter(line => line.startsWith('LocalMediaDir='));
+    if (lines.length !== 1) hold();
+    const directory = nativeGitPath(lines[0].slice('LocalMediaDir='.length));
+    if (!path.isAbsolute(directory) || await fs.realpath(directory) !== directory || inside(this.checkout, directory)
+      || inside(await fs.realpath(this.managedRoot), directory) || inside(path.join(common, 'worktrees'), directory)) hold();
+    this.mediaDirectory = Promise.resolve(directory);
+  }
+
+  async verify(file: string, blob: string, mode: string, charge?: (bytes: number) => void): Promise<void> {
     try {
       if (!inside(this.checkout, file) || !['100644', '100755'].includes(mode) || !GIT_OID.test(blob)) hold();
       // Bound the saved blob before reading it. Git object IDs are immutable; no
@@ -83,7 +94,7 @@ export class LfsCheckoutVerifier {
       // Git LFS stores empty files as ordinary empty Git blobs, without a pointer
       // or a separate LFS object. The saved blob already preserves all bytes.
       if (length === 0) {
-        await hashFile(file, [0], mode);
+        await hashFile(file, [0], mode, charge);
         return;
       }
       const match = /^version https:\/\/git-lfs.github.com\/spec\/v1\noid sha256:([a-f0-9]{64})\nsize (0|[1-9][0-9]*)\n$/.exec(pointer.toString('ascii'));
@@ -92,14 +103,14 @@ export class LfsCheckoutVerifier {
       const [, oid, textSize] = match;
       const size = Number(textSize);
       if (!Number.isSafeInteger(size)) hold();
-      const actual = await hashFile(file, [size, pointer.length], mode);
+      const actual = await hashFile(file, [size, pointer.length], mode, charge);
       const materialized = actual.size === size && actual.sha256 === oid;
       const pointerOnly = actual.size === pointer.length
         && actual.sha256 === createHash('sha256').update(pointer).digest('hex');
       if (!materialized && !pointerOnly) hold();
       const media = await (this.mediaDirectory ??= this.resolveMediaDirectory());
       const object = path.join(media, oid.slice(0, 2), oid.slice(2, 4), oid);
-      const durable = await hashFile(object, [size]);
+      const durable = await hashFile(object, [size], undefined, charge);
       // Even an exact pointer-only checkout is held when the local payload is
       // absent: a Git ref preserves the pointer, not the referenced LFS bytes.
       if (durable.sha256 !== oid) hold();

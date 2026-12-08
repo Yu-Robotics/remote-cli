@@ -65,7 +65,7 @@ describe('CLI test scheduling', () => {
       for (const file of await fs.readdir(directory)) {
         if (!file.endsWith('.test.ts')) continue;
         const contents = await fs.readFile(path.join(directory, file), 'utf8');
-        if (/from ['"][^'"]*gitFixture['"]/.test(contents)) consumers.push(`${directory}/${file}`);
+        if (/from ['"][^'"]*(?:gitFixture|cleanupFixture)['"]/.test(contents)) consumers.push(`${directory}/${file}`);
       }
     }
     expect(consumers.sort()).toEqual([...realGitTestFiles].sort());

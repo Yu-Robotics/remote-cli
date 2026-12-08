@@ -70,12 +70,13 @@ describe.skipIf(process.platform !== 'linux')('targeted terminal failed-worker d
     await fs.rm(fixture.directory, { recursive: true, force: true });
   }, 60_000);
 
-  it.each([['applied', 'failed'], ['retained', 'cancelled'], ['pending', 'timed_out'], ['absent', 'interrupted']] as const)(
+  it.each([['applied', 'failed'], ['retained', 'cancelled'], ['pending', 'timed_out'], ['absent', 'interrupted'], ['retained', 'failed']] as const)(
     'reclaims persisted %s capture with terminal %s after upgrade without diagnostics or a conversation', async (disposition, state) => {
       const workspace = JSON.parse(await fs.readFile(workspaceFile, 'utf8'));
       await change(workspaceFile, { failedCollection: { taskId: task, state },
         exitConfirmation: { taskId: task, contextGeneration: 7, confirmedAt: 2 } });
-      await change(workerFile, { createdAt: 1, updatedAt: 2 });
+      await change(workerFile, { createdAt: 1, updatedAt: 2, nativeDeleteRequested: true,
+        nativeDeletion: { state: 'deleted', reason: 'Synthetic completed deletion' } });
       await fs.unlink(path.join(root, 'delegation', `${task}.json`));
       await fs.writeFile(path.join(directory, '.npmrc'), 'synthetic local configuration');
       await fs.writeFile(path.join(directory, 'auth.json'), '{}');
@@ -96,6 +97,7 @@ describe.skipIf(process.platform !== 'linux')('targeted terminal failed-worker d
         expect(await manager.reconcileWorkspacePage()).toMatchObject({ removed: 1 });
         expect(await exists(directory)).toBe(false);
         expect(await completedLegacyDiscard(workspaceRoot, lane, task)).toBeDefined();
+        expect(JSON.parse(await fs.readFile(workerFile, 'utf8')).nativeDeleteRequested).toBe(true);
         expect(factory).not.toHaveBeenCalled();
         expect(await gitText(fixture.root, ['rev-parse', 'HEAD'])).toBe(fixture.head);
       } finally { await manager.destroy(); }
@@ -114,7 +116,8 @@ describe.skipIf(process.platform !== 'linux')('targeted terminal failed-worker d
   it.each(['capture', 'verification'])('restart maintenance preserves successful work after a crash during %s', async phase => {
     await change(workspaceFile, { blocked: false, cleanup: undefined, pendingTaskId: task,
       exitConfirmation: { taskId: task, contextGeneration: 7, confirmedAt: 2 } });
-    await change(workerFile, { createdAt: 1, updatedAt: 2 });
+    await change(workerFile, { createdAt: 1, updatedAt: 2, nativeDeleteRequested: true,
+        nativeDeletion: { state: 'deleted', reason: 'Synthetic completed deletion' } });
     const workspace = JSON.parse(await fs.readFile(workspaceFile, 'utf8'));
     await runGit(fixture.root, ['update-ref', workspace.taskRef, fixture.head]);
     await fs.writeFile(path.join(directory, 'source.txt'), 'successful work survives');
@@ -335,6 +338,50 @@ describe.skipIf(process.platform !== 'linux')('targeted terminal failed-worker d
     expect(await fs.readFile(path.join(workerRoot, 'failed-disposal-intents', `${lane}.artifact.json`), 'utf8')).toBe(value);
     expect(await completedLegacyDiscard(workspaceRoot, lane, task)).toBeDefined();
   });
+
+  async function seedArtifact() {
+    const saved = JSON.parse(await fs.readFile(workspaceFile, 'utf8'));
+    const value = JSON.stringify({ taskId: task, laneId: lane, threadId: 'synthetic-parent', workspaceGeneration: 2,
+      disposition: 'retained', disposalPolicy: 1, source: saved.source, input: saved.input, output: fixture.head,
+      tree: saved.input.tree, closeout: { taskId: task, output: fixture.head, tree: saved.input.tree, recoverable: false } });
+    const artifact = path.join(workspaceRoot, 'artifacts', task + '.json'); await fs.writeFile(artifact, value);
+    return { artifact, value, backup: path.join(workerRoot, 'failed-disposal-intents', lane + '.artifact.json') };
+  }
+  it('rejects a conflicting backup before Git removal and preserves both records', async () => {
+    const { artifact, value, backup } = await seedArtifact();
+    await fs.mkdir(path.dirname(backup), { recursive: true }); await fs.writeFile(backup, 'independent prior evidence');
+    const remove = vi.fn(); await expect(discard({ remove })).rejects.toThrow('backup already exists');
+    expect(remove).not.toHaveBeenCalled(); expect(await exists(directory)).toBe(true);
+    expect(await fs.readFile(artifact, 'utf8')).toBe(value); expect(await fs.readFile(backup, 'utf8')).toBe('independent prior evidence');
+  });
+  it('does not complete or unlink the original if backup bytes change during removal', async () => {
+    const { artifact, value, backup } = await seedArtifact();
+    await expect(discard({ remove: async (source, target) => {
+      await runGit(source, ['worktree', 'remove', '--force', target]); await fs.writeFile(backup, 'changed after preflight');
+    } })).rejects.toThrow();
+    expect(await exists(directory)).toBe(false); expect(await completedLegacyDiscard(workspaceRoot, lane, task)).toBeUndefined();
+    expect(await fs.readFile(artifact, 'utf8')).toBe(value);
+  });
+  it.each([false, true].flatMap(artifact => ['empty', 'nonempty', 'racing-file', 'symlink', 'changed-exit'].map(shape => ({ artifact, shape }))))(
+    'reconciles failed export with optional backup $artifact and $shape boundary', async ({ artifact, shape }) => {
+      if (artifact) await seedArtifact();
+      await discard();
+      const target = path.join(workspaceRoot, 'exports', task); await fs.mkdir(target, { recursive: true });
+      if (shape === 'nonempty') await fs.writeFile(path.join(target, 'preserved'), 'durable export');
+      if (shape === 'symlink') { await fs.rmdir(target); await fs.symlink(fixture.root, target, 'dir'); }
+      if (shape === 'changed-exit') await change(workerFile, { nativeGroupExitGeneration: undefined });
+      if (shape === 'racing-file') {
+        const rmdir = fs.rmdir.bind(fs);
+        vi.spyOn(fs, 'rmdir').mockImplementation(async (file, options) => {
+          if (file === target) await fs.writeFile(path.join(target, 'new-output'), 'independent bytes');
+          return rmdir(file, options);
+        });
+      }
+      if (shape === 'symlink') await expect(cleanup().reconcileEmptyFailedExport(lane, task, daemon)).rejects.toThrow();
+      else expect(await cleanup().reconcileEmptyFailedExport(lane, task, daemon)).toBe(shape === 'empty');
+      expect(await exists(target)).toBe(shape !== 'empty');
+      expect(await fs.readFile(path.join(fixture.root, 'source.txt'), 'utf8')).toBe('first\nsecond\nthird\n');
+    });
 
   it('retries a newly recorded failure after diagnostic task expiry', async () => {
     await change(workspaceFile, { exitConfirmation: { taskId: task, contextGeneration: 7, confirmedAt: 2 }, failedCollection: { taskId: task, state: 'failed' } });
