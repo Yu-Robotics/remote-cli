@@ -743,29 +743,30 @@ describe('MessageHandler', () => {
         type: 'command', messageId, threadId: thread.id, openId: 'owner',
         content: fileIds ? 'Read the referenced file' : 'Continue the conversation', fileIds, timestamp: Date.now(),
       });
+      ctx.mockExecutor.execute.mockResolvedValue({ success: true, output: 'Conversation continued' });
       await ctx.handler.handleMessage(command('first-attachment-error') as any);
-      expect(ctx.mockExecutor.execute).not.toHaveBeenCalled();
+      expect(ctx.mockExecutor.execute).toHaveBeenCalledTimes(1);
+      expect(ctx.mockExecutor.execute).toHaveBeenLastCalledWith(
+        expect.stringContaining('uploads were rejected and are not available'), expect.anything());
       expect(ctx.mockWsClient.send).toHaveBeenCalledWith(expect.objectContaining({
-        messageId: 'first-attachment-error', type: 'response', success: false,
-        error: expect.stringContaining('20 MiB'),
+        messageId: 'first-attachment-error', type: 'response', success: true,
       }));
       await inbox.destroy();
       inbox = createInbox();
       (ctx.handler as any).fileInbox = inbox;
-      ctx.mockExecutor.execute.mockResolvedValue({ success: true, output: 'Conversation continued' });
       await ctx.handler.handleMessage(command('text-after-restart') as any);
-      expect(ctx.mockExecutor.execute).toHaveBeenCalledTimes(1);
+      expect(ctx.mockExecutor.execute).toHaveBeenCalledTimes(2);
       expect(ctx.mockWsClient.send).toHaveBeenCalledWith(expect.objectContaining({
         messageId: 'text-after-restart', type: 'response', success: true,
       }));
       await ctx.handler.handleMessage(command('explicit-rejected-file', [fileId]) as any);
-      expect(ctx.mockExecutor.execute).toHaveBeenCalledTimes(1);
+      expect(ctx.mockExecutor.execute).toHaveBeenCalledTimes(2);
       expect(ctx.mockWsClient.send).toHaveBeenCalledWith(expect.objectContaining({
         messageId: 'explicit-rejected-file', type: 'response', success: false,
         error: expect.stringContaining('20 MiB'),
       }));
       await ctx.handler.handleMessage(command('text-after-explicit-error') as any);
-      expect(ctx.mockExecutor.execute).toHaveBeenCalledTimes(2);
+      expect(ctx.mockExecutor.execute).toHaveBeenCalledTimes(3);
     });
     it('rejects explicit file references when the optional capability was not negotiated', async () => {
       await ctx.handler.handleMessage({ type: 'command', messageId: 'old-peer', content: 'Read', openId: 'owner', fileIds: ['a'.repeat(64)], timestamp: Date.now() } as any);
