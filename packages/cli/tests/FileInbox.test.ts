@@ -89,27 +89,60 @@ describe('file inbox lifecycle and references', () => {
     inbox.claim('task', 'thread', 'owner'); await expect(inbox.prepare('task')).rejects.toThrow('download failed');
     await inbox.deleteThread('thread'); await expect(fs.stat(path.join(root, 'files', id))).rejects.toThrow();
   });
-  it.each([false, true])('reports an oversized attachment once implicitly across restart (initial reload=%s)', async reload => {
+  it.each([false, true])('reports an oversized attachment without blocking ordinary chat across restart (reload=%s)', async reload => {
     await inbox.accept(message); await inbox.failed(id, 'File exceeds the 20 MiB limit.');
     if (reload) await recreate();
-    inbox.claim('first', 'thread', 'owner');
-    expect(inbox.hasClaim('first')).toBe(true);
-    await expect(inbox.prepare('first')).rejects.toThrow('File exceeds the 20 MiB limit.');
-    inbox.release('first');
-    inbox.claim('plain', 'thread', 'owner');
-    expect(inbox.hasClaim('plain')).toBe(false); expect(await inbox.prepare('plain')).toBe('');
-    await recreate();
-    inbox.claim('after-restart', 'thread', 'owner');
-    expect(inbox.hasClaim('after-restart')).toBe(false);
-    expect(await inbox.list('thread', 'owner')).toContain('failed');
+    const warning = vi.fn(); inbox.claim('first', 'thread', 'owner');
+    const prompt = await inbox.prepare('first', warning);
+    expect(warning).toHaveBeenCalledOnce();
+    expect(prompt).toContain('not available'); expect(prompt).not.toContain('original.txt');
+    inbox.release('first', false);
+    await recreate(); inbox.claim('plain', 'thread', 'owner');
+    expect(inbox.hasClaim('plain')).toBe(false);
     inbox.claim('explicit', 'thread', 'owner', [id]);
     await expect(inbox.prepare('explicit')).rejects.toThrow('File exceeds the 20 MiB limit.');
     inbox.release('explicit');
-    inbox.claim('after-explicit', 'thread', 'owner'); expect(inbox.hasClaim('after-explicit')).toBe(false);
     expect(() => inbox.claim('wrong-owner', 'thread', 'stranger', [id])).toThrow('unavailable');
     expect(() => inbox.claim('wrong-thread', 'elsewhere', 'owner', [id])).toThrow('unavailable');
     thread!.delegationWorkspaceGeneration = 1;
     expect(() => inbox.claim('wrong-generation', 'thread', 'owner', [id])).toThrow('earlier');
+  });
+  it('skips a size failure that arrives after an implicit queued claim without affecting explicit claims', async () => {
+    await inbox.accept(message); inbox.claim('queued', 'thread', 'owner');
+    const warning = vi.fn(); const preparing = inbox.prepare('queued', warning);
+    await inbox.failed(id, 'File exceeds the 20 MiB limit.');
+    expect(await preparing).toContain('not available'); expect(warning).toHaveBeenCalledOnce();
+    inbox.release('queued', false);
+    inbox.claim('explicit', 'thread', 'owner', [id]); inbox.moveClaim('explicit', 'moved');
+    await expect(inbox.prepare('moved')).rejects.toThrow('20 MiB');
+  });
+  it('keeps a cancelled size-failure reservation retryable across restart', async () => {
+    await inbox.accept(message); await inbox.failed(id, 'File exceeds the 20 MiB limit.');
+    inbox.claim('cancelled', 'thread', 'owner');
+    const gate = holdCommittedRename(); const warning = vi.fn();
+    const preparing = expect(inbox.prepare('cancelled', warning)).rejects.toThrow('Attachment task cancelled.');
+    try { await gate.committed; inbox.release('cancelled'); } finally { gate.resume(); }
+    await preparing; gate.spy.mockRestore(); expect(warning).not.toHaveBeenCalled();
+    await recreate(); inbox.claim('retry', 'thread', 'owner');
+    expect(await inbox.prepare('retry', warning)).toContain('not available');
+    expect(warning).toHaveBeenCalledOnce(); inbox.release('retry', false);
+  });
+  it('reports multiple oversized files while still supplying a valid attachment', async () => {
+    await saved();
+    for (const fileId of ['c'.repeat(64), 'd'.repeat(64)]) {
+      await inbox.accept({ ...message, fileId });
+      await inbox.failed(fileId, 'File exceeds the 20 MiB limit.');
+    }
+    inbox.claim('mixed', 'thread', 'owner'); const warning = vi.fn();
+    const prompt = await inbox.prepare('mixed', warning);
+    expect(warning).toHaveBeenCalledTimes(2); expect(prompt).toContain(id);
+    expect(prompt).toContain('not available'); inbox.release('mixed', false);
+    await recreate(); inbox.claim('next', 'thread', 'owner'); expect(inbox.hasClaim('next')).toBe(false);
+  });
+  it('recognizes the exact size error for a one-byte configured Router limit', async () => {
+    await inbox.accept(message); await inbox.failed(id, `File exceeds the ${1 / 1024 / 1024} MiB limit.`);
+    inbox.claim('plain', 'thread', 'owner'); const warning = vi.fn();
+    expect(await inbox.prepare('plain', warning)).toContain('not available'); expect(warning).toHaveBeenCalledOnce();
   });
   it('does not confuse a persisted claim reservation with a reported failure after restart', async () => {
     await inbox.accept(message); inbox.claim('queued', 'thread', 'owner');

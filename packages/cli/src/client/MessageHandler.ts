@@ -2189,7 +2189,7 @@ You can also use natural language commands to control Claude Code CLI.`,
         || executor?.hasPendingSettingsChange?.() || executor?.hasPendingCancellation?.()
         || executor?.hasPendingScheduleMutation?.() || executor?.isGoalRunning?.()
         || host.record.backend === 'agy' && host.record.sessionId && executor?.getSessionId?.() === host.record.sessionId
-          && executor.getCurrentWorkingDirectory() === host.record.cwd && executor.isHostScheduleWaitingForCommand?.(host.record.sessionId, host.record.cwd)) {
+          && executor.getCurrentWorkingDirectory() === host.record.cwd && executor.isHostScheduleWaitingForCommand?.(host.record.sessionId, host.record.cwd, true)) {
         this.wakeThreadQueueLater(threadId);
         return;
       }
@@ -2945,7 +2945,9 @@ You can also use natural language commands to control Claude Code CLI.`,
           showState('Waiting for attached files');
           this.sendStreamChunk(messageId, threadId, '📎 Waiting for attached files to be ready...\n');
         }
-        content += await this.fileInbox.prepare(messageId);
+        content += await this.fileInbox.prepare(messageId, notice => {
+          if (isCurrent()) this.sendStreamChunk(messageId, threadId, `📎 ${notice}\n`);
+        });
         assertCurrent();
         if (this.isDestroyed || this.abortOperations.has(threadId)) throw new Error('Attachment task cancelled.');
       }
@@ -4038,7 +4040,7 @@ You can also use natural language commands to control Claude Code CLI.`,
           checkOwner(allowDisconnectedResult);
           if (this.threadPool.getExistingExecutor(threadId) !== executor) throw new Error('Scheduled executor changed.');
           if (allowPendingCommand && record.backend === 'agy' && executor.getSessionId?.() === sessionId
-            && executor.getCurrentWorkingDirectory() === cwd && executor.isHostScheduleWaitingForCommand?.(sessionId, cwd)) return false;
+            && executor.getCurrentWorkingDirectory() === cwd && executor.isHostScheduleWaitingForCommand?.(sessionId, cwd, !allowDisconnectedResult)) return false;
           try { this.checkHostSession(executor, sessionId, cwd, record.execution?.model, true); }
           catch (error) {
             stopSchedule = true;

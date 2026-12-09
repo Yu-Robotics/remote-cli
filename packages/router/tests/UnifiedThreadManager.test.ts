@@ -10,6 +10,7 @@ import { DevicePresentationStore } from '../src/storage/DevicePresentationStore'
 import { DeviceThreadCatalogStore } from '../src/storage/DeviceThreadCatalogStore';
 import { cardNodes } from '../src/binding/AdaptiveDeviceLayout';
 import { UnifiedThreadManager } from '../src/binding/UnifiedThreadManager';
+import { buttonRows } from '../src/feishu/ThreadButtonLayout';
 
 const threads = [{ id: 'default-id', name: 'default', status: 'idle' as const },
   { id: 'project-id', name: 'Project', status: 'idle' as const }];
@@ -397,9 +398,9 @@ describe('unified device and thread manager', () => {
     connect('a', false); connect('b', false); await inventory('b', 20); await sourceCard();
     const controls = manager.responseControls('owner', 'a', sourceElements)!;
     const response = (manager as any).responses.get(controls.token);
-    expect([...response.offers.values()].filter((offer: any) => offer.op === 'select')).toHaveLength(10);
+    expect([...response.offers.values()].filter((offer: any) => offer.op === 'select')).toHaveLength(20);
     expect([...response.offers.values()].some((offer: any) => offer.op === 'refresh')).toBe(false);
-    expect(JSON.stringify(controls.elements)).toContain('More threads');
+    expect(JSON.stringify(controls.elements)).not.toContain('More threads');
     expect(actions(controls.elements).filter(value => value.action === 'thread_manager_open')).toHaveLength(1);
     manager.bindResponse(controls.token, 'source-card', async () => {});
     await manager.action('owner', 'source-card', responseOffer(controls.token, 'detail', 'b'));
@@ -630,6 +631,23 @@ describe('unified device and thread manager', () => {
     expect(create).toHaveBeenCalled();
     expect(store.getUserBinding('owner')?.activeDeviceId).toBe('a');
     expect(JSON.stringify(update.mock.calls)).toContain('assistant_threads');
+  });
+
+  it('shows all twenty remote choices on the same constrained reply card and returns to source choices', async () => {
+    connect('a', false); connect('b', false); await inventory('b', 20); await sourceCard();
+    const source = () => [{ tag: 'hr', element_id: 'assistant_threads' }, ...buttonRows(
+      Array.from({ length: 21 }, (_, index) => ({ tag: 'button', text: { tag: 'plain_text', content: `Source ${index}` } }))
+    )];
+    const controls = manager.responseControls('owner', 'a', source, 140, 48000)!;
+    const update = vi.fn(async () => {}); manager.bindResponse(controls.token, 'source-card', update, { nodes: 140, bytes: 48000 });
+    await manager.action('owner', 'source-card', responseOffer(controls.token, 'expand', 'b'));
+    const response = (manager as any).responses.get(controls.token);
+    expect([...response.offers.values()].filter((offer: any) => offer.op === 'select')).toHaveLength(20);
+    expect(JSON.stringify(update.mock.calls.at(-1)[0])).toContain('b Project 19');
+    expect(cardNodes(update.mock.calls.at(-1)[0])).toBeLessThanOrEqual(140);
+    expect(create).not.toHaveBeenCalled();
+    await manager.action('owner', 'source-card', responseOffer(controls.token, 'collapse', 'b'));
+    expect(JSON.stringify(update.mock.calls.at(-1)[0])).toContain('Source 20');
   });
 
   it('serializes response patches and prevents a stale view from overwriting the latest navigation', async () => {

@@ -1524,7 +1524,8 @@ describe('AGY production fresh-session entry (synthetic native records)', () => 
     client.hook('PostToolUse', { ...payload, error: 'synthetic failure' });
     client.row('GENERIC', 'Encountered error in step execution: synthetic failure', 'MODEL', 'ERROR', payload.stepIdx);
     client.hook('PostInvocation');
-    const task = yieldCommand(client);
+    const args = { CommandLine: 'sleep 25', NotificationTimeoutSeconds: 60 };
+    const task = yieldCommand(client, 'run_command', args);
     client.hook('PreInvocation', { initialNumSteps: client.cursor });
     client.row('PLANNER_RESPONSE', 'Scheduled answer'); client.hook('PostInvocation');
     client.hook('Stop', { terminationReason: 'NO_TOOL_CALL', error: '', fullyIdle: false, continuationActive: false });
@@ -1535,7 +1536,15 @@ describe('AGY production fresh-session entry (synthetic native records)', () => 
     expect(runtime.waitingForCommand).toBe(true);
     expect(runtime.blocked).toBeUndefined();
     expect(runtime.hostScheduleAvailable).toBe(false);
-    idleShell(client, task);
+    client.hook('PostToolUse', { stepIdx: task.step, toolCall: { name: 'run_command', id: `call-${task.step}`, args } });
+    client.hook('PreInvocation', { initialNumSteps: client.cursor });
+    client.row('SYSTEM_MESSAGE', NOTIFICATION_PREFIX + `[Message] timestamp=2026-01-01T00:00:00Z sender=${task.id} priority=MESSAGE_PRIORITY_HIGH content=Background command is still running after 60s: sleep 25\n</SYSTEM_MESSAGE>`, 'SYSTEM');
+    client.row('PLANNER_RESPONSE', 'Still running');
+    client.hook('PostInvocation');
+    client.hook('Stop', { terminationReason: 'NO_TOOL_CALL', error: '', fullyIdle: false, continuationActive: false });
+    expect(runtime.waitingForCommand).toBe(true);
+    expect(runtime.hostScheduleAvailable).toBe(false);
+    idleShell(client, task, false);
     expect(runtime.waitingForCommand).toBe(false);
     expect(runtime.hostScheduleAvailable).toBe(true);
     await expect(runtime.execute('next ordinary prompt', {})).resolves.toMatchObject({ success: true });
@@ -1983,7 +1992,7 @@ describe('AGY production fresh-session entry (synthetic native records)', () => 
     expect(client.hook('PreToolUse', { stepIdx: client.cursor, toolCall: original })).toMatchObject({ decision: 'deny' });
     expect(() => executor.checkHostScheduleSession(id)).toThrow();
   });
-  it.each(['confirmed', 'ordinary turn', 'ordinary wrong nonce', 'ordinary missing Stop', 'different planner', 'wrong nonce', 'post-tool', 'changed history',
+  it.each(['confirmed', 'status', 'foreign status', 'read file', 'malformed read', 'ordinary turn', 'ordinary wrong nonce', 'ordinary missing Stop', 'different planner', 'wrong nonce', 'post-tool', 'changed history',
     'extra row', 'missing Stop', 'wrong Stop', 'still busy', 'continued'])(
     'keeps idle shell denial evidence separate from foreground admission: %s', async scenario => {
       const { id } = await captureTimedSession();
@@ -1997,11 +2006,15 @@ describe('AGY production fresh-session entry (synthetic native records)', () => 
       client.hook('PostToolUse', { stepIdx: task.step, toolCall: { name: 'run_command', id: `call-${task.step}`, args: {} } });
       client.hook('PreInvocation', { initialNumSteps: client.cursor });
       completion(client, task);
-      const args = { CommandLine: 'echo synthetic' };
+      const status = scenario === 'status' || scenario === 'foreign status';
+      const read = scenario === 'read file' || scenario === 'malformed read';
+      const name = status ? 'manage_task' : read ? 'read_file' : 'run_command';
+      const args = status ? { Action: 'status', TaskId: scenario === 'foreign status' ? 'foreign/task-9' : task.id }
+        : read ? { Path: 'synthetic.txt', ...(scenario === 'malformed read' ? { Unexpected: true } : {}) } : { CommandLine: 'echo synthetic' };
       client.row('PLANNER_RESPONSE', '');
-      client.rows.at(-1).tool_calls = [{ name: 'run_command', args: scenario === 'different planner' ? {} : args }];
+      client.rows.at(-1).tool_calls = [{ name, args: scenario === 'different planner' ? {} : args }];
       const step = client.cursor++;
-      const decision = client.hook('PreToolUse', { stepIdx: step, toolCall: { name: 'run_command', id: 'idle-shell', args } });
+      const decision = client.hook('PreToolUse', { stepIdx: step, toolCall: { name, id: 'idle-shell', args } });
       expect(decision.decision).toBe('deny');
       expect(() => executor.checkHostScheduleSession(id)).toThrow();
       client.row('GENERIC', 'Encountered error in step execution: tool call denied by pre-tool hook: ' +
@@ -2009,7 +2022,7 @@ describe('AGY production fresh-session entry (synthetic native records)', () => 
       if (scenario === 'post-tool') client.hook('PostToolUse', { stepIdx: step });
       if (scenario === 'changed history') client.rows[0].content += 'changed';
       const ending = client.hook('PostInvocation');
-      if (scenario === 'confirmed' || scenario === 'ordinary turn') expect(ending).toEqual({ terminationBehavior: 'terminate' });
+      if (scenario === 'confirmed' || scenario === 'status' || scenario === 'read file' || scenario === 'ordinary turn') expect(ending).toEqual({ terminationBehavior: 'terminate' });
       if (scenario === 'extra row') client.row('GENERIC', 'unexpected');
       if (!scenario.endsWith('missing Stop')) client.hook('Stop', {
         terminationReason: scenario === 'wrong Stop' ? 'NO_TOOL_CALL' : 'TERMINAL_CUSTOM_HOOK',
@@ -2031,7 +2044,7 @@ describe('AGY production fresh-session entry (synthetic native records)', () => 
         }
         return;
       }
-      if (scenario !== 'confirmed') {
+      if (scenario !== 'confirmed' && scenario !== 'status' && scenario !== 'read file') {
         expect(() => executor.checkHostScheduleSession(id)).toThrow();
         expect(client.prompts).toEqual(['hold', 'hold']);
         return;
@@ -2058,11 +2071,6 @@ describe('AGY production fresh-session entry (synthetic native records)', () => 
       expect(executor.isHostScheduleWaitingForCommand(id, home)).toBe(false);
       expect(executor.isHostScheduleWaitingForCommand('another-session', cwd)).toBe(false);
       expect(() => executor.checkHostScheduleSession(id)).toThrow();
-      const pointer = path.join(home, '.remote-cli', 'agy-sessions', 'synthetic-thread.json');
-      const original = await fs.readFile(pointer, 'utf8');
-      await fs.writeFile(pointer, JSON.stringify({ ...JSON.parse(original), hostGeneration: 'changed' }));
-      expect(executor.isHostScheduleWaitingForCommand(id, cwd)).toBe(false);
-      await fs.writeFile(pointer, original);
       completion(client, first);
       client.hook('PreInvocation', { initialNumSteps: client.cursor });
       expect(executor.isHostScheduleWaitingForCommand(id, cwd)).toBe(true);
@@ -2078,6 +2086,69 @@ describe('AGY production fresh-session entry (synthetic native records)', () => 
     executor.checkHostScheduleSession(id);
     await expect(executor.execute('next slot', { hostScheduleSessionId: id })).resolves.toMatchObject({ success: true });
     expect(last().prompts).toEqual(['next slot']);
+  });
+  it.each(['timeout then exit', 'exit', 'foreign wake', 'missing wake'] as const)(
+    'defers a scheduled command during an unflushed idle invocation: %s', async scenario => {
+      const { id } = await captureTimedSession();
+      const turn = executor.execute('hold', { hostScheduleSessionId: id });
+      await vi.waitFor(() => expect(last().prompts).toHaveLength(2));
+      const client = last(), args = { CommandLine: 'sleep synthetic', NotificationTimeoutSeconds: 60 };
+      client.row('PLANNER_RESPONSE', '');
+      client.rows.at(-1).tool_calls = [{ name: 'run_command', args }];
+      const task = yieldCommand(client, 'run_command', args);
+      client.hook('PostInvocation');
+      client.hook('PreInvocation', { initialNumSteps: client.cursor });
+      client.row('PLANNER_RESPONSE', 'Command is pending'); client.hook('PostInvocation');
+      client.hook('Stop', { terminationReason: 'NO_TOOL_CALL', error: '', fullyIdle: false, continuationActive: false });
+      client.release({ stopReason: 'end_turn' });
+      await expect(turn).resolves.toMatchObject({ success: true });
+      client.hook('PreInvocation', { initialNumSteps: client.cursor });
+      expect(executor.isHostScheduleWaitingForCommand(id, cwd, true)).toBe(true);
+      expect(executor.isHostScheduleWaitingForCommand(id, cwd)).toBe(false);
+      expect(client.prompts).toEqual(['hold', 'hold']);
+      if (scenario !== 'missing wake') {
+        if (scenario === 'exit') completion(client, task);
+        else client.row('SYSTEM_MESSAGE', NOTIFICATION_PREFIX + `[Message] timestamp=2026-01-01T00:00:00Z sender=${scenario === 'foreign wake' ? 'foreign/task-4' : task.id} priority=MESSAGE_PRIORITY_HIGH content=Background command is still running after 60s: sleep synthetic\n</SYSTEM_MESSAGE>`, 'SYSTEM');
+        client.row('PLANNER_RESPONSE', 'Notification'); client.hook('PostInvocation');
+      }
+      client.hook('Stop', { terminationReason: 'NO_TOOL_CALL', error: '', fullyIdle: scenario === 'exit', continuationActive: false });
+      if (scenario === 'foreign wake' || scenario === 'missing wake') {
+        expect(executor.isHostScheduleWaitingForCommand(id, cwd, true)).toBe(false);
+        expect(() => executor.checkHostScheduleSession(id)).toThrow();
+        return;
+      }
+      if (scenario === 'timeout then exit') {
+        expect(executor.isHostScheduleWaitingForCommand(id, cwd)).toBe(true);
+        client.hook('PreInvocation', { initialNumSteps: client.cursor });
+        completion(client, task); client.finish();
+      }
+      executor.checkHostScheduleSession(id);
+      await expect(executor.execute('next slot', { hostScheduleSessionId: id })).resolves.toMatchObject({ success: true });
+    });
+  it.each(['retired', 'replaced pointer', 'replaced database'] as const)('does not defer with a changed pending-command selection: %s', async change => {
+    const { id, db } = await captureTimedSession();
+    const turn = executor.execute('hold', { hostScheduleSessionId: id });
+    await vi.waitFor(() => expect(last().prompts).toHaveLength(2));
+    const client = last();
+    yieldCommand(client);
+    client.finish(); client.release({ stopReason: 'end_turn' });
+    await expect(turn).resolves.toMatchObject({ success: true });
+    expect(executor.isHostScheduleWaitingForCommand(id, cwd)).toBe(true);
+    const pointer = path.join(home, '.remote-cli', 'agy-sessions', 'synthetic-thread.json');
+    if (change === 'retired') {
+      const selected = JSON.parse(await fs.readFile(pointer, 'utf8'));
+      await fs.writeFile(pointer, JSON.stringify({ ...selected, retired: true }));
+    } else if (change === 'replaced pointer') {
+      const selected = await fs.readFile(pointer, 'utf8');
+      await fs.rename(pointer, pointer + '.old');
+      await fs.writeFile(pointer, selected);
+    } else {
+      await fs.rename(db, db + '.old');
+      await fs.writeFile(db, 'Replacement fixture');
+    }
+    expect(executor.isHostScheduleWaitingForCommand(id, cwd)).toBe(false);
+    expect(executor.isHostScheduleWaitingForCommand(id, cwd, true)).toBe(false);
+    expect(() => executor.checkHostScheduleSession(id)).toThrow();
   });
   it.each(['changed receipt', 'wrong log', 'denied tool', 'unknown idle hook', 'different tool', 'failed foreground'])(
     'withholds transient admission after %s', async failure => {
@@ -2595,6 +2666,68 @@ describe('AGY production fresh-session entry (synthetic native records)', () => 
         expect(native.clients.slice(1).flatMap(next => next.prompts)).toEqual([]);
       }
     });
+
+  it('preserves consumed recovery skip semantics while reporting a live observation restriction', async () => {
+    const { id } = await savedManualChat();
+    await resume('establish the main session');
+    (executor as any).acp.chat.restrictAutomation('Synthetic private detail');
+    let failure: unknown;
+    try { executor.checkHostScheduleSession(id); } catch (error) { failure = error; }
+    expect(failure).toBeInstanceOf(AgyManualResumeScheduleSkip);
+    expect((failure as Error).message).toContain('live observation is unconfirmed');
+    expect((failure as Error).message).not.toContain('Synthetic private detail');
+  });
+
+  it.each(['PreInvocation', 'PreToolUse'] as const)('fences recovered native %s before its first prompt', async event => {
+    const { id, threadHome } = await savedManualChat();
+    const { runtime } = initialRuntime({ sessionId: id, recoverPinnedContext: true, hostScheduleChat: true,
+      home: threadHome, env: { HOME: threadHome }, beforeSessionLoad: () => {} });
+    await runtime.start();
+    const client = last();
+    const result = event === 'PreInvocation'
+      ? client.hook(event, { initialNumSteps: client.cursor })
+      : client.hook(event, { stepIdx: client.cursor, toolCall: { id: 'synthetic', name: 'run_command', args: {} } });
+    expect(result).toMatchObject(event === 'PreInvocation' ? { terminationBehavior: 'terminate' } : { decision: 'deny' });
+    expect(runtime.blocked).toBe('AGY received autonomous work before a pinned prompt.');
+    expect(client.prompts).toEqual([]);
+  });
+
+  it('settles a recovered pinned scheduled command after its foreground returns', async () => {
+    const { id } = await savedManualChat();
+    await resume('establish binding on the previous host');
+    await saveTranscript(last(), id);
+    native.loadedRows = structuredClone(last().rows);
+    native.confirmTranscript.mockResolvedValue(false);
+    await executor.destroy();
+    executor = make();
+    const turn = executor.execute('hold', { hostScheduleSessionId: id, beforeHostScheduleDispatch: () => {}, resolvePrompt: () => 'hold' });
+    turn.catch(() => undefined);
+    await vi.waitFor(() => expect(last().prompts).toEqual(['hold']));
+    const client = last();
+    expect((executor as any).acp.options.recoverPinnedContext).toBe(true);
+    const args = { CommandLine: 'sleep synthetic', NotificationTimeoutSeconds: 60 };
+    client.row('PLANNER_RESPONSE', '');
+    client.rows.at(-1).tool_calls = [{ name: 'run_command', args }];
+    const task = yieldCommand(client, 'run_command', args);
+    client.hook('PostInvocation');
+    client.hook('PreInvocation', { initialNumSteps: client.cursor });
+    client.finish(); client.release({ stopReason: 'end_turn' });
+    await expect(turn).resolves.toMatchObject({ success: true });
+    expect((executor as any).acp.chat.policyFailure).toBeUndefined();
+    client.hook('PreInvocation', { initialNumSteps: client.cursor });
+    expect(executor.isHostScheduleWaitingForCommand(id, cwd, true)).toBe(true);
+    client.row('SYSTEM_MESSAGE', NOTIFICATION_PREFIX + `[Message] timestamp=2026-01-01T00:00:00Z sender=${task.id} priority=MESSAGE_PRIORITY_HIGH content=Background command is still running after 60s: sleep synthetic\n</SYSTEM_MESSAGE>`, 'SYSTEM');
+    client.row('PLANNER_RESPONSE', 'Waiting'); client.hook('PostInvocation');
+    client.hook('Stop', { terminationReason: 'NO_TOOL_CALL', error: '', fullyIdle: false, continuationActive: false });
+    expect(executor.isHostScheduleWaitingForCommand(id, cwd)).toBe(true);
+    client.hook('PreInvocation', { initialNumSteps: client.cursor });
+    completion(client, task); client.finish();
+    expect((executor as any).acp.blocked).toBeUndefined();
+    expect((executor as any).acp).toMatchObject({ hostScheduleUnsafe: false, continuityUnsafe: false, hostScheduleSettled: true, commands: { outstandingCount: 0, pending: false } });
+    await expect(executor.execute('next slot', { hostScheduleSessionId: id })).resolves.toMatchObject({ success: true });
+    (executor as any).acp.chat.restrictAutomation('Synthetic private detail');
+    expect(() => executor.checkHostScheduleSession(id)).toThrow('live observation is unconfirmed');
+  });
 
   it('bound cold timer accepts Duration completion through the hooks startup stage', async () => {
     const { id, threadHome } = await savedManualChat();

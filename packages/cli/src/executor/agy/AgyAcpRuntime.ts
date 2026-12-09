@@ -215,6 +215,9 @@ export class AgyAcpRuntime {
       && !this.host?.schedules.busy && this.hasOutstandingRequest;
   }
   get blocked(): string | undefined { return this.chat?.blocked ?? this.host?.schedules.status.blocked; }
+  get observationRestricted(): boolean {
+    return this.hostScheduleUnsafe || this.continuityUnsafe || !!this.relayFault || !!this.blocked || this.chat?.restrictedToHuman === true;
+  }
   private permissionDeclined = false;
   private get foregroundReusable(): boolean {
     return !this.continuityUnsafe && !this.blocked && !this.retained && (this.chat?.reusable
@@ -267,7 +270,12 @@ export class AgyAcpRuntime {
     return !!this.options.beforeManualLoad && this.hostScheduleAvailable;
   }
   get waitingForCommand(): boolean {
-    return this.hostScheduleSafe && !this.active && this.hostScheduleSettled && this.commands?.pending === true && !this.commands.awaitingNotificationEvidence;
+    return this.waitingForCommandAdmission && !this.commands?.awaitingNotificationEvidence;
+  }
+  // Deferral does not assert that an unverified notification is safe to settle.
+  get waitingForCommandAdmission(): boolean {
+    return !this.manualTurnPending && this.hostScheduleSafe && this.foregroundReusable && !this.active
+      && this.hostScheduleSettled && this.commands?.pending === true;
   }
 
   private reportCommandState(): void {
@@ -327,7 +335,7 @@ export class AgyAcpRuntime {
         this.chat?.fence('AGY worker started native work outside its assigned objective.');
         return event === 'PreToolUse' ? { decision: 'deny', reason: 'AGY worker has no active assignment.' } : { terminationBehavior: 'terminate' };
       }
-      if (this.options.recoverPinnedContext && !foregroundEvidence && (event === 'PreInvocation' || event === 'PreToolUse')) {
+      if (this.options.recoverPinnedContext && !this.prompted && !foregroundEvidence && (event === 'PreInvocation' || event === 'PreToolUse')) {
         this.chat?.fence('AGY received autonomous work before a pinned prompt.');
         return event === 'PreToolUse' ? { decision: 'deny', reason: 'No active AGY prompt.' } : { terminationBehavior: 'terminate' };
       }

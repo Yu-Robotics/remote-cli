@@ -1,4 +1,4 @@
-import { THREADS_PER_PAGE, buttonRows, packButtonRuns, threadButtonLabel, orderThreadsForDisplay, newThreadPresentation } from '../feishu/ThreadButtonLayout';
+import { THREADS_PER_PAGE, THREADS_PER_REPLY, buttonRows, packButtonRuns, threadButtonLabel, orderThreadsForDisplay, newThreadPresentation } from '../feishu/ThreadButtonLayout';
 import { adaptiveDeviceLayout, withinCardBudget } from './AdaptiveDeviceLayout';
 import { randomUUID } from 'crypto';
 import type { WebSocket } from 'ws';
@@ -216,7 +216,7 @@ export class UnifiedThreadManager {
     card.patchTail = work; return work;
   }
   /** Prepare only cached display state. Bind to the actual delivered card before accepting callbacks. */
-  responseControls(owner: string, sourceDevice: string, sourceElements: () => any[], nodes = 100, bytes = 48000): { token: string; elements: any[] } | undefined {
+  responseControls(owner: string, sourceDevice: string, sourceElements: () => any[], nodes = 160, bytes = 48000): { token: string; elements: any[] } | undefined {
     const source = this.deps.store.getBindingLifetime(owner, sourceDevice, 'card');
     if (!source || !withinCardBudget([...sourceElements(), managerOpener()], nodes, bytes)) return;
     const card: ManagerCard = { owner, token: randomUUID(), expires: Date.now() + TTL, offers: new Map(),
@@ -228,7 +228,7 @@ export class UnifiedThreadManager {
     const card = this.responses.get(token); if (!card?.response) return;
     for (const [id, old] of this.responses) if (old !== card && old.cardId === cardId) this.responses.delete(id);
     card.cardId = cardId; card.response.patch = patch;
-    if (budget) { card.response.nodes = Math.min(100, budget.nodes); card.response.bytes = Math.min(48000, budget.bytes); }
+    if (budget) { card.response.nodes = Math.min(160, budget.nodes); card.response.bytes = Math.min(48000, budget.bytes); }
     if (!this.validCard(card)) { this.responses.delete(token); return; }
     this.refresh(card);
   }
@@ -254,15 +254,15 @@ export class UnifiedThreadManager {
     const active = this.deps.store.getUserBinding(card.owner)?.activeDeviceId;
     const selected = this.deps.bindings.getThreadSelection(card.owner, device);
     const threads: any[] = [];
-    for (const thread of orderThreadsForDisplay(view.threads ?? []).slice(0, THREADS_PER_PAGE)) {
+    for (const thread of orderThreadsForDisplay(view.threads ?? []).slice(0, card.response ? THREADS_PER_REPLY : THREADS_PER_PAGE)) {
       const chosen = active === device && (selected.status === 'valid' ? selected.threadId === thread.id : selected.status === 'none' && thread.name === 'default');
       threads.push({ ...this.offer(card, threadButtonLabel(thread, chosen), { op: 'select', binding, threadId: thread.id }, !online), type: chosen ? 'primary' : 'default' });
     }
     const next = newThreadPresentation(view.threads?.length ?? 0, !online, view.stale);
     elements.push(...buttonRows([...threads, this.offer(card, next.label, { op: 'new', binding }, next.disabled)]));
-    const overflow = (view.threads?.length ?? 0) > THREADS_PER_PAGE;
+    const overflow = (view.threads?.length ?? 0) > (card.response ? THREADS_PER_REPLY : THREADS_PER_PAGE);
     if (!card.response) elements.push(this.offer(card, 'Refresh threads', { op: 'refresh', binding }));
-    if (!card.response || overflow) {
+    if (!card.response || (view.threads?.length ?? 0) > THREADS_PER_PAGE) {
       elements.push(this.offer(card, overflow ? 'More threads' : 'Threads & device', { op: 'detail', binding }));
     }
     if (card.expanded.has(device)) elements.push(this.offer(card, 'Collapse', { op: 'collapse', binding }));
@@ -293,6 +293,7 @@ export class UnifiedThreadManager {
     if (!withinCardBudget([...source, ...tail], response.nodes, response.bytes)) {
       throw new Error('Thread controls exceed the available card space. Reopen /thread.');
     }
+    const navigationOffers = new Set(card.offers.keys());
     const elements = [...source];
     for (const item of layout.devices) {
       if (item.deviceId === response.source.deviceId) continue;
@@ -301,6 +302,21 @@ export class UnifiedThreadManager {
       if (withinCardBudget([...elements, ...group, ...tail], response.nodes, response.bytes)) {
         elements.push(...group); if (item.expanded) card.visible.push(item.deviceId);
       } else {
+        if (card.expanded.has(item.deviceId)) {
+          // Switch this card to the explicitly expanded device when both full
+          // groups cannot fit together. Collapse restores the source buttons.
+          const priorOffers = new Map(card.offers);
+          for (const id of card.offers.keys()) if (!navigationOffers.has(id)) card.offers.delete(id);
+          const expanded = this.group(card, item.deviceId, true);
+          const firstRow = source.findIndex(element => element.tag === 'column_set');
+          const heading = firstRow < 0 ? [] : source.slice(0, firstRow);
+          if (withinCardBudget([...heading, ...expanded, ...tail], response.nodes, response.bytes)) {
+            card.visible = [item.deviceId];
+            return [...heading, ...expanded, ...tail];
+          }
+          card.offers.clear();
+          for (const [id, offer] of priorOffers) card.offers.set(id, offer);
+        }
         for (const id of card.offers.keys()) if (!previousOffers.has(id)) card.offers.delete(id);
         const compact = this.group(card, item.deviceId, false);
         if (withinCardBudget([...elements, ...compact, ...tail], response.nodes, response.bytes)) elements.push(...compact);

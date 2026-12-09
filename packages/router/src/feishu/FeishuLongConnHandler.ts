@@ -1,4 +1,4 @@
-import { THREADS_PER_PAGE, buttonRows, packButtonRuns, threadButtonLabel, orderThreadsForDisplay, newThreadPresentation } from './ThreadButtonLayout';
+import { THREADS_PER_REPLY, buttonRows, packButtonRuns, threadButtonLabel, orderThreadsForDisplay, newThreadPresentation } from './ThreadButtonLayout';
 import { cardNodes } from '../binding/AdaptiveDeviceLayout';
 import { UnifiedThreadManager, managerOpener } from '../binding/UnifiedThreadManager';
 import { cardSourceLabel, deviceSourceElement, escapeCardSource, type CardDeviceLabel } from '../utils/CardSource';
@@ -2341,7 +2341,7 @@ Examples:
    * Button rows remain directly visible and retain their switching callbacks.
    */
   private createThreadSwitchElements(threads: ThreadSummary[], activeThreadId?: string, replyLabel?: string, remote: any[] = [], opener = true): any[] {
-    const buttons = orderThreadsForDisplay(threads).slice(0, THREADS_PER_PAGE).map(thread => ({
+    const buttons = orderThreadsForDisplay(threads).slice(0, THREADS_PER_REPLY).map(thread => ({
       tag: 'button', text: { tag: 'plain_text', content: threadButtonLabel(thread, thread.id === activeThreadId) },
       type: thread.id === activeThreadId ? 'primary' : 'default', disabled: false,
       behaviors: [{ type: 'callback', value: { action: 'switch_thread', threadId: thread.id, threadName: thread.name } }],
@@ -2352,8 +2352,8 @@ Examples:
       ...(replyLabel ? [{ tag: 'markdown', content: `📍 **Reply from:** ${replyLabel}` }] : []),
       ...buttonRows([...buttons, { tag: 'button', text: { tag: 'plain_text', content: next.label },
         type: 'default', disabled: next.disabled, behaviors: [{ type: 'callback', value: { action: 'new_thread' } }] }]),
-      ...(threads.length > THREADS_PER_PAGE ? [{ tag: 'markdown',
-        content: `Showing ${THREADS_PER_PAGE} of ${threads.length} threads. Use /thread to view and select other threads.` }] : []),
+      ...(threads.length > THREADS_PER_REPLY ? [{ tag: 'markdown',
+        content: `Showing ${THREADS_PER_REPLY} of ${threads.length} threads. Use /thread to view and select other threads.` }] : []),
       ...packButtonRuns([...remote, ...(this.threadManager && opener ? [managerOpener()] : [])]),
     ];
   }

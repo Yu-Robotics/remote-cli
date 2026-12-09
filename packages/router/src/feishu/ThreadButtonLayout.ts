@@ -1,8 +1,9 @@
 import { MAX_THREADS, type ThreadSummary } from '../types';
 
 export const THREAD_BUTTONS_PER_ROW = 3;
-/** Display capacity stays independent of the per-device thread quota. */
+/** The manager detail page remains independently paginated. */
 export const THREADS_PER_PAGE = 10;
+export const THREADS_PER_REPLY = MAX_THREADS;
 
 /** Pack whole Card 2.0 rows without inspecting or changing callback authority. */
 export function buttonRows(buttons: any[]): any[] {

@@ -10,6 +10,8 @@ import { MessageHandler } from '../../src/client/MessageHandler';
 import { DirectoryGuard } from '../../src/security/DirectoryGuard';
 import { ThreadExecutorPool } from '../../src/thread/ThreadExecutorPool';
 import { ThreadManager } from '../../src/thread/ThreadManager';
+import { FileTransfers } from '../../../router/src/files/FileTransfers';
+import { Readable } from 'node:stream';
 
 describe('same-thread chat after file and directory errors', () => {
   const fileId = 'a'.repeat(64);
@@ -109,6 +111,68 @@ describe('same-thread chat after file and directory errors', () => {
     expect(await fs.readFile(original)).toEqual(bytes);
     return original;
   }
+
+  describe('oversized file failure during normal chat', () => {
+    beforeEach(openFixture);
+    afterEach(closeFixture);
+    it('waits for a pending upload, then reports its size rejection while executing the original turn', async () => {
+      await handler.handleMessage({ type: 'binding_confirm', data: { success: true, capabilities: { fileTransferV1: true } } } as any);
+      await handler.handleMessage({ type: 'file_pending', fileId, threadId, openId: owner,
+        name: 'sample.bin', sourceMessageId: 'upload' } as any);
+      const turn = command('waiting', plain);
+      await vi.waitFor(() => expect(send.mock.calls.map(([frame]) => frame).some(frame =>
+        frame.messageId === 'waiting' && JSON.stringify(frame).includes('Waiting for attached files'))).toBe(true));
+      expect(execute).not.toHaveBeenCalled();
+      await handler.handleMessage({ type: 'file_failed', fileId, detail: 'File exceeds the 20 MiB limit.' } as any);
+      expect(await turn).toMatchObject({ success: true });
+      expect(execute).toHaveBeenCalledOnce();
+      expect(execute.mock.lastCall?.[0]).toContain('not available');
+      expect(send.mock.calls.map(([frame]) => frame).some(frame => frame.messageId === 'waiting'
+        && JSON.stringify(frame).includes('was not received'))).toBe(true);
+    });
+    it('reports the Router size failure without blocking a plain message and keeps explicit replies truthful', async () => {
+      await handler.handleMessage({ type: 'binding_confirm', data: { success: true, capabilities: { fileTransferV1: true } } } as any);
+      let router!: FileTransfers;
+      const wire: any[] = []; const notices: any[] = [];
+      router = new FileTransfers(path.join(home, 'router-files'), undefined, undefined, {
+        session: () => ({ id: 'fixture-session', openId: owner }), owns: async () => true,
+        download: async () => Readable.from([Buffer.alloc(20 * 1024 * 1024), Buffer.alloc(1)]),
+        send: async (_device, frame: any) => {
+          wire.push(frame);
+          if (frame.type === 'file_pending') {
+            await handler.handleMessage(frame);
+            const admitted = send.mock.calls.map(([m]) => m).find(m => m.fileId === frame.fileId && m.status === 'admitted');
+            await router.handleStatus('device', admitted);
+          }
+          if (frame.type === 'file_failed') await handler.handleMessage(frame);
+          return true;
+        },
+        notify: async record => { notices.push({ ...record }); return 'fixture-card'; },
+      });
+      try {
+        await router.receive({ openId: owner, deviceId: 'device', threadId, messageId: 'fixture-upload', fileKey: 'fixture-key', name: 'synthetic.bin' });
+        await vi.waitFor(() => expect(wire.some(m => m.type === 'file_failed')).toBe(true));
+        const failed = wire.find(m => m.type === 'file_failed');
+        expect(failed.detail).toBe('File exceeds the 20 MiB limit.');
+        expect(wire.some(m => m.type === 'file_available')).toBe(false);
+        await vi.waitFor(() => expect(notices.some(n => n.state === 'failed' && n.detail === failed.detail)).toBe(true));
+        const other = await manager.createThread('other', cwd, 'claude-persistent');
+        await handler.handleMessage({ type: 'command', messageId: 'other', openId: owner, threadId: other.id, content: 'Other thread', timestamp: Date.now() });
+        expect(send.mock.calls.map(([frame]) => frame).find(frame => frame.type === 'response' && frame.messageId === 'other')).toMatchObject({ success: true });
+        expect(await command('first', plain)).toMatchObject({ success: true });
+        expect(execute.mock.lastCall?.[0]).toContain('uploads were rejected');
+        expect(execute.mock.lastCall?.[0]).not.toContain('original.bin');
+        expect(send.mock.calls.map(([frame]) => frame).some(frame => frame.messageId === 'first' && JSON.stringify(frame).includes('was not received'))).toBe(true);
+        for (const id of ['reply-one', 'reply-two']) {
+          expect(await command(id, plain, [failed.fileId])).toMatchObject({ success: false, error: expect.stringContaining('20 MiB') });
+        }
+        expect(await command('next', plain)).toMatchObject({ success: true });
+        expect(execute.mock.lastCall?.[0]).toBe(plain);
+        await restart();
+        expect(await command('after-restart', plain)).toMatchObject({ success: true });
+      } finally { await router.destroy(); }
+    });
+  });
 
   describe('file references and directory selection', () => {
     beforeEach(openFixture);

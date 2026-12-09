@@ -328,7 +328,7 @@ export class AgyExecutor implements IExecutor {
         && !Object.hasOwn(pointer, 'hostScheduleCheckpoint')
         && (!this.acp || this.acp.sessionId === id)) {
         if (this.acp?.canScheduleAfterManualResume && pointer.hostGeneration === this.hostGeneration) return;
-        throw new AgyManualResumeScheduleSkip('consumed');
+        throw new AgyManualResumeScheduleSkip('consumed', this.acp?.observationRestricted === true);
       }
       throw new Error('AGY recovery selection changed.');
     }
@@ -347,7 +347,9 @@ export class AgyExecutor implements IExecutor {
     }
     if (!this.acp.hostScheduleAvailable) {
       if (!mainGeneration || !this.ownedPointerCurrent()) throw new Error('The original AGY conversation changed.');
-      throw new AgyHostScheduleUnavailable('AGY host timing requires a verified foreground conversation with no uncertain native work.');
+      throw new AgyHostScheduleUnavailable(this.acp.observationRestricted
+        ? 'AGY live observation is unconfirmed; host scheduling is unavailable.'
+        : 'AGY host timing requires a verified foreground conversation with no uncertain native work.');
     }
   }
   private ownedPointerCurrent(): boolean {
@@ -368,12 +370,17 @@ export class AgyExecutor implements IExecutor {
       throw new Error('The original AGY scheduled conversation is unavailable.');
     }
   }
-  isHostScheduleWaitingForCommand(sessionId: string, cwd: string): boolean {
+  isHostScheduleWaitingForCommand(sessionId: string, cwd: string, allowUnverifiedDeferral = false): boolean {
     try {
       this.assertHostScheduleOwner(sessionId);
-      return this.currentWorkingDirectory === cwd && this.acp?.waitingForCommand === true
-        && this.acp.sessionId === sessionId && !!this.hostGeneration
-        && this.hostSelection(sessionId).hostGeneration === this.hostGeneration;
+      const pointer = this.hostSelection(sessionId);
+      return this.currentWorkingDirectory === cwd && !!this.acp
+        && (allowUnverifiedDeferral ? this.acp.waitingForCommandAdmission : this.acp.waitingForCommand)
+        && this.acp.sessionId === sessionId && !!this.hostGeneration && pointer.retired === false
+        && pointer.hostGeneration === this.hostGeneration && this.ownedPointerCurrent()
+        && (!pointer.mainContextBinding || pointer.mainContextBinding === this.mainContextBinding(sessionId, pointer.hostGeneration))
+        && (!Object.hasOwn(pointer, 'manualResumeConsumedGeneration')
+          || pointer.manualResumeConsumedGeneration === pointer.hostGeneration && !Object.hasOwn(pointer, 'hostScheduleCheckpoint'));
     } catch { return false; }
   }
   private readWorkerProof(): NonNullable<AgyExecutor['workerProof']> {

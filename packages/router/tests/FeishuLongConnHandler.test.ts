@@ -2459,10 +2459,10 @@ describe('FeishuLongConnHandler', () => {
       expect(await handler.finalizeStreamingMessage('root', body, undefined, 'owner', '/workspace/project', 'thread-1', threads, 't0')).toBe(true);
       expect(mockClient.im.message.create.mock.calls.length).toBe(1);
       const allElements = [...delivered.values()].flat();
-      expect(getButtons(allElements)).toHaveLength(11);
+      expect(getButtons(allElements)).toHaveLength(21);
       expect(getButtons(allElements).at(-1).disabled).toBe(true);
       expect((handler as any).countTaggedNodes(getRows(allElements))).toBeGreaterThan(11);
-      expect(getRows(allElements)).toHaveLength(4);
+      expect(getRows(allElements)).toHaveLength(7);
       expect(allElements.some(element => element.element_id === 'thread_controls')).toBe(false);
       expect(allElements.filter(element => element.content === 'Final conclusion')).toHaveLength(1);
       const workerCard = [...delivered].find(([, elements]) => JSON.stringify(elements).includes(id))![0];
@@ -2473,7 +2473,7 @@ describe('FeishuLongConnHandler', () => {
       const refreshed = delivered.get(workerCard)!;
       expect(JSON.stringify(refreshed)).toContain('Retry clear context');
       expect(JSON.stringify(refreshed)).toContain('Could not clear Worker context');
-      expect(getButtons(refreshed)).toHaveLength(11);
+      expect(getButtons(refreshed)).toHaveLength(21);
       expect(refreshed.some(element => element.element_id === 'thread_controls')).toBe(false);
       expect((handler as any).countTaggedNodes(refreshed, true)).toBe((handler as any).countTaggedNodes(refreshed));
     });
@@ -2565,12 +2565,31 @@ describe('FeishuLongConnHandler', () => {
       }));
       const elements = (handler as any).createThreadSwitchElements(threads, threads.at(-1)!.id);
       const buttons = getButtons(elements);
-      expect(buttons.filter((button: any) => button.behaviors[0].value.action === 'switch_thread')).toHaveLength(10);
+      expect(buttons.filter((button: any) => button.behaviors[0].value.action === 'switch_thread')).toHaveLength(count);
       expect(buttons.at(-1)).toMatchObject({ disabled: count === 20,
         text: { content: count === 20 ? '+ New (max)' : '+ New' } });
-      expect(JSON.stringify(elements)).toContain(`Showing 10 of ${count} threads`);
-      expect(JSON.stringify(elements)).toContain('/thread');
+      expect(JSON.stringify(elements)).not.toContain('Showing 10 of');
+      expect(buttons[count - 1]).toMatchObject({ type: 'primary', behaviors: [{ value: { action: 'switch_thread', threadId: threads[count - 1].id } }] });
       expect((handler as any).countTaggedNodes(elements)).toBeLessThanOrEqual(180);
+    });
+
+    it('routes the eleventh and twentieth reply-card buttons through the switch authority', async () => {
+      const threads = Array.from({ length: 20 }, (_, index) => ({
+        id: `target-${index}`, name: index === 0 ? 'default' : `thread-${index + 1}`,
+        workspaceName: 'w'.repeat(100), status: 'idle' as const,
+      }));
+      handler.onCardSwitchThread = vi.fn(async () => {});
+      await handler.finalizeStreamingMessage('switch-card', [], undefined, 'owner', undefined, 'default', threads, threads[0].id);
+      const elements = JSON.parse(mockClient.im.message.patch.mock.calls.at(-1)[0].data.content).body.elements;
+      const buttons = getButtons(elements);
+      expect(buttons).toHaveLength(21);
+      expect((handler as any).countTaggedNodes(elements)).toBeLessThanOrEqual(180);
+      for (const index of [10, 19]) {
+        const value = buttons[index].behaviors[0].value;
+        expect(value.threadId).toBe(threads[index].id);
+        await handler.handleCardAction({ operator: { open_id: 'owner' }, context: { open_message_id: 'switch-card' }, action: { value } });
+        expect(handler.onCardSwitchThread).toHaveBeenLastCalledWith('owner', 'switch-card', threads[index].id, threads[index].name);
+      }
     });
 
     it('keeps all thread controls together at a continuation boundary and after switching', async () => {
@@ -2585,14 +2604,14 @@ describe('FeishuLongConnHandler', () => {
       expect(first.some((element: any) => element.content?.includes('Reply from:'))).toBe(false);
       const last = JSON.parse(mockClient.im.message.create.mock.calls[0][0].data.content).body.elements;
       expect(last).toContainEqual(expect.objectContaining({ content: '📍 **Reply from:** thread-1 · project' }));
-      expect(getButtons(last)).toHaveLength(11);
+      expect(getButtons(last)).toHaveLength(21);
       expect(getButtons(last).at(-1)).toMatchObject({ disabled: true, text: { content: '+ New (max)' } });
 
       mockClient.im.message.patch.mockClear();
       await (handler as any).refreshThreadSwitchButtons('last-card', 't1');
       const refreshed = JSON.parse(mockClient.im.message.patch.mock.calls[0][0].data.content).body.elements;
       expect(refreshed.filter((element: any) => element.content?.includes('Reply from:'))).toHaveLength(1);
-      expect(getButtons(refreshed)).toHaveLength(11);
+      expect(getButtons(refreshed)).toHaveLength(21);
       expect(refreshed.reduce((count: number, element: any) => count + (handler as any).countTaggedNodes(element), 0)).toBeLessThanOrEqual(180);
     });
 

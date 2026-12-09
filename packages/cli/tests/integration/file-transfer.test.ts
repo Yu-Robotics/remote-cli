@@ -155,7 +155,10 @@ describe('file data plane and staged instruction integration', () => {
     source = async () => Readable.from([Buffer.alloc(FILE_MAX_BYTES + 1)]);
     const id = await upload(); await ready(id, 'failed');
     expect(wire.filter(message => message.type === 'file_available')).toHaveLength(0);
-    inbox.claim('text', 'thread-1', 'owner'); await expect(inbox.prepare('text')).rejects.toThrow('20 MiB');
+    inbox.claim('text', 'thread-1', 'owner'); const notice = vi.fn();
+    expect(await inbox.prepare('text', notice)).toContain('not available'); expect(notice).toHaveBeenCalledOnce();
+    inbox.release('text', false); inbox.claim('explicit', 'thread-1', 'owner', [id]);
+    await expect(inbox.prepare('explicit')).rejects.toThrow('20 MiB');
   });
   it('requires authorization headers and current owner/session for HTTP downloads', async () => {
     sendAvailable = false; const id = await upload();

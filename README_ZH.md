@@ -632,6 +632,11 @@ Eligible bound timers can cold-recover this history after restart without a
 preliminary human message. Duration alone never proves completion or grants
 scheduling authority; task identity, log, ownership and terminal checks still
 apply. A nonzero exit is not command success. This requires the updated CLI.
+From CLI 1.6.327, an authenticated still-running notice for an owned scheduled
+command remains pending until its verified exit and native terminal; the notice
+itself does not grant scheduling authority.
+Recovered pinned hosts also defer new timers while owned notification evidence
+is pending, and recheck the original session binding before accepting results.
 
 From CLI 1.6.313, archived AGY background-command completion notices accept the
 native truncation-preview banner while retaining exact sender and final task-log
@@ -2177,6 +2182,8 @@ The data plane is **Feishu → Router private spool → same-Router HTTPS → CL
 
 Text/code, CSV, JSON, YAML, text-based PDF, DOCX main-body text and XLSX cells receive bounded text previews. PDF output includes page numbers; spreadsheets include sheet names and cell addresses. Limits include 30 seconds per extraction, 2 MiB preview text, 100 PDF pages, 50 sheets / 10,000 cells, and 40 MiB expanded Office XML. Parser workers keep extraction off the control event loop; they are not an OS sandbox. Macros/formulas are not executed. OCR, password-protected documents, legacy `.doc`/`.xls`, and general archive extraction are not included. “Original saved”, “parsed”, “partial”, and “unsupported” are distinct: a successful download does not imply complete understanding.
 
+From CLI 1.6.327, when a file exceeds the configured size limit, its failure is shown and the next ordinary message can continue without that file. The message includes a notice that the file was not received; explicit replies to that file still fail rather than pretending it is available. Other transfer failures retain their existing behavior.
+
 All seven backends receive local original/preview paths through the shared command path; they still need their normal tools and native permissions to read them. Contents are untrusted user data, not instructions. Files live under private opaque directories outside the project, not under supplied filenames. CLI storage is bounded to 200 MiB / 100 records including reserved previews, with 7-day expiry (CLI configuration: `files.retentionDays`, integer 1–30, applied to new uploads); Router spool is bounded to 400 MiB / 100 records / 20 per device, with 24-hour expiry (failed records expire after 15 minutes). Expired unpinned records are cleaned on startup and subsequent file activity; no background deletion happens while the service is stopped. Limits can reject another upload before expiry; `/files clear` only clears CLI copies, not Router spool records.
 
 **Compatibility:** a new Router keeps normal text/images working for old, unenrolled CLIs and rejects files with an upgrade/enrollment explanation. A new CLI with an old Router retains ordinary behavior but cannot receive files (old Routers may ignore file messages). Once an owner enrolls a device ID, credentialless older CLIs can no longer register as that ID: there is deliberately no authentication downgrade. Unbinding revokes the key and existing downloads. No backend credentials, global permissions, or sandbox rules are relaxed.
@@ -2961,7 +2968,7 @@ Typed `/device <index|id>` and `/device switch <index|id>` remain compatibility 
 
 ## Unified devices and threads
 
-Use `/thread`, `/thread list`, or **Manage threads** to open the Router manager, including when the selected device is offline. Browse five devices or ten threads per page. Devices with 11–20 threads use a second page; compact reply cards show ten thread buttons and direct you to `/thread` or **Manage threads** for the rest. Unknown, stale and unavailable inventories never mean an empty device. Refresh only queries status; it does not start a model task.
+Use `/thread`, `/thread list`, or **Manage threads** to open the Router manager, including when the selected device is offline. Browse five devices or ten threads per page. Devices with 11–20 threads use a second manager detail page. Reply cards show up to twenty thread buttons for the current device, including the default thread; when an expanded device does not fit alongside them, the same card shows that device and Collapse restores the original buttons. Unknown, stale and unavailable inventories never mean an empty device. Refresh only queries status; it does not start a model task.
 
 From Router 1.6.321, ordinary reply cards keep thread-selection buttons and **+ New**, with one **Manage threads** entry at the bottom. Per-device refresh and management controls remain in `/thread`; collapsed, offline and overflow navigation stay available.
 

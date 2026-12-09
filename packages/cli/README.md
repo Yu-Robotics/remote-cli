@@ -272,6 +272,11 @@ Eligible bound timers can cold-recover this history after restart without a
 preliminary human message. Duration alone never proves completion or grants
 scheduling authority; task identity, log, ownership and terminal checks still
 apply. A nonzero exit is not command success. This requires the updated CLI.
+From CLI 1.6.327, an authenticated still-running notice for an owned scheduled
+command remains pending until its verified exit and native terminal; the notice
+itself does not grant scheduling authority.
+Recovered pinned hosts also defer new timers while owned notification evidence
+is pending, and recheck the original session binding before accepting results.
 
 From CLI 1.6.313, archived AGY background-command completion notices accept the
 native truncation-preview banner while retaining exact sender and final task-log
@@ -1072,7 +1077,9 @@ Typed `/device <index|id>` and `/device switch <index|id>` remain compatibility 
 
 ## Unified devices and threads
 
-Use `/thread`, `/thread list`, or **Manage threads** to open the Router manager, including when the selected device is offline. Browse five devices or ten threads per page. Devices with 11–20 threads use a second page; compact reply cards show ten thread buttons and direct you to `/thread` or **Manage threads** for the rest. Unknown, stale and unavailable inventories never mean an empty device. Refresh only queries status; it does not start a model task.
+From CLI 1.6.327, a file rejected for exceeding the configured size limit is reported as unavailable without blocking the next ordinary message. Explicit references to the failed file still fail; other transfer failures retain their existing behavior.
+
+Use `/thread`, `/thread list`, or **Manage threads** to open the Router manager, including when the selected device is offline. Browse five devices or ten threads per page. Devices with 11–20 threads use a second manager detail page. Reply cards show up to twenty thread buttons for the current device, including the default thread; when an expanded device does not fit alongside them, the same card shows that device and Collapse restores the original buttons. Unknown, stale and unavailable inventories never mean an empty device. Refresh only queries status; it does not start a model task.
 
 From Router 1.6.321, ordinary reply cards keep thread-selection buttons and **+ New**, with one **Manage threads** entry at the bottom. Per-device refresh and management controls remain in `/thread`; collapsed, offline and overflow navigation stay available.
 

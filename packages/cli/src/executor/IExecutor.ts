@@ -189,7 +189,7 @@ export interface IExecutor {
   /** Validate the original session without allocating one. May run inside its creating turn. */
   checkHostScheduleSession?(sessionId: string, recordedModel?: string, boundHostSchedule?: boolean): void;
   /** AGY can temporarily wait for an observed command in the original live session. */
-  isHostScheduleWaitingForCommand?(sessionId: string, cwd: string): boolean;
+  isHostScheduleWaitingForCommand?(sessionId: string, cwd: string, allowUnverifiedDeferral?: boolean): boolean;
   /** Exact retained cancellation only; never restores execution or starts a host. */
   nativeScheduleCleanup?: import('../scheduling/types').NativeScheduleCleanup;
   /** Bind a management operation to its authenticated owner; in-turn tools receive a native action. */

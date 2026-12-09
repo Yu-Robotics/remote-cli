@@ -28,6 +28,52 @@ describe('owned AGY command evidence', () => {
     tasks.observeTool(4, call.name, call.id, call.args, home);
     return tasks;
   }
+  it.each(['foreground', 'idle'] as const)('keeps a scheduled command pending after a verified %s timeout notice', phase => {
+    const tasks = new AgyCommandTasks(session, home);
+    const args = { CommandLine: 'synthetic', NotificationTimeoutSeconds: 60 };
+    const scheduledCall = { ...call, args };
+    tasks.observe('PreInvocation', { ...hook('PreInvocation'), initialNumSteps: 4 }, [], true);
+    tasks.observeTool(4, call.name, call.id, args, home, true);
+    tasks.observe('PostToolUse', { ...post, toolCall: scheduledCall }, [receipt], true);
+    if (phase === 'idle') {
+      tasks.observe('Stop', hook('Stop'), [receipt], true);
+      tasks.endForeground();
+      tasks.observe('PreInvocation', { ...hook('PreInvocation'), initialNumSteps: 5 }, [receipt], false, true);
+    }
+    const wake: TranscriptRecord = { step_index: 5, source: 'SYSTEM', type: 'SYSTEM_MESSAGE', status: 'DONE',
+      content: NOTIFICATION_PREFIX + `[Message] timestamp=2026-01-01T00:00:00Z sender=${id} priority=MESSAGE_PRIORITY_HIGH content=Background command is still running after 60s: synthetic\n</SYSTEM_MESSAGE>` };
+    tasks.observe('PostInvocation', hook('PostInvocation'), [receipt, wake], phase === 'foreground', true);
+    expect(tasks.pending).toBe(true);
+    expect(tasks.outstandingCount).toBe(1);
+    if (phase === 'idle') tasks.observe('Stop', hook('Stop'), [receipt, wake], false, true);
+    expect(tasks.outstandingCount).toBe(1);
+  });
+  it.each(['sender', 'task', 'timeout', 'command', 'duplicate', 'late'] as const)(
+    'rejects an invalid scheduled timeout notice: %s', scenario => {
+      const tasks = new AgyCommandTasks(session, home);
+      const args = { CommandLine: 'synthetic', NotificationTimeoutSeconds: 60 };
+      tasks.observe('PreInvocation', { ...hook('PreInvocation'), initialNumSteps: 4 }, [], true);
+      tasks.observeTool(4, call.name, call.id, args, home, true);
+      const rows: TranscriptRecord[] = [receipt];
+      tasks.observe('PostToolUse', { ...post, toolCall: { ...call, args } }, rows, true);
+      const wake: TranscriptRecord = { step_index: 5, source: 'SYSTEM', type: 'SYSTEM_MESSAGE', status: 'DONE',
+        content: NOTIFICATION_PREFIX + `[Message] timestamp=2026-01-01T00:00:00Z sender=${scenario === 'sender' ? 'foreign/task-4' : scenario === 'task' ? session + '/task-8' : id} priority=MESSAGE_PRIORITY_HIGH content=Background command is still running after ${scenario === 'timeout' ? 61 : 60}s: ${scenario === 'command' ? 'other' : 'synthetic'}\n</SYSTEM_MESSAGE>` };
+      if (scenario === 'late') rows.push({ ...terminal, step_index: 5 });
+      if (scenario === 'duplicate') { rows.push(wake); tasks.observe('PostInvocation', hook('PostInvocation'), rows, true, true); }
+      rows.push({ ...wake, step_index: rows.at(-1)!.step_index + 1 });
+      expect(() => tasks.observe('PostInvocation', hook('PostInvocation'), rows, true, true)).toThrow('Unverified AGY command completion.');
+    });
+  it('admits an idle invocation for an owned scheduled command before its delayed post', () => {
+    const tasks = new AgyCommandTasks(session, home);
+    tasks.observe('PreInvocation', { ...hook('PreInvocation'), initialNumSteps: 4 }, [], true);
+    tasks.observeTool(4, call.name, call.id, call.args, home, true);
+    tasks.observe('Stop', hook('Stop'), [receipt], true);
+    tasks.endForeground();
+    tasks.observe('PreInvocation', { ...hook('PreInvocation'), initialNumSteps: 5, invocationNum: 0 }, [receipt], false, true);
+    expect(tasks.pending).toBe(true);
+    expect(tasks.awaitingNotificationEvidence).toBe(true);
+    expect(() => tasks.observe('Stop', hook('Stop'), [receipt], false, true)).toThrow('lacks the posted command completion');
+  });
   it('does not settle a background command when a parallel native status call fails', () => {
     const tasks = fixture();
     const planner: TranscriptRecord = { step_index: 5, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE',

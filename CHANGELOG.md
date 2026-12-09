@@ -13,6 +13,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 - Corrected deployment, protocol, security, backend-switching, and release instructions; marked superseded plans and test reports as historical.
 
+## [1.6.327] - 2026-12-09
+
+### Fixed
+- Accept an authenticated still-running notice for an owned scheduled AGY command without treating it as completion or granting scheduling authority.
+- Preserve pinned-host ownership and defer timer admission while an owned background notification is pending; authenticate its exit and terminal before reuse.
+- Allow ordinary chat to continue after a rejected oversized inbound file while reporting that the file was unavailable; explicit file references still fail safely.
+- Show up to twenty thread switches on reply cards, retaining the separate ten-thread manager detail pages and card delivery limits.
+
 ## [1.6.326] - 2026-12-09
 
 ### Fixed

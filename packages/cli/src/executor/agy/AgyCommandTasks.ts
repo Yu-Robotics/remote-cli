@@ -19,6 +19,7 @@ export class AgyCommandTasks {
   private readonly receipts = new Map<number, string>();
   private readonly outstanding = new Set<number>();
   private readonly posted = new Set<number>();
+  private readonly scheduledTimeouts = new Set<number>();
   // Historical checkpoints restore receipt integrity only. This map is populated
   // exclusively by creation hooks/receipts observed by this runtime instance.
   private readonly owned = new Map<number, { cwd: string; lastStatus?: 'RUNNING' | 'DONE'; exitCode?: number }>();
@@ -300,14 +301,15 @@ export class AgyCommandTasks {
           const target = Number(/\/task-(\d+)$/.exec(wake.sender)?.[1]);
           const call = this.calls.get(target);
           const timeout = call?.args.NotificationTimeoutSeconds;
-          if (!(ordinaryForeground || !foreground && allowIdleDenial) || !call || call.scheduled
-            || !this.outstanding.has(target) || wake.sender !== this.session + '/task-' + target
+          if (!(ordinaryForeground || foreground && call?.scheduled || !foreground && allowIdleDenial) || !call
+            || !this.outstanding.has(target) || call.scheduled && this.scheduledTimeouts.has(target) || wake.sender !== this.session + '/task-' + target
             || row.step_index <= target || row.tool_calls?.length || typeof timeout !== 'number' || !Number.isFinite(timeout) || timeout <= 0
             || typeof call.args.CommandLine !== 'string'
             || wake.prompt !== `Background command is still running after ${timeout}s: ${call.args.CommandLine}`) {
             throw new Error('Unverified AGY command completion.');
           }
           // A timeout wakes native inference but does not settle the command.
+          if (call.scheduled) this.scheduledTimeouts.add(target);
           if (!foreground) this.notificationWakes.set(target, step);
           if (this.provisional?.has(target)) this.provisional = undefined;
           this.receipts.set(step, identity(row));
@@ -366,11 +368,11 @@ export class AgyCommandTasks {
         || row.tool_calls?.length || row.status !== 'DONE'))) throw new Error('Unexpected work during AGY command completion.');
     }
     if (!foreground && event !== 'SessionStart' && !delayedPost) {
-      const ordinaryPending = allowIdleDenial ? [...this.outstanding].filter(step => this.calls.get(step)?.scheduled === false) : [];
-      if (event === 'PreInvocation' && !this.idleInvocation && (this.notificationWakes.size || this.posted.size > 0 || ordinaryPending.length)) {
+      const ownedPending = allowIdleDenial ? [...this.outstanding] : [];
+      if (event === 'PreInvocation' && !this.idleInvocation && (this.notificationWakes.size || this.posted.size > 0 || ownedPending.length)) {
         // The wake may first be flushed during PostInvocation. Keep admission
         // pending until this invocation has a verified notice for an owned command.
-        if (!this.notificationWakes.size) this.provisional = new Set([...this.posted, ...ordinaryPending]);
+        if (!this.notificationWakes.size) this.provisional = new Set([...this.posted, ...ownedPending]);
         const early = [...this.notificationWakes.values()];
         const start = payload.initialNumSteps as number;
         const wakeStep = early[0] ?? this.lastStep + 1;
@@ -406,8 +408,13 @@ export class AgyCommandTasks {
       const call = payload.toolCall as { name?: string; args?: Record<string, unknown>; id?: string } | undefined;
       if (tail.step_index !== step - 1 || tail.source !== 'MODEL'
         || tail.type !== 'PLANNER_RESPONSE' || tail.status !== 'DONE' || payload.stepIdx !== step
-        || typeof call?.id !== 'string' || !call.id || call.id.length > 256 || call.name !== 'run_command'
-        || typeof call.args?.CommandLine !== 'string' || !isDeepStrictEqual(tail.tool_calls, [{ name: call.name, args: call.args }])) {
+        || typeof call?.id !== 'string' || !call.id || call.id.length > 256
+        || !(call.name === 'run_command' && typeof call.args?.CommandLine === 'string'
+          || call.name === 'manage_task' && isDeepStrictEqual(call.args, { Action: 'status', TaskId: this.session + '/task-' + wake[0] })
+          || call.name === 'read_file' && !!call.args && typeof call.args.Path === 'string'
+            && Object.keys(call.args).every(key => key === 'Path' || ['StartLine', 'EndLine', 'ByteOffset'].includes(key)
+              && Number.isSafeInteger(call.args![key])))
+        || !isDeepStrictEqual(tail.tool_calls, [{ name: call.name, args: call.args }])) {
         throw new Error('Unverified AGY idle shell request.');
       }
       const reason = idleDenialMessage + ' (' + randomUUID() + ').';
