@@ -1,3 +1,4 @@
+import { parseAgyCommandCompletion } from './AgyCommandCompletion';
 import { createHash, randomUUID } from 'crypto';
 import path from 'path';
 import { isDeepStrictEqual } from 'util';
@@ -173,11 +174,9 @@ export class AgyCommandTasks {
   private commandCompletion(row: TranscriptRecord, wake: NonNullable<ReturnType<typeof nativeWake>>, candidates = this.outstanding) {
     const taskStep = Number(/\/task-(\d+)$/.exec(wake.sender)?.[1]);
     const id = `${this.session}/task-${taskStep}`;
-    const heading = `Task id "${id}" finished with result:\nCommand exited with code `;
-    if (!candidates.has(taskStep) || row.step_index <= taskStep || wake.sender !== id || row.tool_calls?.length || !wake.prompt.startsWith(heading)
-      || !/^\d+\.\n\n(?:Command output:\n[\s\S]*|No output from the command\.)\nLog: [^\r\n]+$/.test(wake.prompt.slice(heading.length))
-      || !wake.prompt.endsWith('\nLog: ' + this.log(taskStep))) return;
-    return { step: taskStep, exitCode: Number.parseInt(wake.prompt.slice(heading.length), 10) };
+    if (!candidates.has(taskStep) || row.step_index <= taskStep || wake.sender !== id || row.tool_calls?.length) return;
+    const completion = parseAgyCommandCompletion(wake.prompt, id, this.log(taskStep));
+    if (completion) return { step: taskStep, exitCode: completion.exitCode };
   }
 
   private cancellationNotice(row: TranscriptRecord, target: number, id: string): boolean {

@@ -1,7 +1,9 @@
+import { invalidCommandCompletions } from './agyCommandCompletionFixture';
 import os from 'os';
 import path from 'path';
 import { pathToFileURL } from 'url';
 import { describe, expect, it } from 'vitest';
+import { backgroundPreview } from './agyRecoveredHistoryFixture';
 import { AgyCommandTasks } from '../../src/executor/agy/AgyCommandTasks';
 import { NOTIFICATION_PREFIX, type TranscriptRecord } from '../../src/scheduling/agy/transcript';
 
@@ -138,6 +140,50 @@ describe('owned AGY command evidence', () => {
     tasks.observe('Stop', hook('Stop'), rows, false);
     expect(tasks.pending).toBe(false);
   });
+  it.each(['old', 'duration'].flatMap(format => ['output', 'empty', 'preview'].flatMap(body =>
+    [0, 7, -1].map(exitCode => ({ format, body, exitCode })))))('settles owned $format $body exit $exitCode only after notification Stop', ({ format, body, exitCode }) => {
+    const tasks = yielded();
+    tasks.observe('PostToolUse', post, [receipt], false);
+    tasks.observe('PreInvocation', hook('PreInvocation'), [receipt], false);
+    const prefix = (body === 'preview' ? backgroundPreview : '') + (format === 'duration' ? 'Duration: 51s\n' : '');
+    const notice = { ...terminal, content: terminal.content!.replace('Command exited with code 0.', prefix + `Command exited with code ${exitCode}.`) };
+    if (body === 'empty') notice.content = notice.content.replace('Command output:\nOK\n', 'No output from the command.');
+    expect(tasks.retiredCommandExit(notice)).toBe(4);
+    const rows = [receipt, notice];
+    tasks.observe('PostInvocation', hook('PostInvocation'), rows, false);
+    expect(tasks.outstandingCount).toBe(0);
+    expect((tasks as any).owned.get(4).exitCode).toBe(exitCode);
+    expect(tasks.pending).toBe(true);
+    tasks.observe('Stop', hook('Stop'), rows, false);
+    expect(tasks.pending).toBe(false);
+    expect(new AgyCommandTasks(session, home).retiredCommandExit(notice)).toBeUndefined();
+  });
+  it.each(invalidCommandCompletions)('keeps owned duration completion pending for %s', (_label, change) => {
+    const tasks = yielded();
+    tasks.observe('PostToolUse', post, [receipt], false);
+    tasks.observe('PreInvocation', hook('PreInvocation'), [receipt], false);
+    const notice = { ...terminal, content: change(terminal.content!.replace('Command exited', 'Duration: 51s\nCommand exited')
+      .replace('Command output:\nOK\n', 'No output from the command.')) };
+    expect(tasks.retiredCommandExit(notice)).toBeUndefined();
+    expect(() => tasks.observe('PostInvocation', hook('PostInvocation'), [receipt, notice], false)).toThrow();
+    expect(tasks.outstandingCount).toBe(1);
+    expect(tasks.pending).toBe(true);
+  });
+  it.each(['sender', 'task', 'timestamp', 'source', 'type', 'status', 'tool calls', 'step'])(
+    'does not accept duration metadata with invalid %s proof', field => {
+      const tasks = yielded();
+      const notice = { ...terminal, content: terminal.content!.replace('Command exited', 'Duration: 51s\nCommand exited') };
+      if (field === 'sender') notice.content = notice.content.replace('sender=' + id, 'sender=foreign/task-4');
+      if (field === 'task') notice.content = notice.content.replace(/task-4/g, 'task-5');
+      if (field === 'timestamp') notice.content = notice.content.replace('2026-01-01T00:00:00Z', 'invalid');
+      if (field === 'source') notice.source = 'MODEL';
+      if (field === 'type') notice.type = 'USER_INPUT';
+      if (field === 'status') notice.status = 'RUNNING';
+      if (field === 'tool calls') Object.assign(notice, { tool_calls: [{ name: 'schedule', args: {} }] });
+      if (field === 'step') notice.step_index = 4;
+      expect(tasks.retiredCommandExit(notice)).toBeUndefined();
+      expect(tasks.outstandingCount).toBe(1);
+    });
   it('rejects missing evidence, wrong-session notifications and an echoed completion', () => {
     const tasks = fixture();
     tasks.observe('PostToolUse', hook('PostToolUse'), [receipt], true);

@@ -17,7 +17,7 @@ import { NOTIFICATION_PREFIX, parseTranscript } from '../../src/scheduling/agy/t
 import { createExecutor } from '../../src/executor';
 import { AgyExecutor } from '../../src/executor/AgyExecutor';
 import { crashAgyOverlay } from '../scheduling/agyHookCrashFixture';
-import { previewManagementHistory, completedManagementHistory, unknownToolHistory, created, syntheticHistory } from './agyRecoveredHistoryFixture';
+import { backgroundPreview, previewManagementHistory, completedManagementHistory, unknownToolHistory, created, syntheticHistory } from './agyRecoveredHistoryFixture';
 import { DirectoryGuard } from '../../src/security/DirectoryGuard';
 import { MessageHandler } from '../../src/client/MessageHandler';
 import { ThreadExecutorPool } from '../../src/thread/ThreadExecutorPool';
@@ -2596,6 +2596,35 @@ describe('AGY production fresh-session entry (synthetic native records)', () => 
       }
     });
 
+  it('bound cold timer accepts Duration completion through the hooks startup stage', async () => {
+    const { id, threadHome } = await savedManualChat();
+    await resume('establish binding on the previous host');
+    const previous = last();
+    await saveTranscript(previous, id);
+    native.confirmTranscript.mockResolvedValue(false);
+    await executor.destroy();
+    const offset = previous.rows.length;
+    const archive = completedManagementHistory(id, 'send_input').map(row => ({ ...row,
+      step_index: row.step_index + offset,
+      ...(row.content ? { content: row.content.replace(/task-1/g, `task-${offset + 1}`) } : {}),
+      ...(row.tool_calls ? { tool_calls: row.tool_calls.map((call: any) => ({ ...call, args: { ...call.args,
+        ...(call.args.TaskId ? { TaskId: `${id}/task-${offset + 1}` } : {}) } })) } : {}),
+    }));
+    archive[4].content = archive[4].content!.replace('Command exited with code 0.', 'Duration: 51s\nCommand exited with code -1.');
+    native.loadedRows = [...structuredClone(previous.rows), ...archive];
+    await fs.writeFile(transcriptPath(threadHome, id), native.loadedRows.map(row => JSON.stringify(row)).join('\n'));
+    executor = make(); // Simulated process restart; the timer is the first new input.
+    const dispatch = vi.fn();
+    await expect(executor.execute('new due occurrence', { hostScheduleSessionId: id,
+      beforeHostScheduleDispatch: dispatch, resolvePrompt: () => 'new due occurrence' })).resolves.toMatchObject({ success: true });
+    expect((executor as any).acp.options.recoverPinnedContext).toBe(true);
+    expect(native.clients).toHaveLength(2);
+    expect(last().session).toBe(id);
+    expect(last().prompts).toEqual(['new due occurrence']);
+    expect(last().tasks.size).toBe(0);
+    expect(dispatch).toHaveBeenCalledOnce();
+  });
+
   it.each(['authenticated', 'scheduled', 'replaced prefix'])('rechecks changed store metadata on %s input using the same bound database', async origin => {
     const { id, threadHome, db } = await savedManualChat();
     await resume('establish bound conversation');
@@ -3447,6 +3476,46 @@ describe('AGY production fresh-session entry (synthetic native records)', () => 
         await expect(executor.execute('new slot', options)).rejects.toThrow();
         expect(native.clients).toHaveLength(0);
       }
+    });
+
+  it.each(['valid', 'preview', 'malformed duration', 'missing binding', 'binding expired', 'active task'])(
+    'cold scheduled recovery verifies duration completion before ACP admission: %s', async scenario => {
+      const { id, threadHome } = await savedManualChat();
+      const history = completedManagementHistory(id, 'send_input');
+      history[4].content = history[4].content!.replace('Command exited with code 0.',
+        (scenario === 'preview' ? backgroundPreview : '') + 'Duration: 51s\nCommand exited with code -1.');
+      const schedule = syntheticHistory().slice(8, 10);
+      native.loadedRows = [...history, ...schedule].map((row, step_index) => ({ ...row, step_index }));
+      const file = transcriptPath(threadHome, id);
+      await fs.writeFile(file, native.loadedRows.map(row => JSON.stringify(row)).join('\n'));
+      if (scenario !== 'missing binding') await executor.prepareAgyHostSchedule(id, created.scheduleId);
+      // The pinned runtime must revalidate history even after binding preparation.
+      if (scenario === 'malformed duration') {
+        native.loadedRows[4].content = native.loadedRows[4].content!.replace('Duration: 51s', 'Duration: invalid');
+        await fs.writeFile(file, native.loadedRows.map(row => JSON.stringify(row)).join('\n'));
+      }
+      const dispatch = vi.fn(() => { if (scenario === 'binding expired') throw new Error('Synthetic binding expired'); });
+      const options = { hostScheduleSessionId: id, resolvePrompt: () => 'hold', beforeHostScheduleDispatch: dispatch };
+      let startupFailure: unknown;
+      const turn = executor.execute('hold', options); turn.catch(error => { startupFailure = error; });
+      if (['malformed duration', 'missing binding', 'binding expired'].includes(scenario)) {
+        await expect(turn).rejects.toThrow();
+        expect(native.clients.flatMap(client => client.prompts)).toEqual([]);
+        return;
+      }
+      await vi.waitFor(() => { if (startupFailure) throw startupFailure; expect(last()?.release).toBeDefined(); });
+      expect((executor as any).acp.options.recoverPinnedContext).toBe(true);
+      expect(last().session).toBe(id);
+      expect(last().prompts).toEqual(['hold']);
+      expect(last().tasks.size).toBe(0); // Archived commands do not gain live ownership.
+      expect(dispatch).toHaveBeenCalled();
+      if (scenario === 'active task') {
+        await expect(executor.execute('overlapping occurrence', options)).rejects.toThrow();
+        expect(last().prompts).toEqual(['hold']);
+      }
+      last().finish(); last().release({ stopReason: 'end_turn' });
+      await expect(turn).resolves.toMatchObject({ success: true });
+      executor.checkHostScheduleSession(id);
     });
 
   it('withholds a legacy cold timer without an authenticated matching record', async () => {

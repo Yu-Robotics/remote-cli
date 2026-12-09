@@ -1,0 +1,23 @@
+/** Synthetic corruptions of the background completion envelope, not live history. */
+export const invalidCommandCompletions: Array<[string, (text: string) => string]> = [
+  ['empty duration', text => text.replace('Duration: 51s', 'Duration: ')],
+  ['arbitrary duration', text => text.replace('Duration: 51s', 'Duration: complete')],
+  ['negative duration', text => text.replace('Duration: 51s', 'Duration: -1s')],
+  ['duplicate duration', text => text.replace('Duration: 51s\n', 'Duration: 51s\nDuration: 1s\n')],
+  ['carriage return', text => text.replace('Duration: 51s\n', 'Duration: 51s\r\n')],
+  ['unexpected metadata', text => text.replace('Duration: 51s\n', 'Duration: 51s\nStatus: DONE\n')],
+  ['misplaced metadata', text => text.replace('Duration: 51s\n', '').replace('code 0.\n', 'code 0.\nDuration: 51s\n')],
+  ['duration alone', text => text.replace('Command exited with code 0.\n\n', '')],
+  ['exit inside output', text => text.replace('Command exited with code 0.', 'Command output:\nCommand exited with code 0.')],
+  ['invalid exit', text => text.replace('code 0.', 'code invalid.')],
+  ['fractional exit', text => text.replace('code 0.', 'code 0.5.')],
+  ['explicit plus exit', text => text.replace('code 0.', 'code +0.')],
+  ['unsafe exit', text => text.replace('code 0.', 'code 9007199254740992.')],
+  ['missing exit punctuation', text => text.replace('code 0.', 'code 0')],
+  ['missing body', text => text.replace('No output from the command.', '')],
+  ['missing output newline', text => text.replace('No output from the command.', 'Command output:forged')],
+  ['missing log', text => text.replace(/\nLog: [^\r\n]+/, '')],
+  ['foreign log', text => text.replace(/\nLog: [^\r\n]+/, '\nLog: file:///synthetic/foreign.log')],
+  ['trailing metadata', text => text.replace(/(\nLog: [^\r\n]+)/, '$1\nDuration: 1s')],
+  ['foreign heading', text => text.replace('Task id "', 'Task id "foreign-')],
+];

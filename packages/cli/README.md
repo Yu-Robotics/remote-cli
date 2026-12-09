@@ -265,6 +265,14 @@ Backend availability uses colored status badges: blue for the coordinator, green
 From CLI 1.6.310, use `/schedule show <id>` or
 `remote_cli_schedule_get({scheduleId})` for the exact stored task prompt and its
 UTF-8 byte count. List and scheduled-result cards keep their short previews.
+From CLI 1.6.326, archived and live owned background-command completions also
+accept optional native `Duration` metadata before the exit status, including the
+exact truncation preview and negative exit codes used by newer AGY versions.
+Eligible bound timers can cold-recover this history after restart without a
+preliminary human message. Duration alone never proves completion or grants
+scheduling authority; task identity, log, ownership and terminal checks still
+apply. A nonzero exit is not command success. This requires the updated CLI.
+
 From CLI 1.6.313, archived AGY background-command completion notices accept the
 native truncation-preview banner while retaining exact sender and final task-log
 checks. Referenced preview files are never opened. Recovery still requires a

@@ -13,6 +13,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 - Corrected deployment, protocol, security, backend-switching, and release instructions; marked superseded plans and test reports as historical.
 
+## [1.6.326] - 2026-12-09
+
+### Fixed
+- Recognize optional native Duration metadata in AGY background command completion notices, including exact truncation previews and negative exit codes, during archived-history recovery and live owned-command settlement.
+- Preserve task, sender, log, terminal and scheduling ownership checks; malformed or duplicate metadata still fails closed. Nonzero exits prove termination without becoming successful command results. This CLI fix allows eligible bound timers to cold-recover compatible saved history after restart without a preliminary human turn.
+
 ## [1.6.325] - 2026-12-08
 
 ### Changed

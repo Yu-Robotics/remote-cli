@@ -1,3 +1,4 @@
+import { invalidCommandCompletions } from './agyCommandCompletionFixture';
 import { fullPrompt, fullPromptRecord } from '../scheduling/fullPromptFixture';
 import { describe, expect, it } from 'vitest';
 import { agyHistoryDigest, isAgyVerifiedHistory, nativeEfficiencyReminder, restoreAgyVerifiedHistory,
@@ -245,9 +246,11 @@ describe('archived background completion previews', () => {
 
   it.each(['sender', 'missing sender', 'heading', 'log', 'missing log', 'missing tracked log', 'exit', 'running',
     'timestamp', 'prefix text', 'prefix punctuation', 'prefix dates', 'prefix URL', 'foreign source', 'foreign type',
-    'output marker', 'still running', 'unknown command'])( 'rejects a preview with invalid %s evidence', scenario => {
+    'output marker', 'still running', 'unknown command'].flatMap(scenario => [false, true].map(duration => ({ scenario, duration }))))(
+    'rejects a preview with invalid $scenario evidence (duration=$duration)', ({ scenario, duration }) => {
     const rows = previewManagementHistory('synthetic');
     const wake = rows[4];
+    if (duration) wake.content = wake.content!.replace('Command exited', 'Duration: 51s\nCommand exited');
     if (scenario === 'sender') wake.content = wake.content!.replace('sender=synthetic', 'sender=foreign');
     if (scenario === 'missing sender') wake.content = wake.content!.replace('sender=synthetic/task-1 ', '');
     if (scenario === 'heading') wake.content = wake.content!.replace('Task id "synthetic', 'Task id "foreign');
@@ -271,4 +274,28 @@ describe('archived background completion previews', () => {
     if (scenario === 'unknown command') rows[1].content = rows[1].content!.replace('task id: synthetic/task-1', 'task id: foreign/task-1');
     expect(() => verifyAgyContextHistory(rows, undefined, 'synthetic')).toThrow('unverified work');
   });
+});
+
+
+describe('background completion duration metadata', () => {
+  it.each(['old', 'duration'].flatMap(format => ['output', 'empty', 'preview'].flatMap(body =>
+    [0, 7, -1].map(exitCode => ({ format, body, exitCode })))))('verifies typed archived $format $body exit $exitCode', ({ format, body, exitCode }) => {
+    const rows = completedManagementHistory('synthetic', 'send_input');
+    const prefix = (body === 'preview' ? backgroundPreview : '') + (format === 'duration' ? 'Duration: 51s\n' : '');
+    rows[4].content = rows[4].content!.replace('Command exited with code 0.', prefix + `Command exited with code ${exitCode}.`);
+    if (body !== 'empty') rows[4].content = rows[4].content!.replace('No output from the command.', 'Command output:\nSynthetic output');
+    const typed = parseTranscript(rows.map(row => JSON.stringify(row)).join('\n'));
+    expect(() => verifyAgyContextHistory(typed, undefined, 'synthetic')).not.toThrow();
+    expect(() => verifyAgyContextHistory(typed, created.scheduleId, 'synthetic')).toThrow('unverified work');
+    expect(() => verifyAgyTerminalHistory(typed, 0, true)).toThrow('unverified work');
+    (typed[2].tool_calls![0] as any).args = JSON.stringify((typed[2].tool_calls![0] as any).args);
+    expect(() => verifyAgyContextHistory(typed, undefined, 'synthetic')).toThrow('unverified work');
+  });
+});
+
+
+it.each(invalidCommandCompletions)('keeps archived duration completion closed for %s', (_label, change) => {
+  const rows = completedManagementHistory('synthetic', 'send_input');
+  rows[4].content = change(rows[4].content!.replace('Command exited', 'Duration: 51s\nCommand exited'));
+  expect(() => verifyAgyContextHistory(rows, undefined, 'synthetic')).toThrow('unverified work');
 });
