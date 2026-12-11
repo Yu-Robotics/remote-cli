@@ -36,6 +36,8 @@ describe('code-enforced delegated artifact closeout', { timeout: 30_000 }, () =>
   let callCounter: number;
   let taskId: string;
   let failWorkerExit: boolean;
+  let workerExitRejected: boolean;
+  let activeRequest: Promise<void> | undefined;
 
   const message = (id: string, content: string) => ({ type: 'command' as const, messageId: id, content, openId: 'fixture-owner', timestamp: Date.now() });
   const frames = (id: string) => socket.send.mock.calls.map(([value]: any[]) => value)
@@ -60,7 +62,7 @@ describe('code-enforced delegated artifact closeout', { timeout: 30_000 }, () =>
     const view = await call('remote_cli_integrate', { taskId: id, action: 'inspect' });
     return call('remote_cli_integrate', { taskId: id, action: 'retain', expectedRevision: view.revision });
   };
-  const run = () => handler.handleMessage(message('parent', 'Original task'));
+  const run = () => activeRequest = handler.handleMessage(message('parent', 'Original task'));
   const holdWait = (after = 1) => {
     let entered!: (delay: number) => void;
     const waiting = new Promise<number>(resolve => { entered = resolve; });
@@ -87,6 +89,7 @@ describe('code-enforced delegated artifact closeout', { timeout: 30_000 }, () =>
     threads = await ThreadManager.initialize(fixture.directory);
     await threads.updateThread(threads.getDefaultThread().id, { workingDirectory: fixture.root });
     connection = undefined; callCounter = 0; workerExecutions = 0; taskId = ''; failWorkerExit = false;
+    workerExitRejected = false; activeRequest = undefined;
     workerWork = async cwd => {
       await fs.writeFile(path.join(cwd, 'source.txt'), 'worker change\n');
       return { success: true, output: 'Fixture worker result' };
@@ -104,7 +107,10 @@ describe('code-enforced delegated artifact closeout', { timeout: 30_000 }, () =>
     (handler as any).delegation = new DelegationManager(guard, (_guard, _config, cwd) => ({
       execute: vi.fn(async () => { workerExecutions++; return workerWork(cwd); }),
       abort: vi.fn(async () => true), destroy: vi.fn(async () => undefined), waitForExit: vi.fn(async () => {
-        if (failWorkerExit) throw new Error('Synthetic unconfirmed worker exit');
+        if (failWorkerExit) {
+          workerExitRejected = true;
+          throw new Error('Synthetic unconfirmed worker exit');
+        }
       }), waitForManagedProcessGroupExit: vi.fn(async () => undefined),
       resetContext: vi.fn(), setWorkingDirectory: vi.fn(), getCurrentWorkingDirectory: () => cwd,
     }), new BackendRegistry(async () => 'fixture 1.0'), undefined, undefined, undefined, undefined,
@@ -112,27 +118,89 @@ describe('code-enforced delegated artifact closeout', { timeout: 30_000 }, () =>
     main.execute.mockImplementationOnce(async () => { await delegate(); return { success: true }; });
   });
   afterEach(async () => {
-    if (failWorkerExit) await expect(handler.destroy()).rejects.toThrow('storage ownership was retained');
-    else await handler?.destroy();
-    vi.restoreAllMocks(); vi.unstubAllEnvs();
-    await fs.rm(fixture.directory, { recursive: true, force: true });
+    try {
+      // Enabling the mock is not evidence that a worker reached exit checking.
+      // A test deadline can cancel preparation before any executor was created.
+      const shutdown = handler?.destroy();
+      if (workerExitRejected) await expect(shutdown).rejects.toThrow('storage ownership was retained');
+      else await shutdown;
+    } finally {
+      // Vitest timeouts do not cancel the test body's promise. Join the request
+      // before restoring its mocks or deleting its isolated filesystem.
+      try { await activeRequest; }
+      finally {
+        vi.restoreAllMocks(); vi.unstubAllEnvs();
+        await fs.rm(fixture.directory, { recursive: true, force: true });
+      }
+    }
   });
 
-  it.each([false, true])('stops closeout after unconfirmed worker exit without losing artifacts (mixed=%s)', async mixed => {
+  for (const { mixed, prepareDelayMs, terminalSaveDelayMs } of [
+    { mixed: false, prepareDelayMs: 0, terminalSaveDelayMs: 0 },
+    { mixed: true, prepareDelayMs: 0, terminalSaveDelayMs: 0 },
+    // Exceed the old test deadline while keeping real Git and ownership checks.
+    { mixed: false, prepareDelayMs: 31_000, terminalSaveDelayMs: 0 },
+    { mixed: false, prepareDelayMs: 0, terminalSaveDelayMs: 400 },
+    { mixed: true, prepareDelayMs: 0, terminalSaveDelayMs: 400 },
+  ]) it(`stops closeout after unconfirmed worker exit without losing artifacts (mixed=${mixed}, prepare delay=${prepareDelayMs}ms, terminal save delay=${terminalSaveDelayMs}ms)`, async () => {
+    const startedAt = performance.now();
+    const phase = async <T>(name: string, operation: () => Promise<T>): Promise<T> => {
+      const started = performance.now();
+      const log = (event: 'start' | 'complete' | 'failed') => console.info('[Unconfirmed exit phase]', JSON.stringify({
+        mixed, prepareDelayMs, terminalSaveDelayMs, phase: name, event, elapsedMs: Math.round(performance.now() - startedAt),
+        durationMs: Math.round(performance.now() - started),
+      }));
+      log('start');
+      try { const result = await operation(); log('complete'); return result; }
+      catch (error) { log('failed'); throw error; }
+    };
+    const manager = (handler as any).delegation as DelegationManager;
+    const workspaces = manager.workspaceManager;
+    const write = manager.store.write.bind(manager.store);
+    if (terminalSaveDelayMs) vi.spyOn(manager.store, 'write').mockImplementation(async record => {
+      if (record.finishedAt !== undefined) await new Promise(resolve => setTimeout(resolve, terminalSaveDelayMs));
+      return write(record);
+    });
+    const prepare = workspaces.prepare.bind(workspaces);
+    vi.spyOn(workspaces, 'prepare').mockImplementation((...args) => phase('prepare', async () => {
+      if (prepareDelayMs) await new Promise(resolve => setTimeout(resolve, prepareDelayMs));
+      return prepare(...args);
+    }));
+    let pendingResults = 0;
+    const completedDelegate = async (state: 'succeeded' | 'interrupted') => {
+      const id = await phase('admission', () => delegate(false));
+      // Admission and result long-polls may return queued/running. Neither is a
+      // terminal receipt. Poll the same task, without dispatching another worker.
+      await phase('terminal-result', async () => {
+        await vi.waitFor(async () => {
+          const result = await call('remote_cli_result', { taskId: id, waitSeconds: 0 });
+          if (result.state === 'queued' || result.state === 'running') pendingResults++;
+          expect(result.state).toBe(state);
+        }, { timeout: 30_000 + prepareDelayMs, interval: 250 });
+      });
+      return id;
+    };
     const wait = vi.spyOn(closeout, 'waitForArtifactCloseout').mockRejectedValue(new Error('Unexpected closeout retry'));
     let pendingId = '';
     let heldId = '';
     let workerRoot = '';
     const work = workerWork;
-    workerWork = async cwd => { workerRoot = cwd; return work(cwd); };
+    workerWork = async cwd => phase('worker', async () => { workerRoot = cwd; return work(cwd); });
     main.execute.mockReset().mockImplementationOnce(async () => {
-      if (mixed) pendingId = await delegate();
+      if (mixed) pendingId = await completedDelegate('succeeded');
       failWorkerExit = true;
-      heldId = await delegate();
-      await expect(call('remote_cli_integrate', { taskId: heldId, action: 'inspect' })).rejects.toThrow('Delivery workspace is busy');
+      heldId = await completedDelegate('interrupted');
+      // Terminal output becomes visible before the final metadata write settles.
+      // Keep the exact ownership assertion, allowing that bounded write to finish.
+      await vi.waitFor(async () => {
+        await expect(call('remote_cli_integrate', { taskId: heldId, action: 'inspect' })).rejects.toThrow('Delivery workspace is busy');
+      }, { timeout: 5_000, interval: 50 });
       return { success: true, output: 'The worker could not be cleaned up.' };
     });
-    await run();
+    await phase('request', run);
+    if (prepareDelayMs) expect(pendingResults).toBeGreaterThan(0);
+    expect(workerExitRejected).toBe(true);
+    expect(workerExecutions).toBe(mixed ? 2 : 1);
     expect(main.execute).toHaveBeenCalledOnce();
     expect(wait).not.toHaveBeenCalled();
     expect(response()).toMatchObject({ success: false, error: expect.stringContaining('Automatic closeout retries have stopped') });
@@ -146,6 +214,37 @@ describe('code-enforced delegated artifact closeout', { timeout: 30_000 }, () =>
       expect(response().error).toContain(pendingId);
       expect(await artifact(pendingId)).toMatchObject({ disposition: 'pending' });
     }
+  // Each task can spend 20 seconds in admission before a 30-second terminal
+  // wait. Reserve a bounded 60-second lifecycle per task, including assertions,
+  // plus the artificial delay only for the slow-preparation regression.
+  }, (mixed ? 2 : 1) * 60_000 + prepareDelayMs);
+
+  it('joins cancelled preparation before teardown without claiming an unconfirmed worker exit', async () => {
+    const workspaces = ((handler as any).delegation as DelegationManager).workspaceManager;
+    const prepare = workspaces.prepare.bind(workspaces);
+    let entered!: () => void;
+    let release!: () => void;
+    const preparing = new Promise<void>(resolve => { entered = resolve; });
+    const held = new Promise<void>(resolve => { release = resolve; });
+    vi.spyOn(workspaces, 'prepare').mockImplementation(async (...args) => {
+      entered();
+      await held;
+      return prepare(...args);
+    });
+    failWorkerExit = true;
+    const active = run();
+    try {
+      await enterWait(preparing, active);
+      // Start shutdown while no executor exists, then let its owned Git work
+      // settle. Merely arming the exit-denial mock must not require quarantine.
+      const shutdown = handler.destroy();
+      release();
+      await expect(shutdown).resolves.toBeUndefined();
+      await active;
+      expect(workerExecutions).toBe(0);
+      expect(workerExitRejected).toBe(false);
+      expect(await fs.readFile(path.join(fixture.root, 'source.txt'), 'utf8')).toBe('first\nsecond\nthird\n');
+    } finally { release(); }
   });
 
   const dispose = async (id: string, action: 'apply' | 'retain') => {
