@@ -982,7 +982,10 @@ describe('MessageHandler schedule management and delivery', () => {
     } finally { await executor.destroy(); }
   });
 
-  it.each(['DONE', 'ERROR'])('delivers one pinned AGY occurrence after a foreground %s and command exit', async status => {
+  it.each([
+    { status: 'DONE', delayedPersistence: false }, { status: 'ERROR', delayedPersistence: false },
+    { status: 'DONE', delayedPersistence: true },
+  ])('delivers one pinned AGY occurrence after a foreground $status and command exit (delayed persistence=$delayedPersistence)', async ({ status, delayedPersistence }) => {
     f.setBackend('agy');
     vi.spyOn(hooks, 'installAgyScheduleHooks').mockImplementation(syntheticAgyHooks.installAgyScheduleHooks);
     vi.spyOn(hooks, 'AgyHookRelay').mockImplementation((home, accept) =>
@@ -1073,8 +1076,32 @@ describe('MessageHandler schedule management and delivery', () => {
       const catalog = async () => JSON.parse(await readFile(file, 'utf8'));
       expect(await catalog()).toMatchObject({ records: [{ id: job.id, state: 'completed' }],
         pending: [{ id, scheduleId: job.id, output: 'Scheduled answer' }] });
-      for (const acknowledge of f.acknowledgements) acknowledge(id);
-      await vi.waitFor(async () => expect((await catalog()).pending).toEqual([]));
+      // The WebSocket callback resolves transport acceptance, not the subsequent
+      // serialized catalog fsync/rename. Observe the original delivery operation.
+      const deliverySettled = service['deliveryTail'];
+      for (const acknowledge of f.acknowledgements) acknowledge('unrelated-delivery');
+      await service.list(job);
+      expect((await catalog()).pending).toMatchObject([{ id, scheduleId: job.id }]);
+      let release = () => {};
+      let entered!: () => void;
+      const writing = new Promise<void>(resolve => { entered = resolve; });
+      const gate = new Promise<void>(resolve => { release = resolve; });
+      const persistCatalog = service['persistCatalog'].bind(service);
+      const delayedWrite = delayedPersistence ? vi.spyOn(service as any, 'persistCatalog').mockImplementation(async (host: boolean) => {
+        if (host) { entered(); await gate; }
+        return persistCatalog(host);
+      }) : undefined;
+      try {
+        for (const acknowledge of f.acknowledgements) acknowledge(id);
+        if (delayedPersistence) {
+          await Promise.race([writing, deliverySettled.then(() => { throw new Error('Delivery settled before catalog persistence'); })]);
+          // Reproduce the old one-second assertion while catalog persistence is
+          // held. No receipt, ownership check or filesystem write is bypassed.
+          await expect(vi.waitFor(async () => expect((await catalog()).pending).toEqual([]))).rejects.toThrow();
+          expect((await catalog()).pending).toMatchObject([{ id, scheduleId: job.id }]);
+        }
+      } finally { release(); await deliverySettled; delayedWrite?.mockRestore(); }
+      expect((await catalog()).pending).toEqual([]);
       await service['wakeHosts'](); await service.retryDeliveries();
       expect(prompts).toEqual(['Initialize', 'Ordinary foreground', scheduled]);
       expect(execute).toHaveBeenLastCalledWith(scheduled, expect.objectContaining({ hostScheduleSessionId: job.sessionId }));

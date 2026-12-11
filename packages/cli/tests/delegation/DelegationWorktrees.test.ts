@@ -50,14 +50,16 @@ describe('Git-aware delegated scheduling and lane reuse', { timeout: 30_000 }, (
   let consumedSteps: Set<NativeStep>;
   let scopeTasks: WeakMap<Scope, Set<string>>;
   let terminalProgress: Set<string>;
+  let captureBoundaries: Map<Promise<unknown>, Promise<void>>;
   // Two same-source collections can enter the repository in the opposite order
   // to collect() invocation. Only this paired fixture budgets both serial turns.
   const pairedCaptureBudgetMs = 2 * 30_000;
   type CapturePhase = 'collection-entry' | 'lane-admitted' | 'repository-requested' | 'repository-admitted'
     | 'capture-complete' | 'finalization-entry' | 'verification-entry' | 'verification-complete'
     | 'collection-complete' | 'collection-failed';
-  const observePooledCaptures = (workspace: DelegatedWorkspaceManager) => {
-    const context = new AsyncLocalStorage<{ ordinal: number; startedAt: number }>();
+  const observePooledCaptures = (workspace: DelegatedWorkspaceManager, splitFinalization = false,
+    onPhase?: (phase: CapturePhase) => void) => {
+    const context = new AsyncLocalStorage<{ ordinal: number; startedAt: number; captured: () => void }>();
     const events: { ordinal: number; phase: CapturePhase; elapsedMs: number }[] = [];
     let ordinal = 0;
     const emit = (phase: CapturePhase) => {
@@ -65,17 +67,25 @@ describe('Git-aware delegated scheduling and lane reuse', { timeout: 30_000 }, (
       if (!current) return;
       const event = { ordinal: current.ordinal, phase, elapsedMs: Math.round(performance.now() - current.startedAt) };
       events.push(event);
+      onPhase?.(phase);
       // Fixed phase names and local ordinals only; never log task IDs, paths or errors.
       console.info('[Pooled capture fixture]', JSON.stringify(event));
     };
     const collect = workspace.collect.bind(workspace);
-    vi.spyOn(workspace, 'collect').mockImplementation((...args) => context.run(
-      { ordinal: ++ordinal, startedAt: performance.now() }, () => {
+    vi.spyOn(workspace, 'collect').mockImplementation((...args) => {
+      let captured!: () => void;
+      const boundary = new Promise<void>(resolve => { captured = resolve; });
+      return context.run({ ordinal: ++ordinal, startedAt: performance.now(), captured }, () => {
         emit('collection-entry');
         const original = collect(...args);
-        void original.then(() => emit('collection-complete'), () => emit('collection-failed'));
+        if (splitFinalization) captureBoundaries.set(original, boundary);
+        // Failure before finalization also settles the boundary; the manager
+        // still classifies the original failure and owns the original operation.
+        void original.then(() => { captured(); emit('collection-complete'); },
+          () => { captured(); emit('collection-failed'); });
         return original;
-      }));
+      });
+    });
     // Observe private boundaries without bypassing either the in-process queue
     // or durable ownership. The callback runs only after the real repository lock.
     const internals = workspace as any;
@@ -95,7 +105,7 @@ describe('Git-aware delegated scheduling and lane reuse', { timeout: 30_000 }, (
     });
     const finalize = internals.finishCollection.bind(workspace);
     vi.spyOn(internals, 'finishCollection').mockImplementation((...args) => {
-      emit('finalization-entry'); return finalize(...args);
+      emit('finalization-entry'); context.getStore()?.captured(); return finalize(...args);
     });
     const verify = internals.verifyCheckout.bind(workspace);
     vi.spyOn(internals, 'verifyCheckout').mockImplementation(async (...args) => {
@@ -132,6 +142,7 @@ describe('Git-aware delegated scheduling and lane reuse', { timeout: 30_000 }, (
     workers = [];
     pendingCalls = new Set();
     nativeSteps = []; consumedSteps = new Set(); scopeTasks = new WeakMap(); terminalProgress = new Set();
+    captureBoundaries = new Map();
     phaseListeners = new Set(); terminalRecords = new Map(); observedStores = new WeakSet(); draining = false; phaseAdmissionClosed = false;
     factory = vi.fn((guard: DirectoryGuard, _config, cwd: string) => {
       expect(guard.resolveWorkingDirectory(cwd)).toBe(cwd);
@@ -413,6 +424,12 @@ describe('Git-aware delegated scheduling and lane reuse', { timeout: 30_000 }, (
       }));
       if ('value' in next) return next.value!;
       consumedSteps.add(next.step);
+      const captured = captureBoundaries.get(next.step.operation);
+      if (captured) {
+        await gitPhase(labels.capture, () => captured);
+        await gitPhase(`finalize artifact ${name}`, async () => { await Promise.allSettled([next.step.operation]); });
+        continue;
+      }
       await gitPhase(labels[next.step.kind], async () => {
         // The manager classifies native failures. Keep the original promise and
         // assert the resulting task state rather than converting rejection to success.
@@ -458,6 +475,63 @@ describe('Git-aware delegated scheduling and lane reuse', { timeout: 30_000 }, (
     } finally {
       vi.useRealTimers(); release(); await Promise.allSettled([running, operation]);
     }
+  }, phaseBudget(2));
+
+  it.each([false, true])('bounds capture and finalization separately under controlled latency (split=%s)', async split => {
+    const scope = manager.begin(parent);
+    const task = await startExecuting(scope, 'phased-capture');
+    observePooledCaptures(manager.workspaceManager, split, phase => {
+      // Advance only at completed native boundaries: no Git child is in flight.
+      // Real capture and byte verification still run, with 20 seconds charged
+      // to each stage. Their sum exceeds the old single 30-second deadline.
+      if (phase === 'capture-complete' || phase === 'verification-complete') vi.advanceTimersByTime(20_000);
+    });
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
+    const collecting = collectAll(scope, 'controlled capture');
+    const outcome = collecting.catch(error => error);
+    try {
+      workers[0].finish({ success: true });
+      const completed = await outcome;
+      if (split) {
+        expect(completed).toEqual(expect.arrayContaining([expect.objectContaining({ taskId: task.taskId, state: 'succeeded' })]));
+        expect(phaseAdmissionClosed).toBe(false);
+      } else {
+        expect(completed).toMatchObject({ message: 'Git lifecycle phase exceeded 30 seconds: capture artifact controlled capture' });
+        expect(phaseAdmissionClosed).toBe(true);
+      }
+    } finally {
+      vi.useRealTimers();
+      // Even the expected old timeout must retain the real task until durable
+      // collection and reclamation finish. Never infer this from terminal text.
+      const completed = await scope.collectPendingResults();
+      expect(completed).toEqual(expect.arrayContaining([expect.objectContaining({ taskId: task.taskId, state: 'succeeded' })]));
+      await Promise.allSettled([collecting, ...pendingCalls]);
+    }
+  }, phaseBudget(4));
+
+  it.each(['capture', 'finalization'])('keeps a stalled split %s bounded and drains its original operation', async phase => {
+    let release!: () => void, captured!: () => void;
+    const operation = trackCall(new Promise<void>(resolve => { release = resolve; }));
+    const boundary = new Promise<void>(resolve => { captured = resolve; });
+    captureBoundaries.set(operation, boundary);
+    nativeSteps.push({ taskId: 'synthetic-task', kind: 'capture', operation });
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const waiting = settleNativeSteps(new Set(['synthetic-task']), () => undefined, 'split fixture');
+    const outcome = waiting.catch(error => error);
+    try {
+      if (phase === 'finalization') captured();
+      await vi.advanceTimersByTimeAsync(30_001);
+      expect((await outcome).message).toBe(`Git lifecycle phase exceeded 30 seconds: ${phase === 'capture' ? 'capture' : 'finalize'} artifact split fixture`);
+      expect(pendingCalls.has(operation)).toBe(true);
+      const following = vi.fn(async () => undefined);
+      await expect(gitPhase('after split timeout', following)).rejects.toThrow('Fixture is draining');
+      expect(following).not.toHaveBeenCalled();
+      expect(await fs.stat(fixture.directory)).toBeDefined();
+    } finally {
+      vi.useRealTimers(); captured(); release();
+      await Promise.allSettled([waiting, operation, ...pendingCalls]);
+    }
+    expect(pendingCalls.size).toBe(0);
   }, phaseBudget(2));
 
   it.each(['capture', 'reclaim'] as const)('retains a timed-out native %s until its original operation settles', async kind => {
@@ -1503,6 +1577,9 @@ describe('Git-aware delegated scheduling and lane reuse', { timeout: 30_000 }, (
   }, phaseBudget(16));
 
   it('returns an untouched reused lane to ready when baseline capture fails', async () => {
+    // Collection captures immutable Git output, then independently verifies all
+    // checkout bytes and persists final metadata. Each retains a 30-second bound.
+    const captureEvents = observePooledCaptures(manager.workspaceManager, true);
     const scope = manager.begin(parent);
     const first = await startExecuting(scope, 'first');
     expect(first.state).toBe('running');
@@ -1511,7 +1588,7 @@ describe('Git-aware delegated scheduling and lane reuse', { timeout: 30_000 }, (
     await fs.mkdir(path.dirname(pointer), { recursive: true });
     await fs.writeFile(pointer, 'retained context');
     workers[0].finish({ success: true });
-    await collectAll(scope);
+    await collectAll(scope, 'initial baseline lane');
     const lane = (await gitPhase('lanesForThread fixture state', () => manager.laneStore.lanesForThread(parent.thread.id)))[0];
     const savedPath = path.join(fixture.directory, '.remote-cli', 'delegation-workspaces', 'lanes', `${lane.id}.json`);
     const saved = await fs.readFile(savedPath, 'utf8');
@@ -1529,8 +1606,15 @@ describe('Git-aware delegated scheduling and lane reuse', { timeout: 30_000 }, (
     expect(next.state).toBe('running');
     expect(factory.mock.calls[1][3]).toBe(executorId);
     workers[1].finish({ success: true });
-    expect(await collectAll(scope))
+    expect(await collectAll(scope, 'retried baseline lane'))
       .toEqual(expect.arrayContaining([expect.objectContaining({ taskId: next.taskId, state: 'succeeded' })]));
+    for (const ordinal of [1, 2]) {
+      expect(captureEvents.filter(event => event.ordinal === ordinal).map(event => event.phase)).toEqual([
+        'collection-entry', 'lane-admitted', 'repository-requested', 'repository-admitted',
+        'capture-complete', 'finalization-entry', 'verification-entry', 'verification-complete', 'collection-complete',
+      ]);
+    }
+    expect(captureEvents).toHaveLength(18);
   }, phaseBudget(18));
 
   it('retains a prepared lane on executor setup failure without blaming checkout preparation', async () => {
