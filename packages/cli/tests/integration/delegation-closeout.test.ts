@@ -16,6 +16,7 @@ import type { ExecuteOptions, ExecuteResult } from '../../src/executor/IExecutor
 import { gitText, runGit } from '../../src/delegation/GitCheckpoint';
 import { gitFixture } from '../delegation/gitFixture';
 import * as closeout from '../../src/delegation/ArtifactCloseoutContinuation';
+import { CloseoutPhases } from './closeoutPhases';
 
 vi.mock('../../src/delegation/OwnershipRuntime', async importOriginal => {
   const actual = await importOriginal<typeof import('../../src/delegation/OwnershipRuntime')>();
@@ -255,43 +256,146 @@ describe('code-enforced delegated artifact closeout', { timeout: 30_000 }, () =>
     taskId: string; closeoutAttempt: number; maxCloseoutAttempts: number;
   }>;
 
-  // Three real Git captures and dispositions need a per-stage budget on native Windows runners.
-  it.each(['apply', 'retain'] as const)('finishes three sequential stages with real %s and an unread final result', async action => {
+  // One assignment includes admission/preparation, capture, finalization,
+  // metadata settlement, inspection, disposition and reclaim. The outer limit
+  // is only a failsafe; individual native phases and gaps are bounded below.
+  const multiStageBudget = (tasks: number) => tasks * 8 * 30_000 + 5_000;
+  const watchStages = (terminalSaveDelayMs = 0) => {
+    const phases = new CloseoutPhases(30_000, event => console.info('[Closeout fixture phase]', JSON.stringify(event)));
+    const manager = (handler as any).delegation as DelegationManager;
+    const workspace = manager.workspaceManager;
+    const prepare = workspace.prepare.bind(workspace);
+    vi.spyOn(workspace, 'prepare').mockImplementation((...args) => phases.observe('prepare', () => prepare(...args)));
+    const reclaim = workspace.reclaim.bind(workspace);
+    vi.spyOn(workspace, 'reclaim').mockImplementation((...args) => phases.observe('reclaim', () => reclaim(...args)));
+    const integrate = workspace.integrate.bind(workspace);
+    // Integration includes its own reclamation; give each of those two serial
+    // operations a phase budget, while reclaim retains its separate deadline.
+    vi.spyOn(workspace, 'integrate').mockImplementation((...args) => phases.observe(
+      args[2] === 'inspect' ? 'inspect' : 'disposition', () => integrate(...args), args[2] === 'inspect' ? 1 : 2));
+    const internals = workspace as any;
+    const finishCollection = internals.finishCollection.bind(workspace);
+    const captureEnds = new Map<string, () => void>();
+    vi.spyOn(internals, 'finishCollection').mockImplementation((...args: any[]) => {
+      captureEnds.get(args[0].taskId)?.();
+      return phases.observe('capture-finalization', () => finishCollection(...args));
+    });
+    const collect = workspace.collect.bind(workspace);
+    vi.spyOn(workspace, 'collect').mockImplementation((...args) => {
+      const end = phases.start('capture');
+      captureEnds.set(args[0].taskId, end);
+      // Keep the real promise attached to the manager, even after a watchdog
+      // failure. Never inject a synthetic timeout into product cleanup.
+      return collect(...args).then(value => {
+        end(); captureEnds.delete(args[0].taskId); return value;
+      }, error => {
+        end(true); captureEnds.delete(args[0].taskId); throw error;
+      });
+    });
+    const write = manager.store.write.bind(manager.store);
+    vi.spyOn(manager.store, 'write').mockImplementation(record => record.finishedAt === undefined ? write(record)
+      : phases.observe('terminal-metadata', async () => {
+        if (terminalSaveDelayMs) await new Promise(resolve => setTimeout(resolve, terminalSaveDelayMs));
+        return write(record);
+      }));
+    const prune = manager.store.prune.bind(manager.store);
+    vi.spyOn(manager.store, 'prune').mockImplementation(() => phases.observe('metadata-prune', prune));
+    const begin = manager.begin.bind(manager);
+    vi.spyOn(manager, 'begin').mockImplementation(parent => {
+      const scope = begin(parent);
+      const pending = scope.collectPendingResults.bind(scope);
+      scope.collectPendingResults = () => phases.observe('collect-unread-results', pending, 5);
+      const check = scope.checkArtifactCloseout.bind(scope);
+      scope.checkArtifactCloseout = async () => {
+        // This real boundary joins task.done, including save/prune and settle.
+        // Observing a terminal result alone does not grant durable completion.
+        return phases.observe('durable-closeout', check, 8);
+      };
+      return scope;
+    });
+    const completedDelegate = async (readResult = true) => {
+      phases.assertOpen();
+      const id = await phases.observe('assignment', () => delegate(false));
+      if (readResult) {
+        // A single 25-second long poll can return queued/running. Only consume
+        // the first two results; the last must reach the real continuation.
+        const end = phases.start('terminal-result', 5);
+        try {
+          let polls = 0;
+          for (;;) {
+            phases.assertOpen();
+            const result = await call('remote_cli_result', { taskId: id, waitSeconds: 0 });
+            if (result.state !== 'queued' && result.state !== 'running') {
+              expect(result.state).toBe('succeeded');
+              break;
+            }
+            // Bound request count below the real 500-call limit even if all
+            // three read results use their full five-phase time allowance.
+            await new Promise(resolve => setTimeout(resolve, ++polls <= 8 ? 250 : 1_000));
+          }
+        } catch (error) { end(true); throw error; }
+        finally { end(); }
+      }
+      return id;
+    };
+    return { phases, completedDelegate };
+  };
+
+  const runThreeStageCloseout = async (action: 'apply' | 'retain', terminalSaveDelayMs = 0) => {
+    const { phases, completedDelegate } = watchStages(terminalSaveDelayMs);
     const ids: string[] = [];
     workerWork = async cwd => {
       await fs.writeFile(path.join(cwd, `stage-${workerExecutions}.txt`), `stage ${workerExecutions}\n`);
       return { success: true, output: `Stage ${workerExecutions} completed` };
     };
     main.execute.mockReset().mockImplementation(async (prompt: string) => {
+      phases.assertOpen();
       if (ids.length) {
         expect(offers(prompt)).toEqual([expect.objectContaining({ taskId: ids.at(-1), closeoutAttempt: 1, maxCloseoutAttempts: 2 })]);
         expect(prompt).not.toContain('round 3 of 2');
         if (ids.length === 3) expect(prompt).toContain('Stage 3 completed');
         await dispose(ids.at(-1)!, action);
       }
-      if (ids.length < 3) ids.push(await delegate(ids.length !== 2));
+      if (ids.length < 3) ids.push(await completedDelegate(ids.length !== 2));
       return { success: true };
     });
-    await run();
+    try { await phases.wait(run()); } finally { phases.close(); }
     expect(main.execute).toHaveBeenCalledTimes(4);
+    expect(workerExecutions).toBe(3);
     expect(response()).toMatchObject({ success: true });
     for (let i = 0; i < ids.length; i++) {
       expect(await artifact(ids[i])).toMatchObject({ disposition: action === 'apply' ? 'applied' : 'retained' });
       if (action === 'apply') expect(await fs.readFile(path.join(fixture.root, `stage-${i + 1}.txt`), 'utf8')).toBe(`stage ${i + 1}\n`);
+      else await expect(fs.stat(path.join(fixture.root, `stage-${i + 1}.txt`))).rejects.toMatchObject({ code: 'ENOENT' });
     }
     expect(main.execute.mock.calls.filter(([prompt]: [string]) => prompt.includes('Stage 3 completed'))).toHaveLength(1);
     expect(JSON.stringify(frames('parent'))).not.toContain('The coordinator could not finish its reply');
-  }, 3 * 30_000);
+    const completed = phases.events.filter(event => event.event === 'complete');
+    for (const phase of ['assignment', 'capture', 'capture-finalization', 'terminal-metadata', 'disposition']) {
+      expect(completed.filter(event => event.phase === phase)).toHaveLength(3);
+    }
+    expect(completed.filter(event => event.phase === 'terminal-result')).toHaveLength(2);
+    expect(completed.filter(event => event.phase === 'durable-closeout').length).toBeGreaterThanOrEqual(3);
+  };
+
+  it.each(['apply', 'retain'] as const)('finishes three sequential stages with real %s and an unread final result', async action => {
+    await runThreeStageCloseout(action);
+  }, multiStageBudget(3));
+
+  it('joins delayed terminal metadata before three closeouts without reading the final result', async () => {
+    await runThreeStageCloseout('retain', 400);
+  }, multiStageBudget(3));
 
   // Both branches capture three real Git artifacts, just like the sequential three-stage case.
   it.each([true, false])('bounds overlapping artifacts independently (resolve final=%s)', async resolveFinal => {
+    const { phases, completedDelegate } = watchStages();
     const ids: string[] = [];
     vi.spyOn(closeout, 'waitForArtifactCloseout').mockResolvedValue(undefined);
     main.execute.mockReset()
-      .mockImplementationOnce(async () => { ids.push(await delegate(), await delegate()); return { success: true }; })
+      .mockImplementationOnce(async () => { ids.push(await completedDelegate(), await completedDelegate()); return { success: true }; })
       .mockImplementationOnce(async (prompt: string) => {
         expect(offers(prompt).map(item => item.closeoutAttempt)).toEqual([1, 1]);
-        await retain(ids[0]); ids.push(await delegate()); return { success: true };
+        await retain(ids[0]); ids.push(await completedDelegate()); return { success: true };
       })
       .mockImplementationOnce(async (prompt: string) => {
         expect(offers(prompt)).toEqual([
@@ -305,20 +409,21 @@ describe('code-enforced delegated artifact closeout', { timeout: 30_000 }, () =>
         if (resolveFinal) await retain(ids[2]);
         return { success: true };
       });
-    await run();
+    try { await phases.wait(run()); } finally { phases.close(); }
     expect(main.execute).toHaveBeenCalledTimes(4);
     expect(response().success).toBe(resolveFinal);
     if (!resolveFinal) expect(response().error).toContain(`${ids[2]} (claude): pending (2/2 attempts exhausted)`);
-  }, 3 * 30_000);
+  }, multiStageBudget(3));
 
   // This case captures four workers: the stuck task, two siblings, and the fresh unread task.
   it('keeps stuck artifact debt despite resolved siblings and preserves fresh unread output', async () => {
+    const { phases, completedDelegate } = watchStages();
     let stuck = '', sibling = '', fresh = '';
     main.execute.mockReset()
-      .mockImplementationOnce(async () => { stuck = await delegate(); sibling = await delegate(); return { success: true }; })
-      .mockImplementationOnce(async () => { await retain(sibling); sibling = await delegate(); return { success: true }; })
-      .mockImplementationOnce(async () => { await retain(sibling); fresh = await delegate(false); return { success: true }; });
-    await run();
+      .mockImplementationOnce(async () => { stuck = await completedDelegate(); sibling = await completedDelegate(); return { success: true }; })
+      .mockImplementationOnce(async () => { await retain(sibling); sibling = await completedDelegate(); return { success: true }; })
+      .mockImplementationOnce(async () => { await retain(sibling); fresh = await completedDelegate(false); return { success: true }; });
+    try { await phases.wait(run()); } finally { phases.close(); }
     expect(main.execute).toHaveBeenCalledTimes(3);
     expect(response()).toMatchObject({ success: false });
     expect(response().error).toContain(`${stuck} (claude): pending (2/2 attempts exhausted)`);
@@ -327,7 +432,7 @@ describe('code-enforced delegated artifact closeout', { timeout: 30_000 }, () =>
     expect(await artifact(fresh)).toMatchObject({ disposition: 'pending' });
     expect(frames('parent').filter((frame: any) => typeof frame.chunk === 'string'
       && frame.chunk.includes('The coordinator could not finish its reply'))).toHaveLength(1);
-  }, 4 * 30_000);
+  }, multiStageBudget(4));
 
   it.each(['workspace-quarantined', 'manual-recovery'] as const)('rechecks %s revealed during backoff', async status => {
     const begin = (handler as any).delegation.begin.bind((handler as any).delegation);
