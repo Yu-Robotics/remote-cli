@@ -18,7 +18,7 @@ import { NOTIFICATION_PREFIX, parseTranscript } from '../../src/scheduling/agy/t
 import { createExecutor } from '../../src/executor';
 import { AgyExecutor } from '../../src/executor/AgyExecutor';
 import { crashAgyOverlay } from '../scheduling/agyHookCrashFixture';
-import { backgroundPreview, previewManagementHistory, completedManagementHistory, unknownToolHistory, created, syntheticHistory } from './agyRecoveredHistoryFixture';
+import { deniedScheduleHistory, backgroundPreview, previewManagementHistory, completedManagementHistory, unknownToolHistory, created, syntheticHistory } from './agyRecoveredHistoryFixture';
 import { DirectoryGuard } from '../../src/security/DirectoryGuard';
 import { MessageHandler } from '../../src/client/MessageHandler';
 import { ThreadExecutorPool } from '../../src/thread/ThreadExecutorPool';
@@ -1516,6 +1516,84 @@ describe('AGY production fresh-session entry (synthetic native records)', () => 
     client.release({ stopReason: 'cancelled' });
     await expect(turn).resolves.toMatchObject({ success: false });
   });
+  function rejectNativeSchedule(client: ReturnType<typeof last>, parallel = false, ordinaryFailure = false) {
+    const history = deniedScheduleHistory(parallel, parallel ? 2 : 1);
+    client.row('PLANNER_RESPONSE', '');
+    client.rows.at(-1).tool_calls = history[0].tool_calls;
+    const base = client.rows.at(-1).step_index;
+    for (const [offset, call] of history[0].tool_calls!.entries()) {
+      const payload = { stepIdx: client.cursor++, toolCall: { id: 'rejected-' + offset, ...(call as object) } };
+      expect(client.hook('PreToolUse', payload).decision).toBe((call as any).name === 'schedule' ? 'deny' : 'allow');
+      if ((call as any).name !== 'schedule') {
+        client.hook('PostToolUse', { ...payload, ...(ordinaryFailure ? { error: 'Synthetic write failure' } : {}) });
+        if (ordinaryFailure) Object.assign(history[offset + 1], { status: 'ERROR', content: 'Encountered error in step execution: Synthetic write failure' });
+      }
+      client.rows.push({ ...history[offset + 1], step_index: base + offset + 1 });
+    }
+    client.hook('PostInvocation');
+    client.hook('PreInvocation', { initialNumSteps: client.cursor });
+    client.finish(); client.release({ stopReason: 'end_turn' });
+  }
+
+  it.each([false, true])('keeps future CLI timers after a live native schedule denial (parallel=%s)', async parallel => {
+    const { id } = await captureTimedSession();
+    const client = last(), before = client.prompts.length;
+    const turn = executor.execute('scheduled hold\nhold', { hostScheduleSessionId: id });
+    await vi.waitFor(() => expect(client.prompts).toHaveLength(before + 1));
+    rejectNativeSchedule(client, parallel);
+    await expect(turn).resolves.toMatchObject({ success: true });
+    executor.checkHostScheduleSession(id);
+    await expect(executor.execute('next bound occurrence', { hostScheduleSessionId: id })).resolves.toMatchObject({ success: true });
+    await expect(executor.execute('human follow-up')).resolves.toMatchObject({ success: true });
+    expect(last()).toBe(client);
+    expect(client.tasks.size).toBe(0);
+    expect(client.prompts).toHaveLength(before + 3);
+  });
+
+  it.each(['worker', 'missing id', 'duplicate', 'args mismatch'])(
+    'withholds settled continuity after an ineligible native schedule denial: %s', async scenario => {
+      const settledPrompt = vi.fn();
+      const { runtime } = initialRuntime({ worker: scenario === 'worker', hostScheduleChat: scenario !== 'worker', settledPrompt });
+      const turn = runtime.execute('hold', {});
+      await vi.waitFor(() => expect(last()?.release).toBeDefined());
+      const client = last(), rows = deniedScheduleHistory();
+      client.row('PLANNER_RESPONSE', ''); client.rows.at(-1).tool_calls = rows[0].tool_calls;
+      const step = client.cursor++;
+      const call = { id: 'rejected', ...(rows[0].tool_calls![0] as object) };
+      if (scenario === 'missing id') delete (call as { id?: string }).id;
+      if (scenario === 'args mismatch') Object.assign(call, { args: { Prompt: 'Different call' } });
+      const payload = { stepIdx: step, toolCall: call };
+      if (scenario === 'duplicate') client.hook('PreToolUse', payload);
+      expect(client.hook('PreToolUse', payload).decision).toBe('deny');
+      expect((runtime as any).continuityUnsafe).toBe(true);
+      expect(settledPrompt).toHaveBeenCalledWith(false);
+      client.row('GENERIC', rows[1].content, 'MODEL', 'ERROR', step);
+      client.hook('PostInvocation'); client.hook('PreInvocation', { initialNumSteps: client.cursor });
+      client.finish(); client.release({ stopReason: 'end_turn' });
+      await turn;
+      if (scenario === 'worker') expect((runtime as any).workerFault).toBe(true);
+      expect(runtime.reusable).toBe(false);
+      expect(settledPrompt).not.toHaveBeenCalledWith(true);
+    });
+
+  it('keeps ordinary error checkpoints independent of parallel native schedule rejections', async () => {
+    const { id } = await captureTimedSession();
+    const client = last(), before = client.prompts.length;
+    const turn = executor.execute('hold', { hostScheduleSessionId: id });
+    await vi.waitFor(() => expect(client.prompts).toHaveLength(before + 1));
+    rejectNativeSchedule(client, true, true);
+    await expect(turn).resolves.toMatchObject({ success: true });
+    executor.checkHostScheduleSession(id);
+    await saveTranscript(client, id);
+    native.loadedRows = structuredClone(client.rows);
+    await executor.destroy(); executor = make();
+    await expect(executor.execute('checkpoint occurrence', { hostScheduleSessionId: id })).resolves.toMatchObject({ success: true });
+    expect(last()).not.toBe(client);
+    expect(last().prompts).toEqual(['checkpoint occurrence']);
+    expect(last().session).toBe(id);
+    executor.checkHostScheduleSession(id);
+  });
+
   it('continues ordinary and pinned chat after a verified scheduled-turn tool error', async () => {
     const { runtime, ownedSessionClosed } = initialRuntime({ hostScheduleChat: true, env: { HOME: home } });
     const turn = runtime.execute('hold', { hostScheduleSessionId: native.sessionId });
@@ -3650,6 +3728,49 @@ describe('AGY production fresh-session entry (synthetic native records)', () => 
       last().finish(); last().release({ stopReason: 'end_turn' });
       await expect(turn).resolves.toMatchObject({ success: true });
       executor.checkHostScheduleSession(id);
+    });
+
+  it.each(['manual', 'pinned', 'missing binding', 'active native schedule', 'unsafe suffix'])(
+    'handles legacy rejected schedule history end-to-end without granting independent native scheduling: %s', async scenario => {
+      const { id, threadHome, pointer } = await savedManualChat();
+      const history = deniedScheduleHistory(true);
+      const creation = syntheticHistory().slice(8, 10);
+      native.loadedRows = [...history, ...creation].map((row, step_index) => ({ ...row, step_index }));
+      if (scenario === 'active native schedule') Object.assign(native.loadedRows[2], { status: 'RUNNING',
+        content: `Tool is running as a background task with task id: ${id}/task-2\nTask Description: Fixture\nTask logs are available at: file:///fixture` });
+      if (scenario === 'unsafe suffix') native.loadedRows.push({ step_index: native.loadedRows.length,
+        source: 'SYSTEM', type: 'SYSTEM_MESSAGE', status: 'DONE', content: NOTIFICATION_PREFIX
+          + '[Message] timestamp=2026-01-01T00:00:00Z sender=foreign/task-2 priority=MESSAGE_PRIORITY_HIGH content=work\n</SYSTEM_MESSAGE>' });
+      await fs.writeFile(transcriptPath(threadHome, id), native.loadedRows.map(row => JSON.stringify(row)).join('\n'));
+      if (scenario === 'manual') {
+        const work = resume('hold');
+        await vi.waitFor(() => expect(last()?.release).toBeDefined());
+        rejectNativeSchedule(last(), true); // New denied call in the verified manual suffix, too.
+        await expect(work).resolves.toMatchObject({ success: true });
+        executor.checkHostScheduleSession(id);
+        await saveTranscript(last(), id);
+        native.loadedRows = structuredClone(last().rows);
+        await executor.destroy(); executor = make();
+        expect(JSON.parse(await fs.readFile(pointer, 'utf8')).hostScheduleCheckpoint).toBeDefined();
+      } else if (scenario !== 'missing binding') {
+        await executor.prepareAgyHostSchedule(id, created.scheduleId);
+      }
+      const dispatch = vi.fn();
+      const turn = executor.execute('first bound occurrence', { hostScheduleSessionId: id,
+        resolvePrompt: () => 'first bound occurrence', beforeHostScheduleDispatch: dispatch });
+      if (['missing binding', 'active native schedule', 'unsafe suffix'].includes(scenario)) {
+        await expect(turn).rejects.toThrow(); expect(native.clients).toHaveLength(0); return;
+      }
+      await expect(turn).resolves.toMatchObject({ success: true });
+      executor.checkHostScheduleSession(id);
+      await expect(executor.execute('next bound occurrence', { hostScheduleSessionId: id })).resolves.toMatchObject({ success: true });
+      expect(last().session).toBe(id);
+      expect(dispatch).toHaveBeenCalled();
+      expect(last().tasks.size).toBe(0);
+      expect(last().prompts).toEqual(['first bound occurrence', 'next bound occurrence']);
+      const operation = vi.fn();
+      await expect(executor.withNativeScheduleOperation('native-create', () => true, operation, false)).rejects.toThrow('Native scheduling is unavailable');
+      expect(operation).not.toHaveBeenCalled();
     });
 
   it('withholds a legacy cold timer without an authenticated matching record', async () => {

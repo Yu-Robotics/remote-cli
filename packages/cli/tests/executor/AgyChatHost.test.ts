@@ -1,11 +1,12 @@
+import { deniedScheduleHistory } from './agyRecoveredHistoryFixture';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { AgyCancelTimeoutError, AgyChatHost } from '../../src/executor/agy/AgyChatHost';
 import type { AcpTransport } from '../../src/executor/acp/AcpClient';
 import type { TranscriptRecord } from '../../src/scheduling/agy/transcript';
-function fixture() {
+function fixture(mainHost = false) {
   let finish!: (value: { stopReason: string }) => void;
   const client = { prompt: vi.fn(() => new Promise<{ stopReason: string }>(resolve => { finish = resolve; })), sendCancel: vi.fn() };
-  const host = new AgyChatHost(client as unknown as AcpTransport, 'synthetic-session', 'synthetic-cwd', 'synthetic-thread');
+  const host = new AgyChatHost(client as unknown as AcpTransport, 'synthetic-session', 'synthetic-cwd', 'synthetic-thread', [], [], undefined, mainHost);
   const rows: TranscriptRecord[] = [];
   const hook = (event: string, extra: Record<string, unknown> = {}, ordinary = false) => host.accept(event, {
     conversationId: 'synthetic-session', cwd: 'synthetic-cwd', hookEventName: event,
@@ -231,3 +232,74 @@ it.each(['ordinary', 'invalid', 'denied', 'background'])(
     expect(f.host.restrictedToHuman).toBe(false);
     expect(f.host.blocked).toBeUndefined();
   });
+
+
+describe('native schedule rejection without an automation latch', () => {
+  it.each([1, 2])('keeps settled parallel native schedule rejections reusable (count=%s)', async count => {
+    const f = fixture(true), rows = deniedScheduleHistory(true, count);
+    const pending = f.host.prompt([]);
+    f.hook('PreInvocation');
+    f.rows.push(rows[0]);
+    for (const [index, call] of rows[0].tool_calls!.entries()) {
+      const payload = { stepIdx: index + 1, toolCall: { id: 'call-' + index, ...(call as object) } };
+      const decision = f.hook('PreToolUse', payload, true);
+      expect(decision.decision).toBe((call as any).name === 'schedule' ? 'deny' : 'allow');
+      if ((call as any).name !== 'schedule') f.hook('PostToolUse', payload, true);
+    }
+    expect(f.host.reusable).toBe(false); // A denial request alone is not a terminal result.
+    f.rows.push(...rows.slice(1));
+    f.hook('PostInvocation', {}, true);
+    f.hook('Stop', { terminationReason: 'NO_TOOL_CALL', error: '', fullyIdle: true, continuationActive: false }, true);
+    f.finish('end_turn');
+    await expect(pending).resolves.toMatchObject({ success: true });
+    expect(f.host.restrictedToHuman).toBe(false);
+    expect(f.host.reusable).toBe(true);
+    const next = f.host.prompt([]);
+    f.hook('PreInvocation', { initialNumSteps: rows.length });
+    f.rows.push({ step_index: rows.length, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', content: 'Next occurrence' });
+    f.hook('PostInvocation', { initialNumSteps: rows.length });
+    f.hook('Stop', { terminationReason: 'NO_TOOL_CALL', error: '', fullyIdle: true, continuationActive: false });
+    f.finish('end_turn');
+    await expect(next).resolves.toMatchObject({ success: true });
+    expect(f.host.reusable).toBe(true);
+    expect(f.client.prompt).toHaveBeenCalledTimes(2);
+  });
+
+  it.each(['missing receipt', 'running', 'success', 'wrong reason', 'not idle', 'continuation', 'cancelled'])(
+    'keeps unrelated uncertainty fenced after denying schedule: %s', async scenario => {
+      const f = fixture(true), rows = deniedScheduleHistory();
+      const pending = f.host.prompt([]); f.hook('PreInvocation'); f.rows.push(rows[0]);
+      expect(f.hook('PreToolUse', { stepIdx: 1, toolCall: { id: 'denied', ...(rows[0].tool_calls![0] as object) } }, true).decision).toBe('deny');
+      if (scenario !== 'missing receipt') f.rows.push(rows[1]);
+      if (scenario === 'running') rows[1].status = 'RUNNING';
+      if (scenario === 'success') Object.assign(rows[1], { status: 'DONE', content: 'Scheduled successfully' });
+      if (scenario === 'wrong reason') rows[1].content += ' changed';
+      f.rows.push(rows[2]); f.hook('PostInvocation', {}, true);
+      f.hook('Stop', { terminationReason: 'NO_TOOL_CALL', error: '', fullyIdle: scenario !== 'not idle', continuationActive: scenario === 'continuation' }, true);
+      if (scenario === 'cancelled') f.host.cancelForeground();
+      f.finish(scenario === 'cancelled' ? 'cancelled' : 'end_turn'); await pending;
+      expect(f.host.reusable).toBe(false);
+    });
+
+  it.each(['worker', 'missing id', 'empty id', 'long id', 'duplicate', 'args mismatch', 'previous planner', 'inactive'])(
+    'does not exempt a denied schedule outside the current main-host call: %s', async scenario => {
+      const f = fixture(scenario !== 'worker'), rows = deniedScheduleHistory(scenario === 'previous planner');
+      const pending = scenario === 'inactive' ? undefined : f.host.prompt([]);
+      f.hook('PreInvocation', { initialNumSteps: scenario === 'previous planner' ? 1 : 0 });
+      f.rows.push(rows[0]);
+      const step = scenario === 'previous planner' ? 2 : 1;
+      const call = { id: 'denied', ...(rows[0].tool_calls![step - 1] as object) };
+      if (scenario === 'missing id') delete (call as { id?: string }).id;
+      if (scenario === 'empty id') call.id = '';
+      if (scenario === 'long id') call.id = 'x'.repeat(257);
+      if (scenario === 'args mismatch') Object.assign(call, { args: { Prompt: 'Different call' } });
+      if (scenario === 'duplicate') f.hook('PreToolUse', { stepIdx: step, toolCall: call }, true);
+      expect(f.hook('PreToolUse', { stepIdx: step, toolCall: call }, true).decision).toBe('deny');
+      expect(f.host.restrictedToHuman).toBe(true);
+      f.rows.push(...rows.slice(1));
+      f.hook('PostInvocation', {}, true);
+      f.hook('Stop', { terminationReason: 'NO_TOOL_CALL', error: '', fullyIdle: true, continuationActive: false }, true);
+      if (pending) { f.finish('end_turn'); await pending; }
+      expect(f.host.reusable).toBe(false);
+    });
+});

@@ -14,6 +14,16 @@ From CLI 1.6.204, Claude Code model aliases show the alias name followed by the 
 
 From CLI 1.6.314, Linux service commands accept systemd output that omits empty stop-command lists, avoiding false shutdown-policy errors on generated units. Custom stop commands and incompatible signal or timeout settings still block the operation. Update the CLI to receive this fix; a Router-only update does not activate it.
 
+From CLI 1.6.329, a rejected native `schedule` attempt no longer permanently
+blocks later CLI-owned timers. Existing histories and live parallel calls accept
+the exact native hook-denial terminal in its assigned tool slot, without a new
+historical nonce. Independent native scheduling stays denied. Successful, running,
+missing or ambiguous native schedule results, unsafe later history, and existing
+session, binding, command-ownership and cleanup checks still prevent admission.
+This trusts the native terminal rejection as a failed attempt; it does not prove
+all other history safe or repair prior outcomes. No missed occurrence is replayed.
+Update the CLI to apply this change; a Router-only upgrade does not activate it.
+
 ## Model settings recovery
 
 Model discovery and settings controls can use native defaults without replaying obsolete

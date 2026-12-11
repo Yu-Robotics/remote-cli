@@ -149,6 +149,23 @@ export function agyUnknownToolRejection(planner: TranscriptRecord | undefined,
   return { tool: call.name, args: structuredClone(call.args === undefined ? {} : call.args), nativeError: error };
 }
 
+export const nativeScheduleDenial = 'Use the exact authorized native schedule operation.';
+
+/** A native terminal hook rejection is a failed attempt, not autonomous work.
+ * Accept legacy receipts without a nonce; this never grants schedule ownership.
+ * Callers still validate every sibling, suffix and live invocation boundary. */
+export function agyScheduleRejection(planner: TranscriptRecord | undefined, receipt: TranscriptRecord | undefined): boolean {
+  if (!planner || !receipt || planner.source !== 'MODEL' || planner.type !== 'PLANNER_RESPONSE' || planner.status !== 'DONE'
+    || !planner.tool_calls?.length || planner.tool_calls.length > 64) return false;
+  const slot = receipt.step_index - planner.step_index - 1;
+  const call = planner.tool_calls[slot];
+  return Number.isSafeInteger(slot) && slot >= 0 && plainObject(call) && call.name === 'schedule' && plainObject(call.args)
+    && (call.args.toolSummary === undefined || typeof call.args.toolSummary === 'string')
+    && Object.keys(call).every(key => key === 'name' || key === 'args')
+    && receipt.source === 'MODEL' && receipt.type === 'GENERIC' && receipt.status === 'ERROR' && !receipt.tool_calls?.length
+    && receiptText(receipt) === 'Encountered error in step execution: tool call denied by pre-tool hook: ' + nativeScheduleDenial;
+}
+
 /** True when an ACP tool update could be the dispatch of a rejected call. */
 export function agyDispatchConflicts(rejection: AgyValidationRejection, update: AgyDispatchUpdate): boolean {
   if (update.name !== undefined && update.name !== rejection.tool) return false;

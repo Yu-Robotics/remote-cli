@@ -73,3 +73,20 @@ export function previewManagementHistory(session: string, action = 'send_input')
   rows[4].content = rows[4].content!.replace('finished with result:\n', 'finished with result:\n' + backgroundPreview);
   return rows;
 }
+
+/** Legacy native hook denial, deliberately without any remote-cli nonce. */
+export function deniedScheduleHistory(parallel = false, count = 1): TranscriptRecord[] {
+  const calls = [
+    ...(parallel ? [{ name: 'write_file', args: { Path: 'synthetic.txt', Content: 'fixture' } }] : []),
+    ...Array.from({ length: count }, () => ({ name: 'schedule', args: { Prompt: 'Synthetic reminder', DurationSeconds: 60 } })),
+  ];
+  return [
+    { step_index: 0, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', tool_calls: calls },
+    ...calls.map((call, index) => ({ step_index: index + 1, source: 'MODEL', type: 'GENERIC',
+      status: call.name === 'schedule' ? 'ERROR' : 'DONE', content: call.name === 'schedule'
+        ? 'Created At: 2026-01-01T00:00:00Z\nCompleted At: 2026-01-01T00:00:01Z\n'
+          + 'Encountered error in step execution: tool call denied by pre-tool hook: Use the exact authorized native schedule operation.'
+        : 'Synthetic file written' })),
+    { step_index: calls.length + 1, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', content: 'Synthetic answer' },
+  ];
+}

@@ -1,3 +1,4 @@
+import { deniedScheduleHistory } from './agyRecoveredHistoryFixture';
 import { invalidCommandCompletions } from './agyCommandCompletionFixture';
 import { fullPrompt, fullPromptRecord } from '../scheduling/fullPromptFixture';
 import { describe, expect, it } from 'vitest';
@@ -298,4 +299,35 @@ it.each(invalidCommandCompletions)('keeps archived duration completion closed fo
   const rows = completedManagementHistory('synthetic', 'send_input');
   rows[4].content = change(rows[4].content!.replace('Command exited', 'Duration: 51s\nCommand exited'));
   expect(() => verifyAgyContextHistory(rows, undefined, 'synthetic')).toThrow('unverified work');
+});
+
+
+describe('rejected native schedule history', () => {
+  it.each([false, true])('accepts legacy denied schedule without granting a timer binding (parallel=%s)', parallel => {
+    const rows = deniedScheduleHistory(parallel);
+    expect(() => verifyAgyContextHistory(rows, undefined, 'synthetic')).not.toThrow();
+    expect(() => verifyAgyTerminalHistory(rows, 0, true)).not.toThrow();
+    expect(() => verifyAgyContextHistory(rows, created.scheduleId, 'synthetic')).toThrow();
+    const saved = { count: rows.length, lastStep: rows.length - 1, digest: agyHistoryDigest(rows) };
+    expect(restoreAgyVerifiedHistory(rows, saved, 'synthetic')).toEqual(saved);
+  });
+
+  it.each(['success', 'running', 'missing', 'wrong reason', 'wrong source', 'wrong slot', 'bad planner', 'extra call key', 'bad args', 'receipt calls', 'unsafe suffix'])(
+    'does not turn denied schedule tolerance into acceptance of %s', scenario => {
+      const rows = deniedScheduleHistory(true);
+      if (scenario === 'success') Object.assign(rows[2], { status: 'DONE', content: 'Scheduled successfully' });
+      if (scenario === 'running') rows[2].status = 'RUNNING';
+      if (scenario === 'missing') rows.splice(2, 1);
+      if (scenario === 'wrong reason') rows[2].content += ' changed';
+      if (scenario === 'wrong source') rows[2].source = 'USER_EXPLICIT';
+      if (scenario === 'wrong slot') [rows[1].content, rows[2].content] = [rows[2].content, rows[1].content];
+      if (scenario === 'bad planner') rows[0].status = 'RUNNING';
+      if (scenario === 'extra call key') (rows[0].tool_calls![1] as any).id = 'extra';
+      if (scenario === 'bad args') (rows[0].tool_calls![1] as any).args = null;
+      if (scenario === 'receipt calls') rows[2].tool_calls = [{ name: 'schedule', args: {} }];
+      if (scenario === 'unsafe suffix') rows.push({ step_index: rows.length, source: 'SYSTEM', type: 'SYSTEM_MESSAGE', status: 'DONE',
+        content: NOTIFICATION_PREFIX + '[Message] timestamp=2026-01-01T00:00:00Z sender=foreign/task-1 priority=MESSAGE_PRIORITY_HIGH content=work\n</SYSTEM_MESSAGE>' });
+      expect(() => verifyAgyContextHistory(rows, undefined, 'synthetic')).toThrow();
+      expect(() => verifyAgyTerminalHistory(rows, 0, true)).toThrow();
+    });
 });

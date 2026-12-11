@@ -3,7 +3,7 @@ import { validateScheduleId, validateSchedulePrompt, validateScheduleRule } from
 import { isHostScheduleBackend } from '../../scheduling/ScheduleCapabilities';
 import type { ScheduleRule } from '../../scheduling/types';
 import { createHash } from 'crypto';
-import { agyUnknownToolRejection } from './AgyValidationRejection';
+import { agyScheduleRejection, agyUnknownToolRejection } from './AgyValidationRejection';
 import { MAX_RECORDS, NOTIFICATION_PREFIX, nativeWake, nativeRestartNotice, receiptText, type TranscriptRecord } from '../../scheduling/agy/transcript';
 
 /** Exact transcript prefix whose terminal history was verified before host timing resumed. */
@@ -131,7 +131,7 @@ export function verifyAgyTerminalHistory(rows: TranscriptRecord[], start = 0, li
     for (const [offset, call] of calls.entries()) {
       const receipt = rows[index + 1 + offset];
       if (receipt?.step_index !== row.step_index + 1 + offset) throw new Error(unverified);
-      if (agyUnknownToolRejection(row, receipt)) continue;
+      if (agyUnknownToolRejection(row, receipt) || agyScheduleRejection(row, receipt)) continue;
       if (!record(call) || !exactKeys(call, ['name', 'args']) || typeof call.name !== 'string' || !record(call.args)) throw new Error(unverified);
       // toolSummary is native display metadata. Keep it in the history digest.
       const { toolSummary, ...args } = call.args;
@@ -197,8 +197,9 @@ function archivedNotice(row: TranscriptRecord, commands: Map<string, ArchivedCom
 }
 
 /** Validate a retired process's transcript as context. Ordinary tool results can be
- * incomplete. Native scheduling, management, and system messages still need their
- * original evidence because they can represent autonomous work on session load. */
+ * incomplete. Rejected native scheduling is inert; other scheduling, management,
+ * and system messages still need their original evidence because they can
+ * represent autonomous work on session load. */
 export function verifyAgyContextHistory(rows: TranscriptRecord[], scheduleId?: string, sessionId?: string): void {
   const archivedCommands = new Map<string, ArchivedCommand>();
   let foundSchedule = false;
@@ -218,7 +219,7 @@ export function verifyAgyContextHistory(rows: TranscriptRecord[], scheduleId?: s
       const rejected = receipt?.step_index === nextStep && agyUnknownToolRejection(row, receipt);
       if (rejected) { nextStep++; i++; continue; }
       if (!record(call) || !exactKeys(call, ['name', 'args']) || typeof call.name !== 'string' || !record(call.args)) throw new Error(unverified);
-      if (call.name === 'schedule') throw new Error(unverified);
+      if (call.name === 'schedule' && (receipt?.step_index !== nextStep || !agyScheduleRejection(row, receipt))) throw new Error(unverified);
       if (call.name === 'manage_task' && (row.status !== 'DONE' || !archivedManagement(call.args, receipt, sessionId, archivedCommands))) throw new Error(unverified);
       if (sessionId && call.name === 'run_command') {
         const id = sessionId + '/task-' + nextStep;

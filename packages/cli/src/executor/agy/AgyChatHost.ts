@@ -5,7 +5,7 @@ import type { AcpContentBlock } from '../acp/AcpTypes';
 import type { AgyCommandTasks } from './AgyCommandTasks';
 import { AgySessionSchedules, type HookPayload } from '../../scheduling/agy/AgySessionSchedules';
 import { creationReceipt, nativeWake, receiptText, type TranscriptRecord } from '../../scheduling/agy/transcript';
-import { agyDispatchConflicts, agyUnknownToolRejection, agyValidationRejection, type AgyDispatchUpdate, type AgyValidationRejection } from './AgyValidationRejection';
+import { agyScheduleRejection, nativeScheduleDenial, agyDispatchConflicts, agyUnknownToolRejection, agyValidationRejection, type AgyDispatchUpdate, type AgyValidationRejection } from './AgyValidationRejection';
 
 const listCall = { name: 'manage_task', args: { Action: 'list' } };
 const denialFailure = 'AGY tool denial enforcement is unconfirmed; explicit clear is required before reuse.';
@@ -59,6 +59,8 @@ export function restoreAgyToolErrors(records: TranscriptRecord[], digest: string
     if (receipt.type !== 'GENERIC' || !['ERROR', 'INVALID'].includes(receipt.status)) continue;
     const proof = toolErrorAt(records, index);
     if (!proof) throw new Error(foregroundFailure);
+    // Expected native schedule rejections need no foreground tool-error grant.
+    if (agyScheduleRejection(proof.planner, receipt)) continue;
     errors.push(proof);
   }
   if (!errors.length || toolErrorDigest(errors) !== digest) throw new Error('AGY checkpoint tool evidence changed.');
@@ -113,10 +115,15 @@ export class AgyChatHost {
 
   private restrictReuse(reason: string): void { this.restrictAutomation(reason); }
 
+  private rejectedSchedule(row: TranscriptRecord): boolean {
+    return agyScheduleRejection(toolPlanner(this.records, this.records.length - 1, row.step_index), row);
+  }
   get reusable(): boolean { return !this.policyFailure && !this.monitor.status.blocked && !this.blocked && this.pendingDenialStep === undefined && !this.records.some(row =>
     creationReceipt(row, this.sessionId, row.step_index) || nativeWake(row)
+    || row.tool_calls?.some((call, offset) => (call as { name?: unknown } | null)?.name === 'schedule'
+      && !agyScheduleRejection(row, this.records.find(receipt => receipt.step_index === row.step_index + offset + 1)))
     || row.type === 'GENERIC' && row.status !== 'DONE' && !this.managementDenials.has(row.step_index)
-      && !this.toolErrors.has(row.step_index)); }
+      && !this.toolErrors.has(row.step_index) && !this.rejectedSchedule(row)); }
   get restrictedToHuman(): boolean { return !!this.policyFailure; }
   get hasForegroundToolErrors(): boolean { return this.toolErrors.size > 0; }
   checkpointToolErrors(): string | undefined {
@@ -182,7 +189,7 @@ export class AgyChatHost {
       || payload.fullyIdle === false && !commands?.outstandingCount)) this.restrictReuse('AGY native foreground still has active work.');
     const start = this.turnStart ?? Infinity;
     if (event === 'Stop' && this.active && records.some(row => row.step_index >= start
-      && this.toolErrors.has(row.step_index))) {
+      && (this.toolErrors.has(row.step_index) || this.rejectedSchedule(row)))) {
       const last = records.at(-1);
       const settled = payload.fullyIdle === true || payload.fullyIdle === false && !!commands?.outstandingCount;
       if (payload.continuationActive !== false || !settled) this.restrictReuse(foregroundFailure);
@@ -202,14 +209,15 @@ export class AgyChatHost {
         if (typeof call?.name === 'string' && typeof call.id === 'string' && call.id.length > 0 && call.id.length <= 256
           && Number.isSafeInteger(payload.stepIdx) && (payload.stepIdx as number) >= 0) {
           decision = ['schedule', 'manage_task'].includes(call.name)
-            ? { decision: 'deny', reason: 'Use the exact authorized native schedule operation.' } : { decision: 'allow' };
+            ? { decision: 'deny', reason: nativeScheduleDenial } : { decision: 'allow' };
         }
       }
     }
     this.observeOrdinaryTool(event, payload, fullHistory, ordinaryForeground && this.active && !this.cancelled
       && !this.blocked, decision.decision === 'allow' && !duplicateTool, commands);
-    // A relay decision is only a request: native hook execution can fail open
-    // after receiving it. Never grant continuity from a later DONE/Stop success.
+    // A relay decision is only a request: native hook execution can fail open.
+    // Native schedule rejections settle only with their ERROR receipt; a later
+    // DONE/Stop success cannot substitute for it. Management retains its proof.
     if (event === 'PreToolUse' && decision.decision === 'deny') {
       const step = payload.stepIdx as number;
       const call = payload.toolCall as { name?: unknown; args?: unknown; id?: unknown } | undefined;
@@ -258,7 +266,17 @@ export class AgyChatHost {
         this.pendingDenialStep = step;
         return { decision: 'deny' as const, reason };
       }
-      this.restrictAutomation(denialFailure);
+      // Denying native scheduling is expected on a CLI-timed chat. Wait for
+      // its terminal rejection instead of permanently revoking automation here.
+      // Missing, successful or running receipts still fail reusable below.
+      if (!(this.mainHost && this.active && !this.cancelled && !duplicateTool && !this.blocked && start !== undefined
+        && Number.isSafeInteger(step) && step > start && call?.name === 'schedule'
+        && typeof call.id === 'string' && call.id.length > 0 && call.id.length <= 256
+        && decision.reason === nativeScheduleDenial && planner?.status === 'DONE'
+        && planner.step_index >= start
+        && isDeepStrictEqual(planner.tool_calls?.[step - planner.step_index - 1], { name: call.name, args: call.args }))) {
+        this.restrictAutomation(denialFailure);
+      }
     }
     if (this.idleStop && this.nativeForeground && !this.reusable && !this.blocked) {
       this.humanHistory = { count: fullHistory.length, digest: createHash('sha256').update(JSON.stringify(fullHistory)).digest('hex') };
@@ -296,6 +314,7 @@ export class AgyChatHost {
           && isDeepStrictEqual(proof.planner, pending.planner)
           && receiptText(row) === 'Encountered error in step execution: ' + pending.error) {
           if (proof.siblings?.some(sibling => !this.toolErrors.has(sibling.step_index) && !this.managementDenials.has(sibling.step_index)
+            && !agyScheduleRejection(proof.planner, sibling)
             && (!this.observedTools.has(sibling.step_index) || !this.postedTools.has(sibling.step_index)
               && !(this.nativeForeground && sibling.status === 'RUNNING' && commands?.witnessedReceipt(sibling))))) {
             this.restrictReuse(foregroundFailure);

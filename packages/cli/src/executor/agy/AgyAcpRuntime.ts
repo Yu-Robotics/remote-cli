@@ -1,3 +1,4 @@
+import { nativeScheduleDenial } from './AgyValidationRejection';
 import { normalizeIncomingImage } from '../../utils/IncomingImage';
 import { parseAcpSelectOptions } from '../AcpExecutor';
 import fs from 'fs/promises';
@@ -455,6 +456,9 @@ export class AgyAcpRuntime {
       if (!this.continuityUnsafe && (this.chat?.liveManagement || this.commands?.liveManagementFailure
         || this.options.worker && this.commands?.observedBackgroundCommand
         || event === 'PreToolUse' && decision.decision === 'deny' && !idleDecision
+          && !(!this.options.worker && this.chat && !this.chat.restrictedToHuman && this.active
+            && decision.reason === nativeScheduleDenial
+            && (payload.toolCall as { name?: unknown } | undefined)?.name === 'schedule')
         || controls.some(row => creationReceipt(row, payload.conversationId as string, row.step_index)))) {
         this.continuityUnsafe = true;
         this.options.settledPrompt?.(false);

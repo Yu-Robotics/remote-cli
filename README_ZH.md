@@ -846,6 +846,16 @@ in the original thread. After foreground recovery, that thread can create manage
 schedules even when old tool calls failed or have no final result.
 Missed occurrences stay skipped.
 
+From CLI 1.6.329, a rejected native `schedule` attempt no longer permanently
+blocks later CLI-owned timers. Existing histories and live parallel calls accept
+the exact native hook-denial terminal in its assigned tool slot, without a new
+historical nonce. Independent native scheduling stays denied. Successful, running,
+missing or ambiguous native schedule results, unsafe later history, and existing
+session, binding, command-ownership and cleanup checks still prevent admission.
+This trusts the native terminal rejection as a failed attempt; it does not prove
+all other history safe or repair prior outcomes. No missed occurrence is replayed.
+Update the CLI to apply this change; a Router-only upgrade does not activate it.
+
 From CLI 1.6.297, a changed model preference can be applied when resuming an
 AGY conversation from a new clean checkpoint. The CLI still verifies the
 original session, working directory, permissions and native history. For an

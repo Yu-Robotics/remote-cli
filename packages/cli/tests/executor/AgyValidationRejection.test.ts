@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { agyDispatchConflicts, agyValidationRejection } from '../../src/executor/agy/AgyValidationRejection';
+import { agyScheduleRejection, agyDispatchConflicts, agyValidationRejection } from '../../src/executor/agy/AgyValidationRejection';
 import type { TranscriptRecord } from '../../src/scheduling/agy/transcript';
 
 const P = '/synthetic/workspace/x.txt';
@@ -170,4 +170,38 @@ it.each([null, [], 'invalid'])('preserves rejected non-object arguments for disp
   const result = agyValidationRejection('1.5.20', planner('mcp_remote-cli_fixture', args), row, true);
   expect(result).toEqual({ tool: 'mcp_remote-cli_fixture', args });
   expect(agyDispatchConflicts(result!, { name: 'mcp_remote-cli_fixture', rawInput: args })).toBe(true);
+});
+
+
+describe('native schedule terminal rejection', () => {
+  const denied = () => ({ step_index: 2, source: 'MODEL', type: 'GENERIC', status: 'ERROR',
+    content: 'Encountered error in step execution: tool call denied by pre-tool hook: Use the exact authorized native schedule operation.' });
+  it('accepts the exact assigned terminal slot without schema or nonce requirements', () => {
+    expect(agyScheduleRejection(planner('schedule', { Prompt: 'fixture' }), denied())).toBe(true);
+    expect(agyScheduleRejection(planner('schedule', { toolSummary: 'fixture' }), denied())).toBe(true);
+  });
+  it.each(['absent planner', 'absent receipt', 'source', 'type', 'status', 'no calls', 'too many calls', 'negative slot', 'fractional slot',
+    'wrong name', 'array args', 'extra key', 'bad summary', 'receipt source', 'receipt type', 'receipt status', 'receipt calls', 'receipt content'])(
+    'rejects malformed or nonterminal schedule evidence: %s', scenario => {
+      let p: TranscriptRecord | undefined = planner('schedule', {}), r: TranscriptRecord | undefined = denied();
+      if (scenario === 'absent planner') p = undefined;
+      else if (scenario === 'absent receipt') r = undefined;
+      else if (scenario === 'source') p.source = 'SYSTEM';
+      else if (scenario === 'type') p.type = 'GENERIC';
+      else if (scenario === 'status') p.status = 'RUNNING';
+      else if (scenario === 'no calls') p.tool_calls = [];
+      else if (scenario === 'too many calls') p.tool_calls = Array(65).fill({ name: 'schedule', args: {} });
+      else if (scenario === 'negative slot') r.step_index = 0;
+      else if (scenario === 'fractional slot') r.step_index = 1.5;
+      else if (scenario === 'wrong name') p.tool_calls = [{ name: 'manage_task', args: {} }];
+      else if (scenario === 'array args') p.tool_calls = [{ name: 'schedule', args: [] }];
+      else if (scenario === 'extra key') p.tool_calls = [{ name: 'schedule', args: {}, extra: true }];
+      else if (scenario === 'bad summary') p.tool_calls = [{ name: 'schedule', args: { toolSummary: false } }];
+      else if (scenario === 'receipt source') r.source = 'SYSTEM';
+      else if (scenario === 'receipt type') r.type = 'PLANNER_RESPONSE';
+      else if (scenario === 'receipt status') r.status = 'DONE';
+      else if (scenario === 'receipt calls') r.tool_calls = [{}];
+      else r.content += ' changed';
+      expect(agyScheduleRejection(p, r)).toBe(false);
+    });
 });

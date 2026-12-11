@@ -13,6 +13,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 - Corrected deployment, protocol, security, backend-switching, and release instructions; marked superseded plans and test reports as historical.
 
+## [1.6.329] - 2026-12-11
+
+### Fixed
+- Stop permanently disabling CLI-owned AGY timers solely because a native `schedule` attempt was rejected. Accept the exact terminal native denial in existing history and live parallel batches without requiring new historical nonces.
+- Preserve rejection of independent native scheduling, successful or unsettled native schedules, invalid suffixes, and existing session, binding, command ownership and cleanup checks. Later due occurrences still require their original admission; no missed or unknown occurrence is replayed or reclassified.
+
 ## [1.6.328] - 2026-12-11
 
 ### Fixed
