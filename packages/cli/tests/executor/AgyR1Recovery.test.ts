@@ -1,3 +1,4 @@
+import { imageSamples } from '../fixtures/imageSamples';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import fs from 'fs';
 import fsp from 'fs/promises';
@@ -484,7 +485,7 @@ describe('AGY R1 recovery and resilience regressions', () => {
         const countBefore = state.clients.length;
         const withAttachment = await exec.execute('Inspect attached image', {
           agyHumanMessage: true,
-          attachments: [{ type: 'image', data: 'c3ludGhldGlj', mimeType: 'image/png' }],
+          attachments: [{ type: 'image', data: imageSamples['image/png'], mimeType: 'image/png' }],
         });
         expect(withAttachment.success).toBe(true);
         expect(state.clients).toHaveLength(countBefore);
@@ -546,7 +547,7 @@ describe('AGY R1 recovery and resilience regressions', () => {
       const countBefore = state.clients.length;
       const withAttachment = await exec.execute('Message with attachment after late control', {
         agyHumanMessage: true,
-        attachments: [{ type: 'image', data: 'c3ludGhldGlj', mimeType: 'image/png' }],
+        attachments: [{ type: 'image', data: imageSamples['image/png'], mimeType: 'image/png' }],
       });
       expect(withAttachment.success).toBe(true);
       expect(state.clients).toHaveLength(countBefore);

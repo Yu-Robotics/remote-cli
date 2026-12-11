@@ -1,3 +1,4 @@
+import { imageSamples } from '../fixtures/imageSamples';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { promises as fs } from 'fs';
 import os from 'os';
@@ -79,7 +80,7 @@ describe('ZCodeExecutor', () => {
     });
 
     const result = await executor.execute('inspect', {
-      attachments: [{ type: 'image', data: 'aGVsbG8=', mimeType: 'image/png' }],
+      attachments: [{ type: 'image', data: imageSamples['image/png'], mimeType: 'image/png' }],
       onStream: (chunk) => chunks.push(chunk),
       onToolUse,
       onToolResult,
@@ -89,7 +90,7 @@ describe('ZCodeExecutor', () => {
     expect(chunks).toEqual(['done']);
     expect(transport.prompt).toHaveBeenCalledWith('sess-zcode', [
       { type: 'text', text: 'inspect' },
-      { type: 'image', data: 'aGVsbG8=', mimeType: 'image/png' },
+      { type: 'image', data: imageSamples['image/png'], mimeType: 'image/png' },
     ]);
     expect(onToolUse).toHaveBeenCalledWith({ id: 'tool-1', name: 'Bash', title: 'Bash', input: { command: 'pwd' } });
     expect(onToolResult).toHaveBeenCalledWith({ tool_use_id: 'tool-1', content: '/tmp', is_error: false });

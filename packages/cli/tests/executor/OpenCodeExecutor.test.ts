@@ -1,3 +1,4 @@
+import { imageSamples } from '../fixtures/imageSamples';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { promises as fs } from 'fs';
 import os from 'os';
@@ -184,11 +185,11 @@ describe('OpenCodeExecutor', () => {
 
   it('passes image attachments as native ACP content blocks', async () => {
     await executor.execute('inspect', {
-      attachments: [{ type: 'image', data: 'aGVsbG8=', mimeType: 'image/png' }],
+      attachments: [{ type: 'image', data: imageSamples['image/png'], mimeType: 'image/png' }],
     });
     expect(transport.prompt).toHaveBeenCalledWith('ses-new', [
       { type: 'text', text: 'inspect' },
-      { type: 'image', data: 'aGVsbG8=', mimeType: 'image/png' },
+      { type: 'image', data: imageSamples['image/png'], mimeType: 'image/png' },
     ]);
   });
 
