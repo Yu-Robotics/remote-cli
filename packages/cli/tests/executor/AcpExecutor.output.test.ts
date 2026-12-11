@@ -1,3 +1,4 @@
+import { imageSamples } from '../fixtures/imageSamples';
 import { applySettingsSelection } from '../../src/settings/SettingsSelection';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { promises as fs } from 'fs';
@@ -66,6 +67,54 @@ describe.each([
     await executor.destroy();
     vi.restoreAllMocks(); vi.unstubAllEnvs();
     await fs.rm(directory, { recursive: true, force: true });
+  });
+
+  it('corrects legacy PNG labels without changing JPEG input bytes', async () => {
+    transport.initialize.mockResolvedValue({ agentCapabilities: { promptCapabilities: { image: true } } });
+    const data = imageSamples['image/jpeg'];
+    const attachment = { type: 'image' as const, data, mimeType: 'image/png' };
+    expect((await executor.execute('inspect', { attachments: [attachment] })).success).toBe(true);
+    expect(transport.prompt).toHaveBeenCalledWith(expect.any(String), [
+      { type: 'text', text: 'inspect' }, { type: 'image', data, mimeType: 'image/jpeg' },
+    ]);
+    expect(attachment.mimeType).toBe('image/png');
+  });
+
+  it('normalizes queued attachments at dispatch without mutating their saved labels', async () => {
+    transport.initialize.mockResolvedValue({ agentCapabilities: { promptCapabilities: { image: true } } });
+    let finish!: (result: { stopReason: string }) => void;
+    transport.prompt.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+    const first = executor.execute('first');
+    await vi.waitFor(() => expect(transport.prompt).toHaveBeenCalledTimes(1));
+    const attachments = [
+      { type: 'image' as const, data: imageSamples['image/png'], mimeType: 'image/png' },
+      { type: 'image' as const, data: imageSamples['image/jpeg'], mimeType: 'image/png' },
+    ];
+    const queued = executor.execute('queued', { attachments });
+    expect(transport.prompt).toHaveBeenCalledTimes(1);
+    finish({ stopReason: 'end_turn' });
+    expect((await first).success).toBe(true);
+    expect((await queued).success).toBe(true);
+    expect(transport.prompt.mock.calls[1][1]).toEqual([
+      { type: 'text', text: 'queued' }, attachments[0], { ...attachments[1], mimeType: 'image/jpeg' },
+    ]);
+    expect(attachments[1].mimeType).toBe('image/png');
+  });
+
+  it('rejects invalid images before dispatch and keeps the healthy host for the next turn', async () => {
+    expect((await executor.execute('first')).success).toBe(true);
+    transport.prompt.mockClear();
+    const destroyed = transport.destroy.mock.calls.length;
+    const session = executor.getSessionId();
+    for (const data of ['', '!!!!', 'AA=A', imageSamples['image/png'] + '\n', Buffer.from('unknown').toString('base64')]) {
+      expect(await executor.execute('never send text alone', { attachments: [{ type: 'image', data, mimeType: 'image/png' }] }))
+        .toMatchObject({ success: false, error: expect.stringContaining('Invalid image attachment') });
+    }
+    expect(transport.prompt).not.toHaveBeenCalled();
+    expect(transport.destroy).toHaveBeenCalledTimes(destroyed);
+    expect((await executor.execute('next')).success).toBe(true);
+    expect(executor.getSessionId()).toBe(session);
+    expect(transport.prompt).toHaveBeenCalledTimes(1);
   });
 
   it('confirms native-default controls and fences mismatched live confirmation without erasing history', async () => {

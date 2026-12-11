@@ -13,6 +13,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 - Corrected deployment, protocol, security, backend-switching, and release instructions; marked superseded plans and test reports as historical.
 
+## [1.6.328] - 2026-12-11
+
+### Fixed
+- Derive inbound Feishu image MIME types from downloaded signatures instead of labeling all images as PNG. Reject the entire message with a visible notice if any image is missing or unrecognized.
+- Normalize image MIME at AGY and shared ACP prompt boundaries, including JPEG attachments mislabeled by older Routers. Reject malformed base64 and unknown signatures before prompt dispatch, without dropping images or changing the strict output-image validation and size policy.
+
 ## [1.6.327] - 2026-12-09
 
 ### Fixed

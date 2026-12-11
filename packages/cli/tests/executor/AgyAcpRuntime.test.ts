@@ -1,3 +1,4 @@
+import { imageSamples } from '../fixtures/imageSamples';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import fs from 'fs/promises';
 import { createHash, randomUUID } from 'crypto';
@@ -4753,12 +4754,42 @@ describe('AGY production fresh-session entry (synthetic native records)', () => 
     };
     expect(await runtime.execute('worker task', {})).toMatchObject({ success: false, error: 'AGY native turn failed.' });
   });
-  it('forwards image blocks and text exactly once with activity on ordinary worker chat', async () => {
-    const { runtime } = initialRuntime({ worker: true }); await runtime.start(); const client = last();
+  it('rejects malformed image input before startup and leaves the next turn usable', async () => {
+    const { runtime } = initialRuntime({ worker: true });
+    const count = native.clients.length;
+    for (const data of ['', '!!!!', 'AA=A', imageSamples['image/png'] + '\n', Buffer.from('unknown').toString('base64')]) {
+      await expect(runtime.execute('never send alone', { attachments: [{ type: 'image', data, mimeType: 'image/png' }] }))
+        .rejects.toThrow('Invalid image attachment');
+    }
+    expect(native.clients).toHaveLength(count);
+    expect((await runtime.execute('next', {})).success).toBe(true);
+    expect(last().prompts).toEqual(['next']);
+  });
+
+  it('rejects invalid images on a live host without fencing or dispatching a partial turn', async () => {
+    const { runtime } = initialRuntime({ worker: true });
+    expect((await runtime.execute('first', {})).success).toBe(true);
+    const client = last(); const prompt = vi.spyOn(client, 'prompt');
+    await expect(runtime.execute('never send alone', { attachments: [
+      { type: 'image', data: imageSamples['image/png'], mimeType: 'image/png' },
+      { type: 'image', data: '!!!!', mimeType: 'image/png' },
+    ] })).rejects.toThrow('Invalid image attachment');
+    expect(prompt).not.toHaveBeenCalled();
+    expect(runtime.blocked).toBeUndefined();
+    expect((await runtime.execute('next', {})).success).toBe(true);
+    expect(last()).toBe(client);
+    expect(client.prompts).toEqual(['first', 'next']);
+  });
+
+  it.each([false, true])('forwards image blocks exactly once on main/worker chat (worker=%s)', async worker => {
+    const { runtime } = initialRuntime({ worker }); await runtime.start(); const client = last();
     const prompt = vi.spyOn(client, 'prompt'); const stream = vi.fn(), activity = vi.fn();
     await runtime.execute('image task', { onStream: stream, onActivity: activity,
-      attachments: [{ type: 'image', data: 'c3ludGhldGlj', mimeType: 'image/png' }] });
-    expect(prompt.mock.calls[0][1]).toEqual([{ type: 'text', text: 'image task' }, { type: 'image', data: 'c3ludGhldGlj', mimeType: 'image/png' }]);
+      attachments: [{ type: 'image', data: imageSamples['image/jpeg'], mimeType: 'image/png' },
+        { type: 'image', data: imageSamples['image/png'], mimeType: 'image/png' }] });
+    expect(prompt.mock.calls[0][1]).toEqual([{ type: 'text', text: 'image task' },
+      { type: 'image', data: imageSamples['image/jpeg'], mimeType: 'image/jpeg' },
+      { type: 'image', data: imageSamples['image/png'], mimeType: 'image/png' }]);
     expect(stream).toHaveBeenCalledOnce(); expect(activity).toHaveBeenCalled();
   });
 

@@ -1,3 +1,4 @@
+import { normalizeIncomingImage } from '../../utils/IncomingImage';
 import { parseAcpSelectOptions } from '../AcpExecutor';
 import fs from 'fs/promises';
 import { isDeepStrictEqual } from 'node:util';
@@ -666,6 +667,7 @@ export class AgyAcpRuntime {
 
   async execute(prompt: string, options: ExecuteOptions, confirmHuman?: () => void,
     questionAuth?: RecoveryQuestionAuthority): Promise<ExecuteResult> {
+    const images = (options.attachments ?? []).filter(item => item.type === 'image').map(normalizeIncomingImage);
     await this.start();
     if (this.workerAbort) throw new Error('The aborted AGY worker requires confirmed retirement.');
     if (this.busy) throw new Error('AGY foreground turn or native request is already active.');
@@ -698,7 +700,7 @@ export class AgyAcpRuntime {
       if (options.timeout && options.timeout > 0) timer = setTimeout(() => this.cancelForeground(), options.timeout);
       this.options.beforePrompt?.();
       const blocks = [{ type: 'text', text: options.resolvePrompt?.(this.sessionId ?? null) ?? prompt },
-        ...(options.attachments ?? []).filter(item => item.type === 'image').map(item => ({ type: 'image', data: item.data, mimeType: item.mimeType }))];
+        ...images];
       if (confirmHuman) this.restore!.run(confirmHuman);
       this.prompted = true;
       const dispatch = (input: AcpContentBlock[]) => {

@@ -1,3 +1,4 @@
+import { imageSamples } from '../../cli/tests/fixtures/imageSamples';
 import { UnifiedThreadManager } from '../src/binding/UnifiedThreadManager';
 import { scheduledResultIntro } from '../src/utils/ScheduledResultCard';
 import { describe, it, expect, beforeEach, vi, afterEach } from 'vitest';
@@ -3090,6 +3091,12 @@ describe('FeishuLongConnHandler', () => {
       expect(parse('post', content)).toBe('inspect this');
     });
 
+    it('retains malformed embedded images for visible rejection instead of dropping them', () => {
+      expect((handler as any).parsePostContent({ content: JSON.stringify({
+        content: [[{ tag: 'text', text: 'inspect this' }, { tag: 'img' }]],
+      }) })).toEqual({ content: 'inspect this', imageKeys: [''] });
+    });
+
     it('returns empty string for malformed JSON', () => {
       expect(
         (handler as any).parseMessageContent({ message_type: 'text', content: 'not-json' })
@@ -3180,14 +3187,55 @@ describe('FeishuLongConnHandler', () => {
       expect(mockClient.im.image.create).not.toHaveBeenCalled();
     });
 
+    it.each(['image', 'post'])('uses JPEG bytes for %s attachment MIME', async messageType => {
+      const data = imageSamples['image/jpeg'];
+      mockClient.im.messageResource.get.mockResolvedValue({ writeFile: (file: string) => fs.writeFile(file, Buffer.from(data, 'base64')) });
+      const forward = vi.spyOn(handler as any, 'handleRegularCommand').mockResolvedValue(undefined);
+      await (handler as any).handleMessageEvent({
+        message: { message_id: 'synthetic-image', message_type: messageType,
+          content: JSON.stringify(messageType === 'image' ? { image_key: 'synthetic-key' }
+            : { content: [[{ tag: 'text', text: 'inspect' }, { tag: 'img', image_key: 'synthetic-key' }]] }) },
+        sender: { sender_id: { open_id: 'synthetic-user' } },
+      });
+      expect(forward).toHaveBeenCalledOnce();
+      expect(forward.mock.calls[0][6]).toEqual([{ type: 'image', data, mimeType: 'image/jpeg' }]);
+    });
+
+    it.each(Object.entries(imageSamples))('downloads supported %s without transcoding', async (mimeType, data) => {
+      const writeFile = vi.fn((file: string) => fs.writeFile(file, Buffer.from(data, 'base64')));
+      mockClient.im.messageResource.get.mockResolvedValue({ writeFile });
+      expect(await (handler as any).downloadFeishuImage('synthetic-message', 'synthetic-image'))
+        .toEqual({ type: 'image', data, mimeType });
+      await expect(fs.access(writeFile.mock.calls[0][0])).rejects.toThrow();
+    });
+
+    it.each(['image', 'post'])('rejects empty, unknown or failed %s images without text-only dispatch', async messageType => {
+      const forward = vi.spyOn(handler as any, 'handleRegularCommand').mockResolvedValue(undefined);
+      const reply = vi.spyOn(handler as any, 'replyToMessage').mockResolvedValue(undefined);
+      for (const payload of [Buffer.alloc(0), Buffer.from('not an image'), Buffer.from('89504e', 'hex'), null]) {
+        const writeFile = vi.fn((file: string) => fs.writeFile(file, payload!));
+        mockClient.im.messageResource.get.mockResolvedValue(payload === null ? null : { writeFile });
+        await (handler as any).handleMessageEvent({
+          message: { message_id: 'synthetic-invalid', message_type: messageType,
+            content: JSON.stringify(messageType === 'image' ? { image_key: 'synthetic-key' }
+              : { content: [[{ tag: 'text', text: 'do not send alone' }, { tag: 'img', image_key: 'synthetic-key' }]] }) },
+          sender: { sender_id: { open_id: 'synthetic-user' } },
+        });
+        if (writeFile.mock.calls.length) await expect(fs.access(writeFile.mock.calls[0][0])).rejects.toThrow();
+      }
+      expect(forward).not.toHaveBeenCalled();
+      expect(reply).toHaveBeenCalledTimes(4);
+      expect(reply).toHaveBeenLastCalledWith('synthetic-invalid', expect.stringContaining('This message was not sent to the backend'));
+    });
+
     it('downloads image resources through the SDK writeFile API', async () => {
-      const imageData = Buffer.from('test-image-data');
+      const imageData = Buffer.from(imageSamples['image/png'], 'base64');
       const writeFile = vi.fn().mockImplementation((filePath: string) => fs.writeFile(filePath, imageData));
       mockClient.im.messageResource.get.mockResolvedValue({ writeFile });
 
       const encoded = await (handler as any).downloadFeishuImage('msg_image_123', 'img_key_123');
 
-      expect(encoded).toBe(imageData.toString('base64'));
+      expect(encoded).toEqual({ type: 'image', data: imageData.toString('base64'), mimeType: 'image/png' });
       expect(writeFile).toHaveBeenCalledOnce();
       expect(mockClient.im.messageResource.get).toHaveBeenCalledWith({
         path: { message_id: 'msg_image_123', file_key: 'img_key_123' },
@@ -3197,7 +3245,7 @@ describe('FeishuLongConnHandler', () => {
     });
 
     it('forwards text and embedded post images in the same command', async () => {
-      vi.spyOn(handler as any, 'downloadFeishuImage').mockResolvedValue('encoded-image');
+      vi.spyOn(handler as any, 'downloadFeishuImage').mockResolvedValue({ type: 'image', data: imageSamples['image/png'], mimeType: 'image/png' });
       const handleRegularCommandSpy = vi.spyOn(handler as any, 'handleRegularCommand').mockResolvedValue(undefined);
       const data = {
         message: {
@@ -3223,18 +3271,19 @@ describe('FeishuLongConnHandler', () => {
         undefined,
         false,
         undefined,
-        [{ type: 'image', data: 'encoded-image', mimeType: 'image/png' }],
+        [{ type: 'image', data: imageSamples['image/png'], mimeType: 'image/png' }],
         undefined,
         undefined,
         true, undefined, undefined
       );
     });
 
-    it('forwards available images from wrapped posts when one download fails', async () => {
+    it('rejects the whole wrapped post when one image download fails', async () => {
       vi.spyOn(handler as any, 'downloadFeishuImage')
         .mockResolvedValueOnce(null)
-        .mockResolvedValueOnce('second-image');
+        .mockResolvedValueOnce({ type: 'image', data: imageSamples['image/png'], mimeType: 'image/png' });
       const handleRegularCommandSpy = vi.spyOn(handler as any, 'handleRegularCommand').mockResolvedValue(undefined);
+      const reply = vi.spyOn(handler as any, 'replyToMessage').mockResolvedValue(undefined);
       const data = {
         message: {
           message_type: 'post',
@@ -3253,18 +3302,8 @@ describe('FeishuLongConnHandler', () => {
 
       await (handler as any).handleMessageEvent(data);
 
-      expect(handleRegularCommandSpy).toHaveBeenCalledWith(
-        'ou_123',
-        'msg_post_images',
-        'Describe this image',
-        undefined,
-        false,
-        undefined,
-        [{ type: 'image', data: 'second-image', mimeType: 'image/png' }],
-        undefined,
-        undefined,
-        true, undefined, undefined
-      );
+      expect(handleRegularCommandSpy).not.toHaveBeenCalled();
+      expect(reply).toHaveBeenCalledWith('msg_post_images', expect.stringContaining('Image not received'));
     });
 
     it('should ignore unsupported folder messages', async () => {

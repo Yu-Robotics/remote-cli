@@ -1,3 +1,4 @@
+import { imageSamples } from '../fixtures/imageSamples';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import fs from 'fs';
 import os from 'os';
@@ -304,7 +305,7 @@ describe('DshExecutor', () => {
     customize = t => t.loadSession.mockRejectedValue(new Error('session is not resumable: session-0'));
     executor = create();
     await executor.listModels();
-    expect(await executor.execute('image', { attachments: [{ type: 'image', data: 'AA==', mimeType: 'image/png' }] }))
+    expect(await executor.execute('image', { attachments: [{ type: 'image', data: imageSamples['image/png'], mimeType: 'image/png' }] }))
       .toMatchObject({ success: false });
     expect(current().prompt).not.toHaveBeenCalled();
     expect(await executor.execute('text')).toMatchObject({ success: true, output: expect.stringContaining('new session') });
@@ -367,11 +368,11 @@ describe('DshExecutor', () => {
   });
 
   it('rejects the whole image prompt without silently dropping attachments', async () => {
-    expect(await executor.execute('look', { attachments: [{ type: 'image', data: 'AA==', mimeType: 'image/png' }] })).toMatchObject({ success: false, error: expect.stringContaining('No part') });
+    expect(await executor.execute('look', { attachments: [{ type: 'image', data: imageSamples['image/png'], mimeType: 'image/png' }] })).toMatchObject({ success: false, error: expect.stringContaining('No part') });
     expect(current().prompt).not.toHaveBeenCalled();
     await executor.destroy(); images = true; executor = create();
-    expect(await executor.execute('look', { attachments: [{ type: 'image', data: 'AA==', mimeType: 'image/png' }] })).toMatchObject({ success: true });
-    expect(current().prompt.mock.calls[0][1]).toEqual([{ type: 'text', text: 'look' }, { type: 'image', data: 'AA==', mimeType: 'image/png' }]);
+    expect(await executor.execute('look', { attachments: [{ type: 'image', data: imageSamples['image/png'], mimeType: 'image/png' }] })).toMatchObject({ success: true });
+    expect(current().prompt.mock.calls[0][1]).toEqual([{ type: 'text', text: 'look' }, { type: 'image', data: imageSamples['image/png'], mimeType: 'image/png' }]);
   });
 
   it('reports only validated context occupancy, not invented billing tokens', async () => {

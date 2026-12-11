@@ -12,6 +12,7 @@ import { WebSocketClient } from '../../src/client/WebSocketClient';
 import { ConfigManager } from '../../src/config/ConfigManager';
 import { ThreadManager } from '../../src/thread/ThreadManager';
 import { ThreadExecutorPool } from '../../src/thread/ThreadExecutorPool';
+import { imageSamples } from '../fixtures/imageSamples';
 const fixture = vi.hoisted(() => ({ home: '', runtimes: [] as any[], startup: false, close: false, wait: undefined as Promise<void> | undefined,
   promptWait: undefined as Promise<void> | undefined, saved: undefined as Promise<void> | undefined, result: { success: true, output: 'Synthetic output' }, id: 0 }));
 vi.mock('os', async load => { const actual = await load<typeof import('os')>(); return { ...actual, homedir: () => fixture.home, default: { ...actual, homedir: () => fixture.home } }; });
@@ -99,6 +100,14 @@ describe('AGY ACP-only executor policies', () => {
     fixture.startup = true;
     await expect(executor.execute('task')).rejects.toThrow('startup'); expect(spawn).not.toHaveBeenCalled();
     expect(fs.existsSync(pointer())).toBe(false);
+  });
+  it('rejects malformed images before starting ACP or consuming handoff state', async () => {
+    for (const data of ['', '!!!!', Buffer.from('unknown').toString('base64')]) {
+      await expect(executor.execute('do not submit', {
+        attachments: [{ type: 'image', data, mimeType: 'image/png' }],
+      })).rejects.toThrow('Invalid image attachment');
+    }
+    expect(fixture.runtimes).toHaveLength(0);
   });
   it.each([false, true])('passes private HOME, settings and approval policy to ACP (%s)', async automatic => {
     executor = make({ model: 'chosen', effort: 'high', autoApprove: automatic });
@@ -266,7 +275,7 @@ describe('AGY ACP-only executor policies', () => {
     await expect(executor.setWorkingDirectory(path.dirname(fixture.home))).rejects.toThrow();
   });
   it('preserves supported images for the ACP runtime and does not manufacture output', async () => {
-    const attachment = { type: 'image' as const, data: 'synthetic', mimeType: 'image/png' };
+    const attachment = { type: 'image' as const, data: imageSamples['image/png'], mimeType: 'image/png' };
     await executor.execute('image', { attachments: [attachment] }); expect(last().optionsSeen[0].attachments).toEqual([attachment]);
   });
   it('runs account helpers and model catalog separately from conversation execution', async () => {

@@ -1,3 +1,4 @@
+import { sniffImageMime } from '../utils/ImageMime';
 import { THREADS_PER_REPLY, buttonRows, packButtonRuns, threadButtonLabel, orderThreadsForDisplay, newThreadPresentation } from './ThreadButtonLayout';
 import { cardNodes } from '../binding/AdaptiveDeviceLayout';
 import { UnifiedThreadManager, managerOpener } from '../binding/UnifiedThreadManager';
@@ -387,34 +388,25 @@ export class FeishuLongConnHandler {
       let content = '';
       let attachments: Attachment[] | undefined;
 
-      if (message.message_type === 'image') {
-        console.log(`[FeishuHandler] Received image message, msgId=${messageId}`);
-        const imageKey = JSON.parse(message.content).image_key;
-        if (imageKey) {
-          const imageBase64 = await this.downloadFeishuImage(messageId, imageKey);
-          if (imageBase64) {
-            attachments = [{
-              type: 'image',
-              data: imageBase64,
-              mimeType: 'image/png', // Feishu SDK usually returns PNG for resources
-            }];
-            content = 'Describe this image'; // Default prompt for standalone images
+      if (message.message_type === 'image' || message.message_type === 'post') {
+        const parsed = message.message_type === 'post' ? this.parsePostContent(message) : undefined;
+        content = parsed?.content ?? '';
+        let imageKeys = parsed?.imageKeys;
+        if (!imageKeys) {
+          try {
+            imageKeys = [JSON.parse(message.content).image_key];
+          } catch {
+            imageKeys = [''];
           }
         }
-      } else if (message.message_type === 'post') {
-        const parsedPost = this.parsePostContent(message);
-        content = parsedPost.content;
-        const downloadedImages = await Promise.all(
-          parsedPost.imageKeys.map((imageKey) => this.downloadFeishuImage(messageId, imageKey))
-        );
-        attachments = downloadedImages
-          .filter((data): data is string => data !== null)
-          .map((data) => ({ type: 'image' as const, data, mimeType: 'image/png' }));
-        if (attachments.length === 0) {
-          attachments = undefined;
-        } else if (!content) {
-          content = 'Describe this image';
+        const downloaded = await Promise.all(imageKeys.map(imageKey =>
+          typeof imageKey === 'string' && imageKey ? this.downloadFeishuImage(messageId, imageKey) : Promise.resolve(null)));
+        if (downloaded.some(image => image === null)) {
+          await this.replyToMessage(messageId, 'Image not received: an image could not be downloaded or has an empty or unsupported image payload. Please resend it. This message was not sent to the backend.');
+          return;
         }
+        attachments = downloaded.length ? downloaded as Attachment[] : undefined;
+        if (attachments?.length && !content) content = 'Describe this image';
       } else {
         content = this.parseMessageContent(message);
       }
@@ -496,8 +488,8 @@ export class FeishuLongConnHandler {
         .trim();
       const imageKeys = paragraphs
         .flatMap((nodes: any[]) => nodes)
-        .filter((node: any) => node.tag === 'img' && typeof node.image_key === 'string' && node.image_key.length > 0)
-        .map((node: any) => node.image_key);
+        .filter((node: any) => node?.tag === 'img')
+        .map((node: any) => typeof node.image_key === 'string' ? node.image_key : '');
 
       return { content, imageKeys };
     } catch {
@@ -1306,9 +1298,9 @@ Examples:
   }
 
   /**
-   * Download image from Feishu and return as base64 string
+   * Download an image and label its bytes by signature, without decoding or transcoding.
    */
-  private async downloadFeishuImage(messageId: string, imageKey: string): Promise<string | null> {
+  private async downloadFeishuImage(messageId: string, imageKey: string): Promise<Attachment | null> {
     let temporaryDirectory: string | undefined;
     try {
       console.log(`[FeishuHandler] Downloading image resource: messageId=${messageId}, imageKey=${imageKey}`);
@@ -1331,7 +1323,9 @@ Examples:
       const temporaryPath = path.join(temporaryDirectory, 'attachment');
       await resource.writeFile(temporaryPath);
       const buffer = await fs.promises.readFile(temporaryPath);
-      return buffer.toString('base64');
+      const mimeType = sniffImageMime(buffer);
+      if (!mimeType) return null;
+      return { type: 'image', data: buffer.toString('base64'), mimeType };
     } catch (error: any) {
       console.error('[FeishuHandler] Failed to download Feishu image:', error?.message || error);
       return null;

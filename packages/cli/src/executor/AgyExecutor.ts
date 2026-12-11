@@ -23,6 +23,7 @@ import { isValidModelSlug, parseAgyModels } from './agy/AgyModels';
 import { isWorkerLaneExecutorId, type AgyWorkerAssignment } from '../delegation/DelegatedWorkerSessionStore';
 import type { AgyDeletionTarget } from '../delegation/AgySessionDeletion';
 import type { NativeDirectoryIdentity } from '../delegation/NativeSessionDeletion';
+import { normalizeIncomingImage } from '../utils/IncomingImage';
 
 export interface AgyExecutorOptions {
   model?: string;
@@ -1083,6 +1084,10 @@ export class AgyExecutor implements IExecutor {
   async execute(prompt: string, options: ExecuteOptions = {}): Promise<ExecuteResult> {
     if (this.settingsBlocked) throw new Error('Native settings are unconfirmed. Execution is blocked; use explicit context recovery.');
     if (this.isBusy() || this.isDestroyed) throw new Error('AGY executor is busy or destroyed.');
+    // Reject malformed image input before starting AGY or consuming a pending handoff.
+    for (const attachment of options.attachments ?? []) {
+      if (attachment?.type === 'image') normalizeIncomingImage(attachment);
+    }
     const pinned = options.hostScheduleSessionId;
     const recoverPinned = pinned !== undefined && !!options.beforeHostScheduleDispatch && !!options.resolvePrompt;
     if (pinned !== undefined) this.checkHostScheduleSession(pinned, undefined, recoverPinned);

@@ -1,3 +1,4 @@
+import { normalizeIncomingImage } from '../utils/IncomingImage';
 import { SettingsPreviewFile } from '../settings/SettingsPreviewFile';
 import { captureSettingsSelection, hasNoSettingsSelection } from '../settings/SettingsBootstrap';
 import { hasDelegationTools } from '../managed/contract';
@@ -806,10 +807,13 @@ export abstract class AcpExecutor implements IExecutor {
   private async executeQueued(prompt: string, options: ExecuteOptions): Promise<ExecuteResult> {
     const blocks: AcpContentBlock[] = [];
     if (prompt) blocks.push({ type: 'text', text: prompt });
-    for (const attachment of options.attachments ?? []) {
-      if (attachment.type === 'image') {
-        blocks.push({ type: 'image', data: attachment.data, mimeType: attachment.mimeType });
+    try {
+      for (const attachment of options.attachments ?? []) {
+        if (attachment.type === 'image') blocks.push(normalizeIncomingImage(attachment));
       }
+    } catch (error) {
+      // Bad input must not retire a healthy host or dispatch a text-only prompt.
+      return { success: false, error: (error as Error).message };
     }
     if (blocks.length === 0) return { success: false, error: 'Empty prompt' };
 

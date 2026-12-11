@@ -45,7 +45,7 @@ user request can receive a separate confirmation notice. A timeout is not proof 
 - **Illustrated Tips**: Browse Router-owned tutorials with `/tips`; copyable examples appear directly below usage instructions, with only Next, Mastered, and Settings controls. See [Illustrated Tips](../../README.md#illustrated-tips).
 - **Readable Code Changes**: Edit operations show collapsible, line-aware diff previews inside the existing progress card
 - **Multi-Backend Support**: Supports Claude Code, AGY CLI (Antigravity), Codex CLI (OpenAI), OpenCode CLI, Kimi Code CLI, ZCode, and Pi
-- **Image Input and Output**: Forward Feishu images to supported backends and return Codex native image output. All backends can return local images through file paths or Markdown image links; files must be inside an allowed directory and no larger than 2 MiB. AGY does not accept image input.
+- **Image Input and Output**: Forward Feishu images to supported backends and return Codex native image output. All backends can return local images through file paths or Markdown image links; files must be inside an allowed directory and no larger than 2 MiB. AGY ACP forwards image input; support depends on the selected native model.
 - **Multi-session (Threads)**: Create independent chat threads to parallelize tasks
 - **Persistent Process**: Long-running AI process with bidirectional streaming
 - **Automatic Updates**: Install the newer Router's exact version when idle. Manual clients keep running and use the update on their next start; supervised non-interactive clients exit for an immediate restart.
@@ -118,6 +118,8 @@ The client is normally installed and run directly on the developer's machine rat
 ## Installation
 
 Claude tool-result content blocks are normalized to text; embedded media and unknown payloads are not scanned for local files. Local image detection and forwarding are best-effort: failures do not fail the task or terminate the CLI. Web-result excerpts remain excluded from local-file scanning.
+
+From CLI and Router 1.6.328, incoming Feishu images are labeled from their PNG, JPEG, GIF, WebP, TIFF, BMP, or ICO signatures without transcoding. AGY and shared ACP executors also correct stale MIME labels from older Routers before dispatch. Empty, malformed base64, or unrecognized ACP image input is rejected; the Router rejects the whole message if any image cannot be downloaded or recognized, so text is never submitted alone after an image failure. Signature recognition is not full decoding, and native model format, capability, and size limits still apply. Output images keep their separate strict MIME matching and 2 MiB limit.
 
 CLI and Router 1.6.173 add direct forwarding for recognized successful Codex native image results, MCP image blocks, and dynamic-tool inline images. These images do not require a Markdown link. Native saved-file references use the same local directory policy as Markdown images. Structured extraction does not traverse arbitrary JSON path fields or publish image-view events, and remote URLs are not fetched. Ordinary tool-result text retains local-path detection; shell tools that return only text still need a local path or Markdown image link.
 
