@@ -197,10 +197,10 @@ it('keeps native completion authoritative when a denied call has no receipt', as
 
 it.each(['ordinary', 'invalid', 'denied', 'background'])(
   'joins an ordinary error with an out-of-order %s sibling in full history', async kind => {
-    const f = fixture();
+    const f = fixture(true);
     const pending = f.host.prompt([]);
     f.hook('PreInvocation');
-    const sibling = kind === 'denied' ? { name: 'manage_task', args: { Action: 'send_input', TaskId: 'unknown' } }
+    const sibling = kind === 'denied' ? { name: 'manage_task', args: { Action: 'send_input', TaskId: 'unknown', Input: 'test' } }
       : kind === 'background' ? { name: 'run_command', args: {} } : { name: 'read_file', args: {} };
     const failed = { name: 'search_web', args: { query: 'synthetic' } };
     f.rows.push({ step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', content: 'Checking both.', tool_calls: [sibling, failed] });

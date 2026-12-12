@@ -3,8 +3,8 @@ import path from 'path';
 import http from 'http';
 import { isDeepStrictEqual } from 'util';
 import { randomBytes, timingSafeEqual } from 'crypto';
-import { MAX_TRANSCRIPT, parseTranscript, type TranscriptRecord } from './transcript';
-import { openOutputFile } from '../../output/OutputSnapshots';
+import { checkTranscriptSize, readTranscriptChunks, transcriptLimitMessage, type TranscriptRecord } from './transcript';
+import { openVerifiedFile } from '../../output/OutputSnapshots';
 import { ownAgyHooks, type AgyHookLease } from './AgyHookOwnership';
 import type { HookDecision, HookPayload } from './AgySessionSchedules';
 
@@ -12,12 +12,9 @@ export const AGY_HOOK_EVENTS = ['SessionStart', 'PreInvocation', 'PreToolUse', '
 const MAX_BODY = 256 * 1024;
 
 async function readTranscriptContents(expected: string, current: () => boolean): Promise<TranscriptRecord[]> {
-  const file = openOutputFile(expected, current);
+  const file = openVerifiedFile(expected, current, checkTranscriptSize);
   try {
-    if (file.size > MAX_TRANSCRIPT) throw new Error('AGY transcript size unsupported.');
-    const chunks: Buffer[] = [];
-    for await (const chunk of file.chunks()) chunks.push(chunk);
-    return parseTranscript(Buffer.concat(chunks).toString('utf8'));
+    return await readTranscriptChunks(file.chunks());
   } finally { file.close(); }
 }
 
@@ -40,7 +37,7 @@ export class AgyHookRelay {
   private closed = false;
   constructor(private readonly home: string,
     private readonly accept: (event: string, payload: HookPayload, records: TranscriptRecord[]) => HookDecision,
-    private readonly fault: () => void) {
+    private readonly fault: (limit?: string) => void) {
     this.server.requestTimeout = 5000; this.server.headersTimeout = 5000;
     this.server.maxConnections = 16;
   }
@@ -99,8 +96,8 @@ export class AgyHookRelay {
       this.chain = next.catch(() => {});
       const result = await next;
       response.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify(result));
-    } catch {
-      this.fault(); response.writeHead(409).end();
+    } catch (error) {
+      this.fault(transcriptLimitMessage(error)); response.writeHead(409).end();
     }
   }
   private async read(locator: unknown, event: string, session = this.session): Promise<TranscriptRecord[]> {

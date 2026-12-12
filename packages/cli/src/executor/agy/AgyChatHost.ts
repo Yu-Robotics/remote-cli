@@ -5,7 +5,8 @@ import type { AcpContentBlock } from '../acp/AcpTypes';
 import type { AgyCommandTasks } from './AgyCommandTasks';
 import { AgySessionSchedules, type HookPayload } from '../../scheduling/agy/AgySessionSchedules';
 import { creationReceipt, nativeWake, receiptText, type TranscriptRecord } from '../../scheduling/agy/transcript';
-import { agyScheduleRejection, nativeScheduleDenial, agyDispatchConflicts, agyUnknownToolRejection, agyValidationRejection, type AgyDispatchUpdate, type AgyValidationRejection } from './AgyValidationRejection';
+import { agyControlRejection, managementDenialMessage, nativeScheduleDenial, supportedManagementRequest,
+  agyDispatchConflicts, agyUnknownToolRejection, agyValidationRejection, type AgyDispatchUpdate, type AgyValidationRejection } from './AgyValidationRejection';
 
 const listCall = { name: 'manage_task', args: { Action: 'list' } };
 const denialFailure = 'AGY tool denial enforcement is unconfirmed; explicit clear is required before reuse.';
@@ -60,7 +61,7 @@ export function restoreAgyToolErrors(records: TranscriptRecord[], digest: string
     const proof = toolErrorAt(records, index);
     if (!proof) throw new Error(foregroundFailure);
     // Expected native schedule rejections need no foreground tool-error grant.
-    if (agyScheduleRejection(proof.planner, receipt)) continue;
+    if (agyControlRejection(proof.planner, receipt)) continue;
     errors.push(proof);
   }
   if (!errors.length || toolErrorDigest(errors) !== digest) throw new Error('AGY checkpoint tool evidence changed.');
@@ -85,7 +86,7 @@ export class AgyChatHost {
   private failure?: string;
   // Live evidence only. A newly loaded session cannot inherit these exceptions.
   private readonly managementDenials = new Map<number, { reason: string; planner: TranscriptRecord }>();
-  private pendingDenialStep?: number;
+  private readonly pendingDenials = new Set<number>();
   private requiredTerminal?: string;
   private readonly ordinaryCalls = new Map<number, { call: unknown; planner: TranscriptRecord; error?: string; expectedReceipt?: string; posted?: boolean }>();
   private readonly toolErrors = new Map<number, ToolError>();
@@ -115,21 +116,24 @@ export class AgyChatHost {
 
   private restrictReuse(reason: string): void { this.restrictAutomation(reason); }
 
-  private rejectedSchedule(row: TranscriptRecord): boolean {
-    return agyScheduleRejection(toolPlanner(this.records, this.records.length - 1, row.step_index), row);
+  private rejectedControl(row: TranscriptRecord): boolean {
+    return agyControlRejection(toolPlanner(this.records, this.records.length - 1, row.step_index), row);
   }
-  get reusable(): boolean { return !this.policyFailure && !this.monitor.status.blocked && !this.blocked && this.pendingDenialStep === undefined && !this.records.some(row =>
+  get reusable(): boolean { return !this.policyFailure && !this.monitor.status.blocked && !this.blocked && !this.pendingDenials.size && !this.records.some(row =>
     creationReceipt(row, this.sessionId, row.step_index) || nativeWake(row)
     || row.tool_calls?.some((call, offset) => (call as { name?: unknown } | null)?.name === 'schedule'
-      && !agyScheduleRejection(row, this.records.find(receipt => receipt.step_index === row.step_index + offset + 1)))
+      && !agyControlRejection(row, this.records.find(receipt => receipt.step_index === row.step_index + offset + 1)))
     || row.type === 'GENERIC' && row.status !== 'DONE' && !this.managementDenials.has(row.step_index)
-      && !this.toolErrors.has(row.step_index) && !this.rejectedSchedule(row)); }
+      && !this.toolErrors.has(row.step_index) && !this.rejectedControl(row)); }
   get restrictedToHuman(): boolean { return !!this.policyFailure; }
   get hasForegroundToolErrors(): boolean { return this.toolErrors.size > 0; }
   checkpointToolErrors(): string | undefined {
     return this.hasForegroundToolErrors ? toolErrorDigest([...this.toolErrors.values()]) : undefined;
   }
-  get liveManagement(): boolean { return this.managementDenials.size > 0 || this.admittedMutation; }
+  get liveManagement(): boolean { return this.admittedMutation; }
+  expectsDenial(step: unknown): boolean {
+    return this.mainHost && this.active && !this.policyFailure && this.pendingDenials.has(step as number);
+  }
   private active = false;
   private cancelled = false;
   private rejectCancel?: (error: Error) => void;
@@ -189,7 +193,7 @@ export class AgyChatHost {
       || payload.fullyIdle === false && !commands?.outstandingCount)) this.restrictReuse('AGY native foreground still has active work.');
     const start = this.turnStart ?? Infinity;
     if (event === 'Stop' && this.active && records.some(row => row.step_index >= start
-      && (this.toolErrors.has(row.step_index) || this.rejectedSchedule(row)))) {
+      && (this.toolErrors.has(row.step_index) || this.rejectedControl(row)))) {
       const last = records.at(-1);
       const settled = payload.fullyIdle === true || payload.fullyIdle === false && !!commands?.outstandingCount;
       if (payload.continuationActive !== false || !settled) this.restrictReuse(foregroundFailure);
@@ -259,22 +263,20 @@ export class AgyChatHost {
           this.admittedMutation = true;
           return { decision: 'allow' as const };
         }
-        const message = 'This native task management request is unavailable in ordinary chat';
-        const reason = message + ' (' + randomUUID() + ').';
-        this.requiredTerminal = denialFailure;
-        this.managementDenials.set(step, { planner: structuredClone(planner), reason });
-        this.pendingDenialStep = step;
-        return { decision: 'deny' as const, reason };
+        decision = { decision: 'deny', reason: managementDenialMessage + ' (' + randomUUID() + ').' };
       }
-      // Denying native scheduling is expected on a CLI-timed chat. Wait for
-      // its terminal rejection instead of permanently revoking automation here.
-      // Missing, successful or running receipts still fail reusable below.
-      if (!(this.mainHost && this.active && !this.cancelled && !duplicateTool && !this.blocked && start !== undefined
-        && Number.isSafeInteger(step) && step > start && call?.name === 'schedule'
+      // Each refusal must settle in its own planner slot, including parallel calls.
+      if (this.mainHost && this.active && !this.cancelled && !duplicateTool && !this.blocked && start !== undefined
+        && Number.isSafeInteger(step) && step > start && (call?.name === 'schedule' && decision.reason === nativeScheduleDenial
+          || call?.name === 'manage_task' && supportedManagementRequest(call.args)
+            && (decision.reason === nativeScheduleDenial || decision.reason?.startsWith(managementDenialMessage)))
         && typeof call.id === 'string' && call.id.length > 0 && call.id.length <= 256
-        && decision.reason === nativeScheduleDenial && planner?.status === 'DONE'
+        && planner?.status === 'DONE'
         && planner.step_index >= start
-        && isDeepStrictEqual(planner.tool_calls?.[step - planner.step_index - 1], { name: call.name, args: call.args }))) {
+        && isDeepStrictEqual(planner.tool_calls?.[step - planner.step_index - 1], { name: call.name, args: call.args })) {
+        this.managementDenials.set(step, { planner: structuredClone(planner), reason: decision.reason });
+        this.pendingDenials.add(step);
+      } else {
         this.restrictAutomation(denialFailure);
       }
     }
@@ -314,7 +316,7 @@ export class AgyChatHost {
           && isDeepStrictEqual(proof.planner, pending.planner)
           && receiptText(row) === 'Encountered error in step execution: ' + pending.error) {
           if (proof.siblings?.some(sibling => !this.toolErrors.has(sibling.step_index) && !this.managementDenials.has(sibling.step_index)
-            && !agyScheduleRejection(proof.planner, sibling)
+            && !agyControlRejection(proof.planner, sibling)
             && (!this.observedTools.has(sibling.step_index) || !this.postedTools.has(sibling.step_index)
               && !(this.nativeForeground && sibling.status === 'RUNNING' && commands?.witnessedReceipt(sibling))))) {
             this.restrictReuse(foregroundFailure);
@@ -400,16 +402,20 @@ export class AgyChatHost {
   }
   private verifyManagementDenials(event: string, payload: HookPayload, records: TranscriptRecord[]): void {
     // The relay supplies unique, ordered steps from this session's anchored native transcript.
-    let confirmed = 0;
-    for (const row of records) {
-      const denial = this.managementDenials.get(row.step_index);
-      if (!denial) continue;
-      if (isDeepStrictEqual(records.find(r => r.step_index === denial.planner.step_index), denial.planner) && row.source === 'MODEL' && row.type === 'GENERIC' && row.status === 'ERROR' && !row.tool_calls?.length
-        && receiptText(row) === 'Encountered error in step execution: tool call denied by pre-tool hook: ' + denial.reason) confirmed++;
+    const byStep = new Map(records.map(row => [row.step_index, row]));
+    for (const [step, denial] of this.managementDenials) {
+      const row = byStep.get(step);
+      if (!isDeepStrictEqual(byStep.get(denial.planner.step_index), denial.planner)
+        || (event === 'PreToolUse' || event === 'PostToolUse') && payload.stepIdx === step) {
+        this.restrictAutomation(denialFailure); return;
+      }
+      if (row && agyControlRejection(denial.planner, row)
+        && receiptText(row) === 'Encountered error in step execution: tool call denied by pre-tool hook: ' + denial.reason) {
+        this.pendingDenials.delete(step);
+      } else if (!this.pendingDenials.has(step) || ['PostInvocation', 'Stop', 'PreInvocation'].includes(event)) {
+        this.restrictAutomation(denialFailure); return;
+      }
     }
-    if ((confirmed !== this.managementDenials.size && (this.pendingDenialStep === undefined || ['PostInvocation', 'Stop', 'PreInvocation'].includes(event)))
-      || (event === 'PreToolUse' || event === 'PostToolUse') && this.managementDenials.has(payload.stepIdx as number)) this.restrictAutomation(denialFailure);
-    if (confirmed === this.managementDenials.size) this.pendingDenialStep = undefined;
   }
   /** At an explicit worker abort there may be no Stop to perform the usual hook coverage check. */
   hasForegroundToolCoverage(rows: TranscriptRecord[]): boolean {

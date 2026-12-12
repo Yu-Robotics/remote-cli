@@ -14,6 +14,20 @@ From CLI 1.6.204, Claude Code model aliases show the alias name followed by the 
 
 From CLI 1.6.314, Linux service commands accept systemd output that omits empty stop-command lists, avoiding false shutdown-policy errors on generated units. Custom stop commands and incompatible signal or timeout settings still block the operation. Update the CLI to receive this fix; a Router-only update does not activate it.
 
+From CLI 1.6.330, a confirmed native task-management refusal can leave
+later timers eligible. On the first turn after recovery, an authenticated
+background command exit can settle the original running receipt. Tool
+progress on the active AGY session refreshes its inactivity timeout.
+After a reconnected main process exits, a fresh authenticated message
+can resume the original chat once its process group is retired.
+If loading a worker session fails, a new assignment can reuse the original
+session after confirmed group exit and verification of the session pointer,
+database identity and ownership. The failed assignment stays unsettled.
+Live hooks and saved sessions read AGY history in chunks. Histories over
+8 MiB can resume without deleting old messages. The limits are 64 MiB per
+snapshot, 8 MiB per JSON line and 20,000 records. A limit error preserves
+the original history.
+
 From CLI 1.6.329, a rejected native `schedule` attempt no longer permanently
 blocks later CLI-owned timers. Existing histories and live parallel calls accept
 the exact native hook-denial terminal in its assigned tool slot, without a new

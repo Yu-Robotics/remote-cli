@@ -1,9 +1,10 @@
-import { parseAgyCommandCompletion } from './AgyCommandCompletion';
+import { agyCommandLog, parseAgyCommandCompletion } from './AgyCommandCompletion';
+import type { AgyCommandTasks } from './AgyCommandTasks';
 import { validateScheduleId, validateSchedulePrompt, validateScheduleRule } from '../../scheduling/ScheduleCommand';
 import { isHostScheduleBackend } from '../../scheduling/ScheduleCapabilities';
 import type { ScheduleRule } from '../../scheduling/types';
 import { createHash } from 'crypto';
-import { agyScheduleRejection, agyUnknownToolRejection } from './AgyValidationRejection';
+import { agyControlRejection, agyUnknownToolRejection } from './AgyValidationRejection';
 import { MAX_RECORDS, NOTIFICATION_PREFIX, nativeWake, nativeRestartNotice, receiptText, type TranscriptRecord } from '../../scheduling/agy/transcript';
 
 /** Exact transcript prefix whose terminal history was verified before host timing resumed. */
@@ -117,26 +118,28 @@ function terminalReceipt(name: string, args: Record<string, unknown>, receipt: T
 }
 
 /** Verify contiguous native history containing settled calls or exact native unknown-tool rejections.
- * Native background receipts, wakes, foreign input, pending calls and unproven tool results fail closed.
+ * Background receipts and wakes require a live tracker with no pending commands.
  * Questions are only accepted from a live foreground suffix that answered them. */
-export function verifyAgyTerminalHistory(rows: TranscriptRecord[], start = 0, liveRecovery = false): void {
+export function verifyAgyTerminalHistory(rows: TranscriptRecord[], start = 0, liveRecovery = false, commands?: AgyCommandTasks): void {
   if (rows.length > MAX_RECORDS) throw new Error(unverified);
+  const settledCommands = liveRecovery && !commands?.pending ? commands : undefined;
   for (let index = 0; index < rows.length;) {
     const row = rows[index];
     if (row.step_index !== start + index) throw new Error(unverified);
-    if (plainRow(row)) { index++; continue; }
+    if (plainRow(row) || nativeWake(row) && settledCommands?.witnessedReceipt(row)) { index++; continue; }
     const calls = row.tool_calls;
     if (row.source !== 'MODEL' || row.type !== 'PLANNER_RESPONSE' || row.status !== 'DONE'
       || !calls?.length || calls.length > maxBatch) throw new Error(unverified);
     for (const [offset, call] of calls.entries()) {
       const receipt = rows[index + 1 + offset];
       if (receipt?.step_index !== row.step_index + 1 + offset) throw new Error(unverified);
-      if (agyUnknownToolRejection(row, receipt) || agyScheduleRejection(row, receipt)) continue;
+      if (agyUnknownToolRejection(row, receipt) || agyControlRejection(row, receipt)) continue;
       if (!record(call) || !exactKeys(call, ['name', 'args']) || typeof call.name !== 'string' || !record(call.args)) throw new Error(unverified);
       // toolSummary is native display metadata. Keep it in the history digest.
       const { toolSummary, ...args } = call.args;
-      if (toolSummary !== undefined && typeof toolSummary !== 'string'
-        || !terminalReceipt(call.name, args, receipt, liveRecovery)) throw new Error(unverified);
+      if (toolSummary !== undefined && typeof toolSummary !== 'string') throw new Error(unverified);
+      if (call.name === 'run_command' && receipt.status === 'RUNNING' && settledCommands?.witnessedExit(receipt, call.args)) continue;
+      if (!terminalReceipt(call.name, args, receipt, liveRecovery)) throw new Error(unverified);
     }
     index += 1 + calls.length;
   }
@@ -216,16 +219,16 @@ export function verifyAgyContextHistory(rows: TranscriptRecord[], scheduleId?: s
     i++;
     for (const call of calls) {
       const receipt = rows[i];
-      const rejected = receipt?.step_index === nextStep && agyUnknownToolRejection(row, receipt);
+      const rejected = receipt?.step_index === nextStep && (agyUnknownToolRejection(row, receipt) || agyControlRejection(row, receipt));
       if (rejected) { nextStep++; i++; continue; }
       if (!record(call) || !exactKeys(call, ['name', 'args']) || typeof call.name !== 'string' || !record(call.args)) throw new Error(unverified);
-      if (call.name === 'schedule' && (receipt?.step_index !== nextStep || !agyScheduleRejection(row, receipt))) throw new Error(unverified);
+      if (call.name === 'schedule') throw new Error(unverified);
       if (call.name === 'manage_task' && (row.status !== 'DONE' || !archivedManagement(call.args, receipt, sessionId, archivedCommands))) throw new Error(unverified);
       if (sessionId && call.name === 'run_command') {
         const id = sessionId + '/task-' + nextStep;
         const text = receiptText(receipt);
         const log = row.status === 'DONE' && receipt && ['RUNNING', 'DONE'].includes(receipt.status) && text?.startsWith(`Tool is running as a background task with task id: ${id}\nTask Description: `)
-          ? /\nTask logs are available at: (file:\/\/[^\r\n]+)/.exec(text)?.[1] : undefined;
+          ? agyCommandLog(text) : undefined;
         archivedCommands.set(id, { log, args: call.args, exited: false, mutation: false });
       }
       if (call.name.startsWith(scheduleTool)) {

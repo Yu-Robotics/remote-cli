@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { agyScheduleRejection, agyDispatchConflicts, agyValidationRejection } from '../../src/executor/agy/AgyValidationRejection';
+import { agyControlRejection, agyDispatchConflicts, agyValidationRejection } from '../../src/executor/agy/AgyValidationRejection';
 import type { TranscriptRecord } from '../../src/scheduling/agy/transcript';
 
 const P = '/synthetic/workspace/x.txt';
@@ -177,8 +177,8 @@ describe('native schedule terminal rejection', () => {
   const denied = () => ({ step_index: 2, source: 'MODEL', type: 'GENERIC', status: 'ERROR',
     content: 'Encountered error in step execution: tool call denied by pre-tool hook: Use the exact authorized native schedule operation.' });
   it('accepts the exact assigned terminal slot without schema or nonce requirements', () => {
-    expect(agyScheduleRejection(planner('schedule', { Prompt: 'fixture' }), denied())).toBe(true);
-    expect(agyScheduleRejection(planner('schedule', { toolSummary: 'fixture' }), denied())).toBe(true);
+    expect(agyControlRejection(planner('schedule', { Prompt: 'fixture' }), denied())).toBe(true);
+    expect(agyControlRejection(planner('schedule', { toolSummary: 'fixture' }), denied())).toBe(true);
   });
   it.each(['absent planner', 'absent receipt', 'source', 'type', 'status', 'no calls', 'too many calls', 'negative slot', 'fractional slot',
     'wrong name', 'array args', 'extra key', 'bad summary', 'receipt source', 'receipt type', 'receipt status', 'receipt calls', 'receipt content'])(
@@ -202,6 +202,6 @@ describe('native schedule terminal rejection', () => {
       else if (scenario === 'receipt status') r.status = 'DONE';
       else if (scenario === 'receipt calls') r.tool_calls = [{}];
       else r.content += ' changed';
-      expect(agyScheduleRejection(p, r)).toBe(false);
+      expect(agyControlRejection(p, r)).toBe(false);
     });
 });

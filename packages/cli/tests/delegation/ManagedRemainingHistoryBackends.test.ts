@@ -77,7 +77,9 @@ describe('managed AGY and DSH reset cleanup delivery', () => {
       const next = await manager.laneStore.acquire(first);
       expect(next.lane.id).toBe(first.id);
       await expect(manager.laneStore.claimAgyAssignment(first.id, generation - 1)).rejects.toThrow('unconfirmed');
-      expect(await manager.laneStore.claimAgyAssignment(first.id, generation)).toEqual({ target, generation });
+      expect(await manager.laneStore.claimAgyAssignment(first.id, generation)).toEqual({
+        target, generation, previousExitGeneration: generation === 1 ? undefined : generation - 1,
+      });
       await expect(manager.laneStore.claimAgyAssignment(first.id, generation)).rejects.toThrow('unconfirmed');
       await manager.laneStore.markShutdownConfirmed(first.id, generation, generation === 1);
       await manager.laneStore.markReady(first.id);

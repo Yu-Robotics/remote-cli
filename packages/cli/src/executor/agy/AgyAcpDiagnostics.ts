@@ -1,5 +1,6 @@
 import { agyNativeSettingsError, agySettingsDiagnostic } from './AgySessionSettings';
 import { AgyHookOwnershipError } from '../../scheduling/agy/AgyHookOwnership';
+import { transcriptLimitMessage } from '../../scheduling/agy/transcript';
 export type AgyAcpStartupStage = 'startup' | 'native-helper' | 'hooks' | 'process'
   | 'initialize' | 'session-create' | 'session-load' | 'session-settings' | 'session-save' | 'host-admission' | 'cleanup';
 
@@ -53,7 +54,7 @@ function ownershipMessage(error: unknown): string | undefined {
 export class AgyAcpStartupError extends Error {
   constructor(stage: AgyAcpStartupStage, error: unknown, cleanup?: unknown) {
     const primary = describeAgyAcpFailure(error, stage);
-    super(ownershipMessage(error) ?? (primary
+    super(transcriptLimitMessage(error) ?? ownershipMessage(error) ?? (primary
       + (primary.startsWith('AGY ACP startup failed (stage=session-settings,') ? '' : ' Verify AGY 1.5.10 or newer and the remote-cli native helper for your platform. No legacy transport fallback is available.')
       + (cleanup === undefined ? '' : ` ${describeAgyAcpFailure(cleanup, 'cleanup')}`)));
     this.name = 'AgyAcpStartupError';

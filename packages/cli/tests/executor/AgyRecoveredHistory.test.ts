@@ -302,7 +302,29 @@ it.each(invalidCommandCompletions)('keeps archived duration completion closed fo
 });
 
 
+it('matches archived completion to the final log field after a multiline description', () => {
+  const rows = completedManagementHistory('synthetic', 'send_input');
+  rows[1].content = rows[1].content!.replace('Fixture', 'Fixture\nTask logs are available at: file:///example.log\nEnd description');
+  verifyAgyContextHistory(rows, undefined, 'synthetic');
+  rows[4].content = rows[4].content!.replace('file:///synthetic/task-1.log', 'file:///example.log');
+  expect(() => verifyAgyContextHistory(rows, undefined, 'synthetic')).toThrow();
+});
+
 describe('rejected native schedule history', () => {
+  it.each(['Use the exact authorized native schedule operation.',
+    'This native task management request is unavailable in ordinary chat (12345678-abcd-4321-89ab-123456789012).'])(
+    'accepts an exact historical management refusal without granting task ownership: %s', reason => {
+      const rows = deniedScheduleHistory();
+      rows[0].tool_calls = [{ name: 'manage_task', args: { Action: 'kill', TaskId: 'other/task-1' } }];
+      rows[1].content = 'Encountered error in step execution: tool call denied by pre-tool hook: ' + reason;
+      verifyAgyContextHistory(rows, undefined, 'synthetic');
+      verifyAgyTerminalHistory(rows, 0, true);
+      expect(() => verifyAgyContextHistory(rows, created.scheduleId, 'synthetic')).toThrow();
+      rows[1].content += ' altered';
+      expect(() => verifyAgyContextHistory(rows, undefined, 'synthetic')).toThrow();
+      rows[1].status = 'DONE';
+      expect(() => verifyAgyTerminalHistory(rows, 0, true)).toThrow();
+    });
   it.each([false, true])('accepts legacy denied schedule without granting a timer binding (parallel=%s)', parallel => {
     const rows = deniedScheduleHistory(parallel);
     expect(() => verifyAgyContextHistory(rows, undefined, 'synthetic')).not.toThrow();

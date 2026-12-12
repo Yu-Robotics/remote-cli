@@ -1,4 +1,4 @@
-import { parseAgyCommandCompletion } from './AgyCommandCompletion';
+import { agyCommandLog, parseAgyCommandCompletion } from './AgyCommandCompletion';
 import { createHash, randomUUID } from 'crypto';
 import path from 'path';
 import { isDeepStrictEqual } from 'util';
@@ -22,7 +22,7 @@ export class AgyCommandTasks {
   private readonly scheduledTimeouts = new Set<number>();
   // Historical checkpoints restore receipt integrity only. This map is populated
   // exclusively by creation hooks/receipts observed by this runtime instance.
-  private readonly owned = new Map<number, { cwd: string; lastStatus?: 'RUNNING' | 'DONE'; exitCode?: number }>();
+  private readonly owned = new Map<number, { cwd: string; args: Record<string, unknown>; lastStatus?: 'RUNNING' | 'DONE'; exitCode?: number }>();
   private readonly statuses = new Map<number, { step: number; target: number; callId: string; posted: boolean; completedAtAdmission: boolean; cwd: string; error?: string }>();
   private statusHistory?: TranscriptRecord[];
   private readonly kills = new Map<number, { step: number; target: number; taskId: string; callId: string; cwd: string; posted: boolean; exitObserved: boolean; error?: string }>();
@@ -51,6 +51,10 @@ export class AgyCommandTasks {
   get observedBackgroundCommand(): boolean { return this.owned.size > 0; }
   /** Evidence from this live worker only. Never reconstruct management authority on load. */
   witnessedReceipt(row: TranscriptRecord): boolean { return this.receipts.get(row.step_index) === identity(row); }
+  witnessedExit(row: TranscriptRecord, args: unknown): boolean {
+    const owned = this.owned.get(row.step_index);
+    return owned?.exitCode !== undefined && this.witnessedReceipt(row) && isDeepStrictEqual(owned.args, args);
+  }
   witnessedForegroundCommand(step: number, args: unknown): boolean {
     const call = this.calls.get(step);
     return !!call && !call.scheduled && !call.postSeen && isDeepStrictEqual(call.args, args);
@@ -278,8 +282,6 @@ export class AgyCommandTasks {
       } else if (receiptText(row)?.startsWith(creationPrefix)) {
         const text = receiptText(row)!;
         const id = `${this.session}/task-${step}`;
-        const logLine = '\nTask logs are available at: ' + this.log(step);
-        const marker = text.lastIndexOf('\nTask logs are available at: ');
         // An authenticated foreground transcript can include another tool's native
         // background receipt. It supplies no command ownership or timer authority.
         if (ordinaryForeground && foreground && !this.calls.has(step) && creationReceipt(row, this.session, step)) {
@@ -287,11 +289,11 @@ export class AgyCommandTasks {
           continue;
         }
         if (!foreground || !this.calls.has(step) || row.status !== 'RUNNING' || row.tool_calls?.length
-          || !text.startsWith(creationPrefix + id + '\nTask Description: ') || marker < 0
-          || !text.startsWith(logLine, marker)
-          || !['', '\n'].includes(text.charAt(marker + logLine.length))) throw new Error('Unowned AGY command receipt.');
+          || !text.startsWith(creationPrefix + id + '\nTask Description: ')
+          || agyCommandLog(text) !== this.log(step)) throw new Error('Unowned AGY command receipt.');
         this.outstanding.add(step);
-        this.owned.set(step, { cwd: this.calls.get(step)!.cwd });
+        const { cwd, args } = this.calls.get(step)!;
+        this.owned.set(step, { cwd, args });
         if (this.calls.get(step)?.postSeen) this.posted.add(step);
         this.receipts.set(step, identity(row));
       } else if (nativeWake(row)) {

@@ -4,27 +4,82 @@ export interface TranscriptRecord {
   step_index: number; source: string; type: string; status: string;
   content?: string; tool_calls?: unknown[];
 }
-export const MAX_TRANSCRIPT = 8 * 1024 * 1024;
+export const MAX_TRANSCRIPT = 64 * 1024 * 1024;
+const MAX_LINE = 8 * 1024 * 1024;
 export const MAX_RECORDS = 20_000;
 export const NOTIFICATION_PREFIX = 'The following is a <SYSTEM_MESSAGE> not actually sent by the user. '
   + 'It is provided by the system as important information to pay attention to.\n\n<SYSTEM_MESSAGE>\n';
 const PREFIX_LINE = /^(?:Created At|Completed At): [^\r\n]+\r?\n/;
 
-export function parseTranscript(text: string): TranscriptRecord[] {
-  if (Buffer.byteLength(text) > MAX_TRANSCRIPT) throw new Error('AGY transcript exceeds the observation limit.');
-  const records: TranscriptRecord[] = [];
-  const seen = new Set<number>();
-  for (const line of text.split('\n')) {
-    if (!line.trim()) continue;
+const limits = new WeakMap<object, string>();
+function exceeded(limit: string): never {
+  const error = new Error(`AGY transcript exceeds the ${limit} limit.`);
+  limits.set(error, error.message);
+  throw error;
+}
+export function transcriptLimitMessage(error: unknown): string | undefined {
+  return error && typeof error === 'object' ? limits.get(error) : undefined;
+}
+export function checkTranscriptSize(bytes: number): void {
+  if (bytes > MAX_TRANSCRIPT) exceeded('64 MiB snapshot');
+}
+
+/** Frame on LF bytes so a split UTF-8 code point is decoded only after its line is complete. */
+class TranscriptReader {
+  private readonly records: TranscriptRecord[] = [];
+  private readonly seen = new Set<number>();
+  private fragments: Buffer[] = [];
+  private length = 0;
+  private bytes = 0;
+
+  push(chunk: Buffer): void {
+    this.bytes += chunk.length;
+    checkTranscriptSize(this.bytes);
+    for (let start = 0; start < chunk.length;) {
+      const end = chunk.indexOf(10, start);
+      const part = chunk.subarray(start, end < 0 ? chunk.length : end);
+      this.length += part.length;
+      if (this.length > MAX_LINE) exceeded('8 MiB record');
+      this.fragments.push(part);
+      if (end < 0) break;
+      this.consume();
+      start = end + 1;
+    }
+  }
+
+  private consume(): void {
+    const line = (this.fragments.length === 1 ? this.fragments[0] : Buffer.concat(this.fragments, this.length)).toString('utf8');
+    this.fragments = [];
+    this.length = 0;
+    if (!line.trim()) return;
     const row = JSON.parse(line);
-    if (!row || !Number.isSafeInteger(row.step_index) || row.step_index < 0 || seen.has(row.step_index)
+    if (!row || !Number.isSafeInteger(row.step_index) || row.step_index < 0 || this.seen.has(row.step_index)
       || typeof row.source !== 'string' || typeof row.type !== 'string' || typeof row.status !== 'string'
       || row.content !== undefined && typeof row.content !== 'string'
       || row.tool_calls !== undefined && !Array.isArray(row.tool_calls)) throw new Error('Unsupported AGY transcript schema.');
-    seen.add(row.step_index); records.push(row);
-    if (records.length > MAX_RECORDS) throw new Error('AGY transcript record limit reached.');
+    this.seen.add(row.step_index);
+    this.records.push(row);
+    if (this.records.length > MAX_RECORDS) exceeded('20,000 record count');
   }
-  return records.sort((a, b) => a.step_index - b.step_index);
+
+  finish(): TranscriptRecord[] {
+    if (this.length) this.consume();
+    return this.records.sort((a, b) => a.step_index - b.step_index);
+  }
+}
+
+export function parseTranscript(text: string): TranscriptRecord[] {
+  checkTranscriptSize(Buffer.byteLength(text));
+  const reader = new TranscriptReader();
+  reader.push(Buffer.from(text));
+  return reader.finish();
+}
+
+export async function readTranscriptChunks(chunks: AsyncIterable<Buffer>): Promise<TranscriptRecord[]> {
+  const reader = new TranscriptReader();
+  for await (const chunk of chunks) reader.push(chunk);
+  // The native iterator revalidates the file and ancestors after its final chunk.
+  return reader.finish();
 }
 
 export function receiptText(record: TranscriptRecord | undefined): string | undefined {

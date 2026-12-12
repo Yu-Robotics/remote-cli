@@ -23,3 +23,10 @@ export function parseAgyCommandCompletion(prompt: string, taskId: string, log: s
   const exitCode = Number(match[1]);
   return Number.isSafeInteger(exitCode) ? { exitCode } : undefined;
 }
+/** Descriptions may contain example log lines. The final native field owns the path. */
+export function agyCommandLog(text: string): string | undefined {
+  const marker = '\nTask logs are available at: ';
+  const index = text.lastIndexOf(marker);
+  if (index < 0) return;
+  return /^(file:\/\/[^\r\n]+)(?:\r?\n|$)/.exec(text.slice(index + marker.length))?.[1];
+}

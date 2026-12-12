@@ -150,20 +150,37 @@ export function agyUnknownToolRejection(planner: TranscriptRecord | undefined,
 }
 
 export const nativeScheduleDenial = 'Use the exact authorized native schedule operation.';
+export const managementDenialMessage = 'This native task management request is unavailable in ordinary chat';
+const refusalPrefix = 'Encountered error in step execution: tool call denied by pre-tool hook: ';
+const managementNonce = /^ \([a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}\)\.$/;
+
+export function supportedManagementRequest(args: unknown): boolean {
+  if (!plainObject(args)) return false;
+  const { Action, TaskId, Input, toolSummary, ...extra } = args;
+  if (Object.keys(extra).length || toolSummary !== undefined && typeof toolSummary !== 'string') return false;
+  if (Action === 'list') return TaskId === undefined && Input === undefined;
+  if (typeof TaskId !== 'string' || !TaskId) return false;
+  return Action === 'send_input' ? typeof Input === 'string' : (Action === 'kill' || Action === 'status') && Input === undefined;
+}
 
 /** A native terminal hook rejection is a failed attempt, not autonomous work.
  * Accept legacy receipts without a nonce; this never grants schedule ownership.
  * Callers still validate every sibling, suffix and live invocation boundary. */
-export function agyScheduleRejection(planner: TranscriptRecord | undefined, receipt: TranscriptRecord | undefined): boolean {
+export function agyControlRejection(planner: TranscriptRecord | undefined, receipt: TranscriptRecord | undefined): boolean {
   if (!planner || !receipt || planner.source !== 'MODEL' || planner.type !== 'PLANNER_RESPONSE' || planner.status !== 'DONE'
     || !planner.tool_calls?.length || planner.tool_calls.length > 64) return false;
   const slot = receipt.step_index - planner.step_index - 1;
   const call = planner.tool_calls[slot];
-  return Number.isSafeInteger(slot) && slot >= 0 && plainObject(call) && call.name === 'schedule' && plainObject(call.args)
-    && (call.args.toolSummary === undefined || typeof call.args.toolSummary === 'string')
-    && Object.keys(call).every(key => key === 'name' || key === 'args')
-    && receipt.source === 'MODEL' && receipt.type === 'GENERIC' && receipt.status === 'ERROR' && !receipt.tool_calls?.length
-    && receiptText(receipt) === 'Encountered error in step execution: tool call denied by pre-tool hook: ' + nativeScheduleDenial;
+  if (!Number.isSafeInteger(slot) || slot < 0 || !plainObject(call) || !plainObject(call.args)
+    || call.args.toolSummary !== undefined && typeof call.args.toolSummary !== 'string'
+    || Object.keys(call).some(key => key !== 'name' && key !== 'args')
+    || receipt.status !== 'ERROR' || receipt.tool_calls?.length) return false;
+  const text = receiptText(receipt);
+  if (call.name === 'schedule') return text === refusalPrefix + nativeScheduleDenial;
+  if (call.name !== 'manage_task' || !supportedManagementRequest(call.args)) return false;
+  const prefix = refusalPrefix + managementDenialMessage;
+  return text === refusalPrefix + nativeScheduleDenial
+    || !!text?.startsWith(prefix) && managementNonce.test(text.slice(prefix.length));
 }
 
 /** True when an ACP tool update could be the dispatch of a rejected call. */

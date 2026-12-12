@@ -3,7 +3,10 @@ import fs from 'fs/promises';
 import path from 'path';
 import os from 'os';
 import http from 'http';
-import { AgyHookRelay, installAgyScheduleHooks } from '../../src/scheduling/agy/AgyHookRelay';
+import { AgyHookRelay, installAgyScheduleHooks, readAgyScheduleTranscript } from '../../src/scheduling/agy/AgyHookRelay';
+import { MAX_TRANSCRIPT, readTranscriptChunks } from '../../src/scheduling/agy/transcript';
+import { AgyAcpStartupError } from '../../src/executor/agy/AgyAcpDiagnostics';
+import { openOutputFile } from '../../src/output/OutputSnapshots';
 import { relayHook } from '../../src/scheduling/agy/hookClient';
 
 vi.mock('../../src/delegation/OwnershipRuntime', async load => {
@@ -67,11 +70,41 @@ describe('private AGY event relay and hook overlay', () => {
     expect(await relayHook(descriptorFile, 'PreInvocation', payload(target))).toEqual({ terminationBehavior: 'terminate' });
     expect(fault).toHaveBeenCalledOnce(); expect(accept).not.toHaveBeenCalled();
   });
+  it('reads long histories through the live relay, checkpoint and cold readers without relaxing output limits', async () => {
+    const row = JSON.parse(await fs.readFile(target, 'utf8'));
+    for (let i = 1; i <= 21; i++) {
+      await fs.appendFile(target, JSON.stringify({ ...row, step_index: i, content: 'x'.repeat(1024 * 1024) }) + '\n');
+      if (i === 8) {
+        expect(await relayHook(descriptorFile, 'PostToolUse', payload(target))).toEqual({ decision: 'allow' });
+        expect(accept.mock.calls[0].at(2)).toHaveLength(9);
+      }
+    }
+    expect(() => openOutputFile(target)).toThrow('limit');
+    expect(await relay.readCheckpointTranscript()).toHaveLength(22);
+    expect((await readAgyScheduleTranscript(home, 'synthetic-session')).at(-1)?.step_index).toBe(21);
+    await fs.appendFile(target, JSON.stringify(row));
+    await expect(relay.readCheckpointTranscript()).rejects.toThrow('schema');
+    expect(fault).not.toHaveBeenCalled();
+  }, 30000);
+  it('preserves split UTF-8, CRLF and an unterminated last line and awaits final handle verification', async () => {
+    const row = { ...JSON.parse(await fs.readFile(target, 'utf8')), content: '\u20ac' };
+    async function* chunks(changed: boolean) {
+      for (const byte of Buffer.from('\r\n' + JSON.stringify(row))) yield Buffer.from([byte]);
+      if (changed) throw new Error('Changed snapshot');
+    }
+    await expect(readTranscriptChunks(chunks(false))).resolves.toEqual([row]);
+    await expect(readTranscriptChunks(chunks(true))).rejects.toThrow('Changed snapshot');
+  });
   it('fails on oversized or partially written native transcript rather than guessing a terminal', async () => {
     await fs.writeFile(target, '{"step_index":');
     await relayHook(descriptorFile, 'Stop', payload(target)); expect(fault).toHaveBeenCalledOnce();
     await fs.truncate(target, 8 * 1024 * 1024 + 1);
     await relayHook(descriptorFile, 'Stop', payload(target)); expect(fault).toHaveBeenCalledTimes(2);
+    expect(fault).toHaveBeenLastCalledWith(expect.stringContaining('8 MiB record'));
+    await fs.truncate(target, MAX_TRANSCRIPT + 1);
+    const error = await relay.readCheckpointTranscript().catch(reason => reason);
+    expect(new AgyAcpStartupError('session-load', error).message).toBe('AGY transcript exceeds the 64 MiB snapshot limit.');
+    expect(accept).not.toHaveBeenCalled();
   });
   it('merges user hook groups and restores their exact text without overwriting concurrent edits', async () => {
     const config = path.join(home, '.gemini', 'config', 'hooks.json');

@@ -1,4 +1,3 @@
-import { nativeScheduleDenial } from './AgyValidationRejection';
 import { normalizeIncomingImage } from '../../utils/IncomingImage';
 import { parseAcpSelectOptions } from '../AcpExecutor';
 import fs from 'fs/promises';
@@ -51,7 +50,7 @@ export interface AgyAcpRuntimeOptions {
    * historical context: none of its tool outcomes are settled, authorized or replayed. */
   recoverWorkerAssignment?: boolean;
   claimWorkerLoad?(): void;
-  verifyWorkerLoad?(): void;
+  verifyWorkerLoad?(afterRejection?: boolean): void;
   workerClosed?(prefix?: AgyVerifiedHistory, interrupted?: boolean): void;
   consumeManualConfirmation?(): void;
   beforeManualLoad?(): void;
@@ -127,6 +126,7 @@ export class AgyAcpRuntime {
   private workerHistory?: AgyVerifiedHistory;
   private workerAbort?: { prefix: AgyVerifiedHistory; confirmed: boolean };
   private workerFault = false;
+  private workerLoadRejected = false;
   private retiredWorkerCommands = new Set<number>();
   private lastArchivedToolStep = -1;
   private workerLoadRows?: TranscriptRecord[];
@@ -171,6 +171,9 @@ export class AgyAcpRuntime {
         if (!this.retained && this.active && block.type === 'text' && typeof block.text === 'string') {
           this.streamed += block.text; this.active.onStream?.(block.text); this.active.onDisplayText?.(block.text); this.tracker.emitPublicText(block.text);
         }
+      },
+      onToolActivity: sessionId => {
+        if (this.active && this.sessionId === sessionId) this.activity?.();
       },
       onToolCall: (call: AcpToolCallUpdate & { name?: string }) => {
         if (this.workerAbort) this.workerFault = true;
@@ -456,9 +459,7 @@ export class AgyAcpRuntime {
       if (!this.continuityUnsafe && (this.chat?.liveManagement || this.commands?.liveManagementFailure
         || this.options.worker && this.commands?.observedBackgroundCommand
         || event === 'PreToolUse' && decision.decision === 'deny' && !idleDecision
-          && !(!this.options.worker && this.chat && !this.chat.restrictedToHuman && this.active
-            && decision.reason === nativeScheduleDenial
-            && (payload.toolCall as { name?: unknown } | undefined)?.name === 'schedule')
+          && !(!this.options.worker && this.active && this.chat?.expectsDenial(payload.stepIdx))
         || controls.some(row => creationReceipt(row, payload.conversationId as string, row.step_index)))) {
         this.continuityUnsafe = true;
         this.options.settledPrompt?.(false);
@@ -492,10 +493,10 @@ export class AgyAcpRuntime {
       if (event === 'PreInvocation' && !this.blocked && !decision.terminationBehavior) this.humanQueryAdmission?.open?.();
       this.reportCommandState();
       return idleDecision?.terminationBehavior && !this.blocked ? idleDecision : decision;
-    }, () => {
+    }, limit => {
       this.relayFault = true;
-      this.chat?.fence('AGY hook relay failed; chat state is unconfirmed.');
-      this.host?.schedules.fence('AGY hook relay failed; native schedule state is unconfirmed.');
+      this.chat?.fence(limit ?? 'AGY hook relay failed; chat state is unconfirmed.');
+      this.host?.schedules.fence(limit ?? 'AGY hook relay failed; native schedule state is unconfirmed.');
       this.answerQuestion?.(undefined);
     });
     this.restore = await installAgyScheduleHooks(this.options.home, await this.relay.start());
@@ -535,6 +536,23 @@ export class AgyAcpRuntime {
       if (verifiedHistory) restoreAgyVerifiedHistory(rows, verifiedHistory, this.options.sessionId);
       verifyAgyContextHistory(rows, undefined, this.options.sessionId);
       this.recoveredHistory = workerBoundary(rows);
+    }
+    let archived: TranscriptRecord[] | undefined;
+    if (this.options.sessionId && this.options.workerHistory) {
+      // Claiming replaces the saved abort prefix. Validate it under the HOME
+      // lease before that write so a failed read cannot discard the boundary.
+      setStage('session-load');
+      const rows = await this.relay.readCheckpointTranscript(this.options.sessionId);
+      if (!this.options.worker || !workerHistoryPrefix(rows, this.options.workerHistory)) {
+        throw new Error('The aborted AGY worker history changed before load.');
+      }
+      this.commands = new AgyCommandTasks(this.options.sessionId, this.options.home);
+      const prefix = rows.slice(0, this.options.workerHistory.count);
+      if (this.options.recoverWorkerAssignment && rows.length > prefix.length) {
+        loadWorkerArchive(prefix, rows, this.options.sessionId, this.commands);
+        archived = rows;
+      } else archived = prefix;
+      if (this.closing) throw new Error('AGY startup was retired.');
     }
     if (this.options.sessionId) {
       this.options.beforeSessionLoad?.();
@@ -589,25 +607,26 @@ export class AgyAcpRuntime {
         this.recoveredHistory = { count: rows.length, lastStep: rows.at(-1)?.step_index ?? -1, digest: agyHistoryDigest(rows) };
         this.restore.run(this.options.beforeManualLoad);
       }
-      let archived: TranscriptRecord[] | undefined;
-      if (this.options.workerHistory || this.options.recoverWorkerAssignment) {
-        const rows = await this.relay.readCheckpointTranscript(this.options.sessionId);
-        if (!this.options.worker || this.options.workerHistory && !workerHistoryPrefix(rows, this.options.workerHistory)) {
-          throw new Error('The aborted AGY worker history changed before load.');
-        }
+      const claimedWorker = this.options.worker && this.options.claimWorkerLoad && this.options.verifyWorkerLoad;
+      if (!archived && this.options.recoverWorkerAssignment) {
+        // A read failure occurs after claiming the worker but before the load
+        // RPC. Use the same exit and binding checks as a rejected RPC.
+        this.workerLoadRejected = !!claimedWorker;
+        archived = await this.relay.readCheckpointTranscript(this.options.sessionId);
+        this.workerLoadRejected = false;
+        if (!this.options.worker) throw new Error('The aborted AGY worker history changed before load.');
         // A recovered assignment keeps the whole saved transcript as context. Unsettled
         // receipts, denials or a missing terminal stay historical and never become live work.
         this.commands = new AgyCommandTasks(this.options.sessionId, this.options.home);
-        archived = rows;
-        if (this.options.workerHistory) {
-          const prefix = rows.slice(0, this.options.workerHistory.count);
-          if (this.options.recoverWorkerAssignment && rows.length > prefix.length) {
-            loadWorkerArchive(prefix, rows, this.options.sessionId, this.commands);
-          } else archived = prefix;
-        }
       }
       if (this.options.verifyWorkerLoad) this.restore.run(this.options.verifyWorkerLoad);
-      session = await this.client.loadSessionWithSetup(this.options.sessionId, this.options.cwd, this.options.mcpServers, setup);
+      this.workerLoadRejected = !!claimedWorker;
+      session = await this.client.loadSessionWithSetup(this.options.sessionId, this.options.cwd, this.options.mcpServers,
+        claimedWorker ? (loaded, configure) => {
+          this.workerLoadRejected = false;
+          return setup(loaded, configure);
+        } : setup);
+      this.workerLoadRejected = false;
       if (session.sessionId !== this.options.sessionId) throw new Error('AGY loaded a different session; no prompt was sent.');
       if (archived && this.commands) {
         if (this.options.recoverWorkerAssignment) {
@@ -661,7 +680,7 @@ export class AgyAcpRuntime {
       this.chat?.onProcessExit();
       this.answerQuestion?.(undefined);
       if (!this.closing) {
-        this.mainProcessExited = !!this.chat && !!this.options.hostScheduleChat && !this.options.worker
+        this.mainProcessExited = !!this.chat && !this.options.worker
           && !this.relayFault && !this.retained && !this.pendingMutation;
         this.host?.schedules.processClosed(false);
         this.chat?.fence('AGY process closed unexpectedly.');
@@ -795,7 +814,7 @@ export class AgyAcpRuntime {
     if (agyHistoryDigest(prefix) !== history.digest) return false;
     try {
       verifyAgyContextHistory(prefix, undefined, this.sessionId);
-      verifyAgyTerminalHistory(suffix, history.lastStep + 1, true);
+      verifyAgyTerminalHistory(suffix, history.lastStep + 1, true, this.commands);
     } catch { return false; }
     return true;
   }
@@ -1004,6 +1023,13 @@ export class AgyAcpRuntime {
         if (!this.reusable || this.workerFault) this.options.settledPrompt?.(false);
         this.restore.run(() => this.options.workerClosed?.(this.relayFault || this.workerFault ? undefined : workerPrefix,
           !!this.workerAbort && !!workerPrefix));
+      } else if (this.workerLoadRejected && this.restore && this.client) {
+        // The group has exited, but no chat or prompt was admitted. Close only
+        // the original load claim under its lease, without settling the task.
+        this.restore.run(() => {
+          this.options.verifyWorkerLoad!(true);
+          this.options.workerClosed?.();
+        });
       }
     } finally { await this.restore?.(); this.restore = undefined; }
     if (!this.options.worker && !this.reusable) this.options.settledPrompt?.(false);

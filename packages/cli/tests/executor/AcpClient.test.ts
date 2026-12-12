@@ -57,6 +57,7 @@ describe('AcpClient', () => {
     callbacks = {
       onTextChunk: vi.fn(),
       onThoughtChunk: vi.fn(),
+      onToolActivity: vi.fn(),
       onToolCall: vi.fn(),
       onToolResult: vi.fn(),
       onConfigOptions: vi.fn(),
@@ -343,6 +344,18 @@ describe('AcpClient', () => {
       fake.process.push({ jsonrpc: '2.0', id: sent.id, result: { stopReason: 'end_turn' } });
       await expect(pending).resolves.toEqual({ stopReason: 'end_turn' });
     } finally { vi.useRealTimers(); }
+  });
+
+  it('reports progress without fabricating another tool dispatch or completion', async () => {
+    for (const toolCallId of ['tool-1', '', undefined]) {
+      fake.process.push({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 'ses-1',
+        update: { sessionUpdate: 'tool_call_update', toolCallId, status: 'in_progress' } } });
+    }
+    await new Promise(resolve => setImmediate(resolve));
+    expect(callbacks.onToolActivity).toHaveBeenCalledTimes(1);
+    expect(callbacks.onToolActivity).toHaveBeenCalledWith('ses-1');
+    expect(callbacks.onToolCall).not.toHaveBeenCalled();
+    expect(callbacks.onToolResult).not.toHaveBeenCalled();
   });
 
   it('routes text, thought, tool, and config update notifications', async () => {

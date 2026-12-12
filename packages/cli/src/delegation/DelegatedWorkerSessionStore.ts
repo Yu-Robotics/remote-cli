@@ -77,6 +77,8 @@ export interface DelegatedWorkerLaneAcquireResult {
 export interface AgyWorkerAssignment {
   target: AgyDeletionTarget;
   generation: number;
+  /** Both shutdown and exact group exit were recorded on this immediately preceding ready lane. */
+  previousExitGeneration?: number;
 }
 
 /**
@@ -187,6 +189,7 @@ export class DelegatedWorkerSessionStore {
   private initialized?: Promise<void>;
   private beforeInitialize?: () => Promise<void>;
   private readonly lanes = new Map<string, DelegatedWorkerLane>();
+  private readonly previousAgyExits = new WeakMap<DelegatedWorkerLane, number>();
   // Quarantine is sticky for this store lifetime; never reload over active lanes.
   private readonly quarantinedRecords = new Set<string>();
   private readonly allocatedLanes = new Set<string>();
@@ -281,6 +284,13 @@ export class DelegatedWorkerSessionStore {
               && ready[0].nativeGroupExitGeneration !== (ready[0].contextGeneration ?? 0),
           contextGeneration: (ready[0].contextGeneration ?? 0) + 1, pooled: options.pooled === true };
         await this.writeAndRemember(lane);
+        // The preparing record clears shutdown confirmation and advances the
+        // group marker. Keep the original pair only for this exact acquisition.
+        const prior = ready[0];
+        if (prior.nativeSession?.backend === 'agy' && prior.contextGeneration !== undefined
+          && prior.nativeGroupExitGeneration === prior.contextGeneration && shutdownConfirmed(prior)) {
+          this.previousAgyExits.set(lane, prior.contextGeneration);
+        }
         return { lane: clone(lane), reused: true };
       }
 
@@ -325,7 +335,7 @@ export class DelegatedWorkerSessionStore {
         throw new Error('AGY worker assignment ownership or prior process-group exit is unconfirmed.');
       }
       await this.writeAndRemember({ ...lane, ...runningAssignment, updatedAt: Date.now() });
-      return { target: structuredClone(target), generation };
+      return { target: structuredClone(target), generation, previousExitGeneration: this.previousAgyExits.get(lane) };
     });
   }
 

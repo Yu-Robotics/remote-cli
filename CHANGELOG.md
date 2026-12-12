@@ -13,6 +13,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 - Corrected deployment, protocol, security, backend-switching, and release instructions; marked superseded plans and test reports as historical.
 
+## [1.6.330] - 2026-12-13
+
+### Fixed
+- Match terminal AGY task-management refusals to their original calls across parallel batches and recovery. Keep actual command mutations, missing evidence and unconfirmed worker exits fenced.
+- Match completed background commands on the first recovered turn to live command receipts. Resolve multiline log fields consistently during live execution and history verification.
+- Allow human recovery after a reconnected AGY chat process exits. Count session-scoped tool progress toward inactivity while preserving the absolute timeout.
+- Close rejected AGY worker load claims after confirmed group exit and identity checks without marking the failed assignment settled.
+- Parse AGY JSONL histories incrementally across live hooks and saved sessions. Report specific size and record limits and preserve handle revalidation and attachment limits.
+
 ## [1.6.329] - 2026-12-11
 
 ### Fixed

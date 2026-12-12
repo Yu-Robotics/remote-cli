@@ -43,6 +43,7 @@ export interface AcpEventCallbacks {
   onRequestDisposition?: (id: number, method: string, disposition: 'sent' | 'response') => void;
   onTextChunk?: (content: AcpContentBlock) => void;
   onThoughtChunk?: (content: AcpContentBlock) => void;
+  onToolActivity?: (sessionId: string) => void;
   onToolCall?: (toolCall: AcpToolCallUpdate) => void;
   onToolResult?: (toolCall: AcpToolCallUpdate) => void;
   onPlan?: (entries: Array<{ content: string; status?: string; priority?: string }>) => void;
@@ -377,6 +378,11 @@ export class AcpClient implements AcpTransport {
     const update = params.update;
     if (!update) return;
     const type = update.sessionUpdate;
+    // Progress-only updates have no dispatch metadata and must not become tool calls.
+    if ((type === 'tool_call' || type === 'tool_call_update') && typeof params.sessionId === 'string'
+      && typeof update.toolCallId === 'string' && update.toolCallId.length > 0) {
+      this.callbacks.onToolActivity?.(params.sessionId);
+    }
     if (type === 'agent_message_chunk') {
       this.callbacks.onTextChunk?.(update.content as AcpContentBlock);
     } else if (type === 'agent_thought_chunk') {

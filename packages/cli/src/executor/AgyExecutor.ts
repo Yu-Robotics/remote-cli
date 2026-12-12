@@ -151,7 +151,7 @@ export class AgyExecutor implements IExecutor {
   private nativeObserver?: (target: AgyDeletionTarget) => Promise<void>;
   private nativeCaptureFailure?: () => Promise<void>;
   private workerProof?: { sessionId: string; policy: string; settled: boolean; closed: boolean; claim?: string; recoveredGeneration?: number;
-    interrupted?: { binding: string; store: string; prefix: AgyVerifiedHistory } };
+    checksTranscriptPreflight?: true; interrupted?: { binding: string; store: string; prefix: AgyVerifiedHistory } };
   private scheduleOwner?: { sessionId: string; hostId: string; retired: boolean };
   private resumeCurrent = false;
   private allocationUnconfirmed = false;
@@ -537,8 +537,17 @@ export class AgyExecutor implements IExecutor {
       const { verifyAgyDeletionTarget } = await import('../delegation/AgySessionDeletion');
       await verifyAgyDeletionTarget(assignment.target, false, false, true);
     }
+    // Older builds could leave a load claim open when transcript preflight
+    // failed. Only the next manager acquisition can retire that exact claim.
+    const stranded = !!target && recoveredGeneration !== undefined
+      && assignment?.previousExitGeneration === recoveredGeneration && assignment.generation === recoveredGeneration + 1
+      && this.workerProof?.closed === false && this.workerProof.settled === false
+      && this.workerProof.policy === 'hook-denial-v2' && this.workerProof.sessionId === target.sessionId
+      && Object.keys(this.workerProof).length === 6
+      && typeof this.workerProof.claim === 'string'
+      && /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(this.workerProof.claim);
     // A later clean turn does not remove older unfinished rows from the native history.
-    const recoverWorkerAssignment = !!target && this.workerProof?.closed === true
+    const recoverWorkerAssignment = stranded || !!target && this.workerProof?.closed === true
       && (this.workerProof.policy === 'hook-denial-v2' && !this.workerProof.interrupted && typeof this.workerProof.settled === 'boolean'
         || this.workerProof.policy === 'worker-abort-v1' && !!this.workerProof.interrupted && this.workerProof.settled === true)
       && (this.workerProof.claim === undefined && recoveredGeneration === undefined
@@ -558,7 +567,7 @@ export class AgyExecutor implements IExecutor {
       }
       if (!manual && !pinnedContext && !cleanGeneration && (!this.resumeCurrent || this.delegationWorker) && !(this.delegationWorker && proof?.sessionId === this.conversationId
         && (proof.policy === 'hook-denial-v2' && !proof.interrupted || proof.policy === 'worker-abort-v1' && !!proof.interrupted)
-        && (recoverWorkerAssignment || !target && proof.settled === true && recoveredGeneration === undefined) && proof.closed === true)) {
+        && (recoverWorkerAssignment || !target && proof.settled === true && recoveredGeneration === undefined && proof.closed === true))) {
         const guidance = this.delegationWorker ? 'Use the worker card Clear action or explicit /clear after task closeout.'
           : 'Send a fresh Feishu message to the original thread from an authenticated device. Use explicit /clear only to start fresh.';
         throw new Error(`Saved AGY ACP chat cannot safely resume: pending work is unconfirmed. ${guidance} Original history is retained.`);
@@ -632,16 +641,19 @@ export class AgyExecutor implements IExecutor {
         // A manager-authorized assignment may observe a later passive append. Pin the
         // current store through load admission, then let the runtime verify the saved prefix.
         if (interrupted) workerLoadStore = agyHostScheduleHistory(this.agyHome!, original);
-        if (!savedWorker || !savedWorker.closed || (!savedWorker.settled && !recoverWorkerAssignment) || !isDeepStrictEqual(this.readWorkerProof(), savedWorker)
+        if (!savedWorker || (!savedWorker.closed && !stranded) || (!savedWorker.settled && !recoverWorkerAssignment) || !isDeepStrictEqual(this.readWorkerProof(), savedWorker)
           || interrupted && (!isWorkerLaneExecutorId(this.threadId!) || !isAgyVerifiedHistory(interrupted.prefix, true) || interrupted.binding !== binding
             || !/^[a-f0-9]{64}$/.test(interrupted.store) || !recoverWorkerAssignment && interrupted.store !== workerLoadStore)) throw new Error('AGY worker continuation proof changed.');
         this.agyAssignment = undefined;
         this.workerProof = { sessionId: original, policy: 'hook-denial-v2', settled: false, closed: false, claim: randomUUID(),
-          ...(recoverWorkerAssignment && { recoveredGeneration: assignment!.generation }) };
+          ...(recoverWorkerAssignment && { recoveredGeneration: assignment!.generation, checksTranscriptPreflight: true }) };
         this.saveWorkerProof();
       } : undefined,
-      verifyWorkerLoad: original && this.delegationWorker ? () => {
+      verifyWorkerLoad: original && this.delegationWorker ? afterRejection => {
         verifyWorkerBinding(original);
+        if (afterRejection && (!workerDatabase || databaseIdentity(original) !== workerDatabase)) {
+          throw new Error('Original AGY worker database is unavailable.');
+        }
         if (interrupted && workerLoadStore !== agyHostScheduleHistory(this.agyHome!, original)) throw new Error('AGY worker history changed.');
       } : undefined,
       consumeManualConfirmation: manual ? () => this.consumeConfirmation(manual.source) : undefined,

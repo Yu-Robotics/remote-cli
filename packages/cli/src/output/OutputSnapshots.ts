@@ -20,7 +20,14 @@ function inside(root: string, file: string): boolean {
 function same(a: NativeStat, b: NativeStat): boolean { return a.dev === b.dev && a.ino === b.ino && a.kind === b.kind; }
 
 /** No-follow, handle-relative traversal on POSIX and Windows; no absolute-path read fallback. */
-export function openOutputFile(filename: string, allowed: () => boolean = () => true): { identity: string; version: string; size: number; chunks(): AsyncGenerator<Buffer>; close(): void } {
+export function openOutputFile(filename: string, allowed: () => boolean = () => true) {
+  return openVerifiedFile(filename, allowed, size => {
+    if (size > OUTPUT_LIMITS.file) throw new Error('Output file is unavailable or exceeds the limit.');
+  });
+}
+
+/** Read through pinned native handles. Each consumer checks its own byte budget before reading. */
+export function openVerifiedFile(filename: string, allowed: () => boolean, checkSize: (size: number) => void): { identity: string; version: string; size: number; chunks(): AsyncGenerator<Buffer>; close(): void } {
   const native = nativeBindings();
   if (!native.readChunk) throw new Error('Output file handle support unavailable.');
   const handles: NativeHandle[] = [], stats: NativeStat[] = [];
@@ -36,7 +43,8 @@ export function openOutputFile(filename: string, allowed: () => boolean = () => 
     }
     const before = stats[stats.length - 1];
     const size = Number(before.size);
-    if (before.kind !== 'file' || before.nlink !== '1' || !Number.isSafeInteger(size) || size <= 0 || size > OUTPUT_LIMITS.file) throw new Error('Output file is unavailable or exceeds the limit.');
+    if (before.kind !== 'file' || before.nlink !== '1' || !Number.isSafeInteger(size) || size <= 0) throw new Error('Output file is unavailable or exceeds the limit.');
+    checkSize(size);
     return { identity: `${before.dev}:${before.ino}`, version: `${before.dev}:${before.ino}:${before.size}:${before.mtime}`, size, close,
       async *chunks() {
         for (let offset = 0; offset < size;) {
