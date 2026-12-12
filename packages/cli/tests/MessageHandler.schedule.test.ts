@@ -1064,6 +1064,7 @@ describe('MessageHandler schedule management and delivery', () => {
       expect(f.scheduledResults()).toEqual([]);
       expect(prompts).toEqual(['Initialize', 'Ordinary foreground']);
       f.holdResultAck();
+      const attempts = vi.spyOn(service as any, 'attemptDeliveries');
       completeCommand();
       await f.send('/queue');
       now.mockReturnValue(job.nextDueAt! + 2000);
@@ -1076,9 +1077,12 @@ describe('MessageHandler schedule management and delivery', () => {
       const catalog = async () => JSON.parse(await readFile(file, 'utf8'));
       expect(await catalog()).toMatchObject({ records: [{ id: job.id, state: 'completed' }],
         pending: [{ id, scheduleId: job.id, output: 'Scheduled answer' }] });
-      // The WebSocket callback resolves transport acceptance, not the subsequent
-      // serialized catalog fsync/rename. Observe the original delivery operation.
-      const deliverySettled = service['deliveryTail'];
+      // The queue tail catches failures to keep later deliveries runnable.
+      // Await this occurrence's original promise so a failed rename surfaces here.
+      const attempt = attempts.mock.calls.findIndex(([ids]) => ids.includes(id));
+      expect(attempt).toBeGreaterThanOrEqual(0);
+      const deliverySettled: Promise<void> = attempts.mock.results[attempt].value;
+      attempts.mockRestore();
       for (const acknowledge of f.acknowledgements) acknowledge('unrelated-delivery');
       await service.list(job);
       expect((await catalog()).pending).toMatchObject([{ id, scheduleId: job.id }]);
@@ -1095,12 +1099,15 @@ describe('MessageHandler schedule management and delivery', () => {
         for (const acknowledge of f.acknowledgements) acknowledge(id);
         if (delayedPersistence) {
           await Promise.race([writing, deliverySettled.then(() => { throw new Error('Delivery settled before catalog persistence'); })]);
-          // Reproduce the old one-second assertion while catalog persistence is
-          // held. No receipt, ownership check or filesystem write is bypassed.
-          await expect(vi.waitFor(async () => expect((await catalog()).pending).toEqual([]))).rejects.toThrow();
+          // Hold the write past the old one-second deadline. Finish the read
+          // before releasing the gate so no polling file handles race the rename.
+          await new Promise(resolve => setTimeout(resolve, 1050));
           expect((await catalog()).pending).toMatchObject([{ id, scheduleId: job.id }]);
         }
-      } finally { release(); await deliverySettled; delayedWrite?.mockRestore(); }
+      } finally {
+        release();
+        try { await deliverySettled; } finally { delayedWrite?.mockRestore(); }
+      }
       expect((await catalog()).pending).toEqual([]);
       await service['wakeHosts'](); await service.retryDeliveries();
       expect(prompts).toEqual(['Initialize', 'Ordinary foreground', scheduled]);
