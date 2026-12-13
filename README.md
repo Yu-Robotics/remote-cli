@@ -847,6 +847,11 @@ in the original thread. After foreground recovery, that thread can create manage
 schedules even when old tool calls failed or have no final result.
 Missed occurrences stay skipped.
 
+From CLI 1.6.334, cancelling a reused Git worker after checkout preparation
+and before executor startup no longer blocks later delegations when the CLI
+can verify the previous worker exited and the checkout still matches its input.
+Changed files or uncertain startup evidence still require recovery.
+
 From 1.6.333, match the CLI and Router stream counts and result receipts
 using the same hashed task ID. The Router keeps delivery timing, card status,
 error codes and recovery events in `delivery.jsonl` beside its configuration.
@@ -2184,6 +2189,12 @@ Each thread executes one command at a time because Claude Code, AGY, Codex, Open
 With a CLI and Router that support queue-start notifications, confirming a message keeps a static queue receipt. When the task actually starts, a new execution card appears at the bottom of the chat with its thread, working directory, task preview, and remaining queue count. Progress and results stay on that new card, and the old receipt points to it. Older clients retain the waiting-card behavior. Queued work remains in memory; this does not make queues persistent across service restarts.
 
 `/queue` lists active and pending queues. `/queue clear` removes confirmed and awaiting-confirmation messages for the current thread. When interrupting ordinary foreground work, `/abort` clears that thread's queue. A message sent while abort cleanup is still running waits for cleanup and then starts normally, so it is not discarded with the old task. Backend or execution-context changes are rejected while a thread is busy, and a successful backend switch clears affected queues. `/thread list` and `/thread new` are not blocked by a busy thread because they do not touch its execution context; the **+ New** card button therefore works even while the default thread is running. When the active task finishes, the first confirmed queued message starts even if the active task ended with a backend error such as model capacity. If a task that was taken from the queue fails, the remaining queue pauses; use `/queue continue` to resume or `/abort` to discard the remaining messages. Queues are in-memory and are discarded on service restart.
+
+From CLI 1.6.334, `/queue` and queue confirmation prompts show how many
+scheduled occurrences are waiting even when the executor is idle. To keep all
+waiting work in order after a failure, use `/queue continue`. For an idle paused
+queue, `/abort` and `/queue clear` discard waiting chat messages and lift the
+pause. They report the retained scheduled occurrences, which can then run.
 
 New messages cannot bypass confirmed work already waiting in a thread queue, even when the executor is idle. They require queue confirmation and join behind the existing work. If a queued task fails, its error card explicitly reports that the remaining queue is paused, with confirmed and awaiting-confirmation counts. Use `/queue continue` to resume in order, or `/queue clear` to discard pending work. A failure with nothing left waiting does not pause future messages. Queue positions count confirmed waiting messages, excluding the running task; the confirmation card shows the count before the new message is added.
 

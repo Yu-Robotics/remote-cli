@@ -159,6 +159,64 @@ describe('managed Git phases and native worker deadlines', { timeout: 30_000 }, 
     expect(manager.blocksWorkspace(fixture.root, 'other')).toBe(false);
   });
 
+  it.each(['clean', 'reset', 'ignored file', 'hidden index', 'changed ref', 'startup entered', 'tracked edit', 'artifact temp'] as const)(
+    'checks a reused checkout cancelled before dispatch, including the next turn (%s)', async variant => {
+      const warm = manager.begin(parent);
+      const first = await start(warm, 'warm');
+      await waitForWorker(warm);
+      workers[0].finish({ success: true });
+      expect(await result(warm, first.taskId)).toMatchObject({ state: 'succeeded' });
+      await warm.close();
+
+      const gate = deferred();
+      const entered = deferred();
+      const prepare = manager.workspaceManager.prepare.bind(manager.workspaceManager);
+      vi.spyOn(manager.workspaceManager, 'prepare').mockImplementationOnce(async (...args) => {
+        const workspace = await prepare(...args);
+        if (variant === 'ignored file') await fs.writeFile(path.join(workspace.directory, '.env'), 'keep');
+        if (variant === 'hidden index') await runGit(workspace.directory, ['update-index', '--assume-unchanged', 'source.txt']);
+        if (variant === 'changed ref') await runGit(workspace.directory, ['update-ref', '-d', workspace.taskRef]);
+        if (variant === 'startup entered') await manager.laneStore.markRunning(workspace.laneId);
+        if (variant === 'tracked edit') await fs.appendFile(path.join(workspace.directory, 'source.txt'), 'keep');
+        if (variant === 'artifact temp') await fs.writeFile(path.join(fixture.directory, '.remote-cli',
+          'delegation-workspaces', 'artifacts', workspace.taskId + '.json.partial.tmp'), 'keep');
+        entered.resolve();
+        await gate.promise;
+        return workspace;
+      });
+      const scope = manager.begin({ ...parent, messageId: 'cancel' });
+      const starting = start(scope, 'cancel');
+      await entered.promise;
+      const closing = scope.close(true);
+      gate.resolve();
+      await closing;
+      const cancelled = await starting;
+      expect(cancelled.state).toBe('cancelled');
+      expect(workers).toHaveLength(1);
+      const context = await manager.pendingArtifactContext(parent.thread, fixture.root);
+      if (variant !== 'clean' && variant !== 'reset') {
+        expect(context).toContain(cancelled.taskId);
+        expect(context).toContain('manual-recovery');
+        if (variant === 'ignored file') expect(await fs.readFile(path.join(workers[0].cwd, '.env'), 'utf8')).toBe('keep');
+        return;
+      }
+      expect(context).toBe('');
+      if (variant === 'reset') {
+        expect(await manager.resetWorkerLanes(parent.thread.id)).toBe(1);
+        return;
+      }
+      expect(await fs.readFile(path.join(workers[0].cwd, 'source.txt'), 'utf8')).toContain('first');
+      workerStarted = deferred();
+      const next = manager.begin({ ...parent, messageId: 'next' });
+      const last = await start(next, 'next');
+      await waitForWorker(next);
+      expect(workers[1].cwd).toBe(workers[0].cwd);
+      workers[1].finish({ success: true });
+      expect(await result(next, last.taskId)).toMatchObject({ state: 'succeeded' });
+      expect(await next.checkArtifactCloseout()).toEqual([]);
+      await next.close();
+    });
+
   it('waits for preparation to settle on scope cancellation and never constructs a late worker', async () => {
     const gate = deferred();
     const original = manager.workspaceManager.prepare.bind(manager.workspaceManager);

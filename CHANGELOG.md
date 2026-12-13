@@ -13,6 +13,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 - Corrected deployment, protocol, security, backend-switching, and release instructions; marked superseded plans and test reports as historical.
 
+## [1.6.334] - 2026-12-14
+
+### Fixed
+- Prevent a cancelled, fully prepared reused Git lane from blocking future delegation closeout before executor startup. Verify inherited exit evidence, checkout bytes, index flags, input refs and missing artifact under the lane guard before normal no-change collection so immediate reset and later reuse remain available. Preserve uncertain or modified checkouts for recovery.
+- Show waiting scheduled occurrences in queue prompts and listings. Report pause removal and retained occurrences on ordinary abort and queue clear without changing scheduling order or cancellation semantics. Acknowledge coordinator cancellation after the native turn ends.
+
 ## [1.6.333] - 2026-12-13
 
 ### Added

@@ -1493,6 +1493,35 @@ describe('MessageHandler schedule management and delivery', () => {
       .toEqual([record.prompt, 'Chat after schedule']));
   });
 
+  it.each(['abort', 'queue clear'])('explains a schedule-only pause after queued closeout failure on /%s', async action => {
+    const { dispatch } = await dispatchFixture();
+    f.setExecutorBusy(true);
+    f.executor.execute.mockResolvedValueOnce({ success: false, error: 'Worker artifact closeout requires manual recovery' });
+    await f.send('Queued chat', 'thread-a', { isSlashCommand: false });
+    await f.send('/queue confirm ' + f.responses().at(-1).queueConfirmation.id);
+    const admit = vi.fn(async () => true);
+    const next = dispatch(admit);
+    f.setExecutorBusy(false);
+    await f.send('/queue continue');
+    await vi.waitFor(() => expect((f.handler as any).pausedQueues.has('thread-a')).toBe(true));
+    await f.send('/queue');
+    expect(f.responses().at(-1).output).toContain('Scheduled occurrences waiting: 1');
+    expect(admit).not.toHaveBeenCalled();
+    await f.send('New chat', 'thread-a', { isSlashCommand: false });
+    expect(f.responses().at(-1).queueConfirmation).toBeDefined();
+    expect(f.responses().at(-1).output).toContain('Scheduled occurrences waiting: 1');
+    await f.send('/queue confirm ' + f.responses().at(-1).queueConfirmation.id);
+    f.executor.abort.mockResolvedValueOnce(false);
+    await f.send('/' + action);
+    const output = f.responses().at(-1).output;
+    expect(output).toContain('Cleared 1 queued message');
+    expect(output).toContain('Queue pause lifted');
+    expect(output).toContain('Scheduled occurrences retained: 1');
+    expect(await next).toMatchObject({ success: true });
+    expect(admit).toHaveBeenCalledOnce();
+    expect(f.executor.execute).toHaveBeenCalledTimes(2);
+  });
+
   it.each(['chat', 'schedule'])('preserves a failure pause with only a schedule behind a failed queued %s', async first => {
     const { dispatch } = await dispatchFixture();
     f.setExecutorBusy(true);

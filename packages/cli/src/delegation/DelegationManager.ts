@@ -1,4 +1,4 @@
-import { permitsFailedWorkspaceDisposal, permitsWorkspaceReclamation } from './WorkspaceExitProof';
+import { hasExactWorkerExit, permitsFailedWorkspaceDisposal, permitsWorkspaceReclamation } from './WorkspaceExitProof';
 import { NATIVE_IDENTITY_HOLD_REASON } from './NativeSessionDeletion';
 import { CAPTURE_FAILURE_REASONS } from './WorkspaceDisposal';
 import { OutputLinks } from '../output/OutputLinks';
@@ -866,6 +866,24 @@ export class DelegationManager {
       return view(task);
     };
     let onQuarantineCleared: (() => void) | undefined;
+    const settlePreparedCancellation = async (task: Task): Promise<boolean> => {
+      const { lane, workspace } = task;
+      if (!lane || !workspace || task.record.state !== 'cancelled' || task.record.startedAt !== undefined
+        || task.executor || task.quarantineWorkspace || workspace.taskId !== task.record.id
+        || workspace.laneId !== lane.id || workspace.threadId !== lane.threadId
+        || workspace.workspaceGeneration !== lane.workspaceGeneration || workspace.source.cwd !== lane.workingDirectory) return false;
+      // Both native startup paths consume the preparing state before calling the factory.
+      // A missing startedAt alone cannot exclude a constructor that launched a process.
+      const stillPreparing = async () => {
+        const current = await this.laneStore.getLane(lane.id);
+        return current?.state === 'preparing' && current.contextGeneration === lane.contextGeneration
+          && hasExactWorkerExit(current) && !current.cleanupPending && !current.nativeSessionConflict
+          && !current.contextRetired && !current.workspaceDiscarded && !await this.isNativeDeletionRequested(current);
+      };
+      if (lane.contextGeneration === undefined || !await stillPreparing()) return false;
+      task.artifact = await this.workspaceManager.collectPreparedCancellation(workspace, lane.contextGeneration, stillPreparing);
+      return task.artifact.disposition === 'applied';
+    };
     const finalizeConfirmedExitBody = async (task: Task, groupConfirmed: boolean): Promise<DelegatedWorkerLane | undefined> => {
       let readyWorkspaceLane: DelegatedWorkerLane | undefined;
       if (task.lane) {
@@ -874,6 +892,8 @@ export class DelegationManager {
       if (task.lane && task.preserveUnstartedLane) {
         if (!task.workspacePreparationStarted) {
           // Only acquisition changed: no checkout or executor was touched.
+          await this.laneStore.markReady(task.lane.id);
+        } else if (await settlePreparedCancellation(task).catch(() => false)) {
           await this.laneStore.markReady(task.lane.id);
         } else {
           await this.workspaceManager.preserveLane(task.lane.id);

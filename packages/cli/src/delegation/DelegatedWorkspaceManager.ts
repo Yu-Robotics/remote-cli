@@ -1417,7 +1417,51 @@ export class DelegatedWorkspaceManager {
     throw new Error('Reclaimed worker path is occupied or partially registered; manual recovery is required');
   }
 
-  private async verifyCheckout(workspace: DelegatedWorkspace, artifact: Artifact): Promise<void> {
+  /** Keep normal no-change evidence so reset can close the lane even before reuse. */
+  async collectPreparedCancellation(workspace: DelegatedWorkspace, generation: number,
+    stillPreparing: () => Promise<boolean>): Promise<DelegatedArtifactView> {
+    return this.withLane(workspace.laneId, async () => {
+      await this.beforeMutation?.();
+      const saved = await this.readSnapshot<DelegatedWorkspace>('lanes', workspace.laneId);
+      if (!this.validRetirableWorkspaceRecord(saved, workspace.laneId) || JSON.stringify(workspace) !== JSON.stringify(saved)) {
+        throw new Error('Prepared checkout identity changed');
+      }
+      await this.verifyPreparedCheckout(saved);
+      if (!await stillPreparing()) throw new Error('Worker startup is no longer excluded');
+      // The previous group has exited and this acquisition never entered the factory.
+      // Do not grant failed-collection disposal if the no-change capture fails.
+      if (saved.disposalPolicy === 1) {
+        saved.exitConfirmation = { taskId: saved.taskId, contextGeneration: generation, confirmedAt: Date.now() };
+        await this.write('lanes', saved.laneId, saved, true);
+      }
+      return this.collectLocked(saved, false, { exitConfirmed: true, preserveForRecovery: async () => true });
+    });
+  }
+
+  /** Verify the original input without admitting any disposable or ignored extras. */
+  private async verifyPreparedCheckout(workspace: DelegatedWorkspace): Promise<void> {
+    const { directory, taskId, input } = workspace;
+    await this.validateWorkspaceRecord(workspace);
+    if (workspace.checkoutState !== 'present' || !workspace.checkoutIdentity || workspace.exitConfirmation
+      || workspace.failedCollection || workspace.pendingTaskId || !GIT_OID.test(input.tree)) {
+      throw new Error('Expected an uncollected prepared checkout');
+    }
+    await this.verifyCheckout(workspace, { taskId, output: input.commit, tree: input.tree });
+    const entries = (await runGit(directory, ['ls-files', '-v', '-z'])).toString('utf8').split('\0');
+    const refs = [this.inputRef(taskId), workspace.taskRef];
+    const saved = await gitText(directory, ['for-each-ref', '--format=%(refname) %(objectname)', ...refs,
+      this.outputRef(taskId), `refs/remote-cli/worker-history/${taskId}`]);
+    if (entries.some(entry => entry && !entry.startsWith('H '))
+      || saved !== refs.map(ref => `${ref} ${input.commit}`).join('\n')
+      || await gitText(directory, ['rev-parse', `${input.commit}^{tree}`]) !== input.tree
+      || !await this.isStrictlyAbsentArtifact(taskId)) throw new Error('Prepared worker checkpoint changed');
+    try { await fs.lstat(await this.exportDirectory(taskId)); }
+    catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return; throw error; }
+    throw new Error('Prepared worker already has exports');
+  }
+
+  private async verifyCheckout(workspace: DelegatedWorkspace,
+    artifact: Pick<Artifact, 'taskId' | 'output' | 'tree' | 'disposalPolicy' | 'exports'>): Promise<void> {
     await this.validateWorkspace(workspace);
     await this.verifySavedSharedLinks(workspace);
     const disposable = workspace.disposalPolicy === 1 && artifact.disposalPolicy === 1;
@@ -1836,7 +1880,8 @@ export class DelegatedWorkspaceManager {
   }
 
   private async assertClean(directory: string, input?: GitCheckpoint, trackedOnly = false): Promise<void> {
-    const status = await runGit(directory, ['status', '--porcelain=v1', '-z', `--untracked-files=${trackedOnly ? 'no' : 'all'}`]);
+    const status = await runGit(directory, ['status', '--porcelain=v1', '-z', `--untracked-files=${trackedOnly ? 'no' : 'all'}`],
+      undefined, { GIT_OPTIONAL_LOCKS: '0' });
     if (!input?.sharedLinks?.length) {
       if (status.length) throw new Error('Worker worktree contains unaccounted changes; manual recovery is required');
       return;

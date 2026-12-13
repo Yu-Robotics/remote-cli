@@ -14,6 +14,17 @@ From CLI 1.6.204, Claude Code model aliases show the alias name followed by the 
 
 From CLI 1.6.314, Linux service commands accept systemd output that omits empty stop-command lists, avoiding false shutdown-policy errors on generated units. Custom stop commands and incompatible signal or timeout settings still block the operation. Update the CLI to receive this fix; a Router-only update does not activate it.
 
+From CLI 1.6.334, cancelling a reused Git worker after checkout preparation
+and before executor startup no longer blocks later delegations when the CLI
+can verify the previous worker exited and the checkout still matches its input.
+Changed files or uncertain startup evidence still require recovery.
+
+From CLI 1.6.334, `/queue` and queue confirmation prompts show how many
+scheduled occurrences are waiting even when the executor is idle. To keep all
+waiting work in order after a failure, use `/queue continue`. For an idle paused
+queue, `/abort` and `/queue clear` discard waiting chat messages and lift the
+pause. They report the retained scheduled occurrences, which can then run.
+
 From 1.6.333, match the CLI and Router stream counts and result receipts
 using the same hashed task ID. The Router keeps delivery timing, card status,
 error codes and recovery events in `delivery.jsonl` beside its configuration.

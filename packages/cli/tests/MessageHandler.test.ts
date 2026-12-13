@@ -2881,6 +2881,15 @@ describe('MessageHandler', () => {
       );
     });
 
+    it('reports request cancellation during worker closeout after the native turn ended', async () => {
+      (ctx.handler as any).beginThreadOperation('default-thread-id', 'closing-request', true);
+      ctx.mockExecutor.abort.mockResolvedValueOnce(false);
+      await ctx.handler.handleMessage({ type: 'command', messageId: 'abort-closeout', content: '/abort', timestamp: Date.now() });
+      expect(ctx.mockWsClient.send).toHaveBeenCalledWith(expect.objectContaining({
+        messageId: 'abort-closeout', success: true, output: expect.stringContaining('Cancelled the current request'),
+      }));
+    });
+
     it('should respond gracefully when abort returns false (nothing executing)', async () => {
       ctx.mockThreadPool.isThreadBusy = vi.fn().mockReturnValue(false);
       ctx.mockExecutor.abort = vi.fn().mockResolvedValue(false);

@@ -1142,11 +1142,13 @@ export class MessageHandler {
           executor,
           message.humanSource,
         );
+        const scheduled = this.hostWaiters.get(resolvedThreadId)?.length ?? 0;
         this.sendResponse(messageId, resolvedThreadId, {
           success: false,
-          output: queuePaused
+          output: (queuePaused
             ? `⏸️ Queue paused after a failed task. Confirm whether to add this message to the queue for "${thread.name}". Use /queue continue to resume, or /queue clear to discard pending messages.`
-            : `⏳ Thread "${thread.name}" ${threadBusy ? 'is busy' : 'has pending queued messages'}. Confirm whether to add this message to its queue.`,
+            : `⏳ Thread "${thread.name}" ${threadBusy ? 'is busy' : 'has pending queued messages'}. Confirm whether to add this message to its queue.`)
+            + (scheduled ? `\nScheduled occurrences waiting: ${scheduled}.` : ''),
           queueConfirmation,
         });
         // Recover an idle, unpaused backlog without letting the new message skip it.
@@ -1397,6 +1399,7 @@ export class MessageHandler {
     }
 
     const wasExecuting = this.threadPool.isThreadBusy(threadId);
+    const queueNotice = this.queueClearNotice(threadId);
     const clearedCount = this.clearThreadQueue(threadId);
     const activeOperation = this.cancelThreadOperation(threadId);
     if (executor?.preservesProcessOnAbort?.()) this.delegationBridges.get(threadId)?.retireCurrentActivation();
@@ -1434,20 +1437,13 @@ export class MessageHandler {
       if (this.abortOperations.get(threadId) === barrier) this.abortOperations.delete(threadId);
     }
 
-    if (aborted) {
-      if (!activeOperation) this.threadPool.setThreadBusy(threadId, false);
-      this.sendResponse(messageId, threadId, {
-        success: true,
-        output: `${executor?.abortStatusMessage?.() ?? (wasExecuting ? '✅ Current command has been aborted' : '⚠️ No command was executing, but executor has been reset')}${clearedCount ? `\n🗑️ Cleared ${clearedCount} queued message${clearedCount === 1 ? '' : 's'}.` : ''}`,
-      });
-    } else {
-      this.sendResponse(messageId, threadId, {
-        success: true,
-        output: clearedCount
-          ? `ℹ️ No command is currently executing\n🗑️ Cleared ${clearedCount} queued message${clearedCount === 1 ? '' : 's'}.`
-          : 'ℹ️ No command is currently executing',
-      });
-    }
+    if (aborted && !activeOperation) this.threadPool.setThreadBusy(threadId, false);
+    const status = aborted
+      ? executor?.abortStatusMessage?.() ?? (wasExecuting ? '✅ Current command has been aborted' : '⚠️ No command was executing, but executor has been reset')
+      : activeOperation ? 'Cancelled the current request. Worker cleanup may continue in the background.'
+        : 'ℹ️ No command is currently executing';
+    const cleared = clearedCount ? `\n🗑️ Cleared ${clearedCount} queued message${clearedCount === 1 ? '' : 's'}.` : '';
+    this.sendResponse(messageId, threadId, { success: true, output: status + cleared + queueNotice });
   }
 
   /**
@@ -2053,6 +2049,12 @@ You can also use natural language commands to control Claude Code CLI.`,
     }
   }
 
+  private queueClearNotice(threadId: string): string {
+    const scheduled = this.hostWaiters.get(threadId)?.length ?? 0;
+    return (this.pausedQueues.has(threadId) ? '\nQueue pause lifted.' : '')
+      + (scheduled ? `\nScheduled occurrences retained: ${scheduled}. Check /schedule list for status.` : '');
+  }
+
   private clearThreadQueue(threadId: string): number {
     clearTimeout(this.nativeQueueWakeups.get(threadId));
     this.nativeQueueWakeups.delete(threadId);
@@ -2132,10 +2134,12 @@ You can also use natural language commands to control Claude Code CLI.`,
     }
 
     if (action === 'clear') {
+      const queueNotice = this.queueClearNotice(threadId);
       const cleared = this.clearThreadQueue(threadId);
       this.sendResponse(messageId, threadId, {
         success: true,
-        output: cleared ? `🗑️ Cleared ${cleared} queued message${cleared === 1 ? '' : 's'}.` : 'ℹ️ This thread queue is empty.',
+        output: (cleared ? `🗑️ Cleared ${cleared} queued message${cleared === 1 ? '' : 's'}.`
+          : queueNotice ? 'No queued chat messages to clear.' : 'ℹ️ This thread queue is empty.') + queueNotice,
       });
       return;
     }
@@ -2151,9 +2155,11 @@ You can also use natural language commands to control Claude Code CLI.`,
     for (const summary of this.threadPool.getSummaries()) {
       const queued = this.threadQueues.get(summary.id) ?? [];
       const pending = Array.from(this.pendingQueueConfirmations.values()).filter((item) => item.info.threadId === summary.id);
-      if (summary.status !== 'running' && queued.length === 0 && pending.length === 0 && !this.pausedQueues.has(summary.id)) continue;
+      const scheduled = this.hostWaiters.get(summary.id)?.length ?? 0;
+      if (summary.status !== 'running' && !scheduled && queued.length === 0 && pending.length === 0 && !this.pausedQueues.has(summary.id)) continue;
       lines.push(`\n${summary.name} (${summary.backend ?? 'global'}) — ${summary.status}`);
       lines.push(`  Confirmed: ${queued.length}; awaiting confirmation: ${pending.length}`);
+      if (scheduled) lines.push(`  Scheduled occurrences waiting: ${scheduled}`);
       queued.forEach((command, index) => lines.push(`  ${index + 1}. ${command.content.replace(/\s+/g, ' ').slice(0, 160)}`));
       if (this.pausedQueues.has(summary.id)) lines.push('  ⏸️ Paused after a failed task. Use /queue continue or /abort.');
     }
@@ -2329,8 +2335,8 @@ You can also use natural language commands to control Claude Code CLI.`,
     this.pausedQueues.add(threadId);
     const count = this.threadQueues.get(threadId)?.length ?? 0;
     const pending = Array.from(this.pendingQueueConfirmations.values()).filter((item) => item.info.threadId === threadId).length;
-    console.warn(`[MessageHandler] Queue paused in thread ${threadId}: confirmed=${count}, awaiting_confirmation=${pending}`);
     const scheduled = this.hostWaiters.get(threadId)?.length ?? 0;
+    console.warn(`[MessageHandler] Queue paused in thread ${threadId}: confirmed=${count}, awaiting_confirmation=${pending}, scheduled=${scheduled}`);
     return `${error}\n\n⏸️ Queue paused after a failed task. Waiting: ${count} confirmed, ${pending} awaiting confirmation${scheduled ? `, ${scheduled} scheduled` : ''}. Use /queue continue to resume, or /queue clear to discard pending messages.`;
   }
 
