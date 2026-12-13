@@ -49,6 +49,7 @@ export interface AgyAcpRuntimeOptions {
    * exit of its previous native process group. The existing transcript becomes inert
    * historical context: none of its tool outcomes are settled, authorized or replayed. */
   recoverWorkerAssignment?: boolean;
+  prepareWorkerLoad?(): void;
   claimWorkerLoad?(): void;
   verifyWorkerLoad?(afterRejection?: boolean): void;
   workerClosed?(prefix?: AgyVerifiedHistory, interrupted?: boolean): void;
@@ -556,7 +557,7 @@ export class AgyAcpRuntime {
     }
     if (this.options.sessionId) {
       this.options.beforeSessionLoad?.();
-      if (this.options.claimWorkerLoad) this.restore.run(this.options.claimWorkerLoad);
+      if (this.options.prepareWorkerLoad) this.restore.run(this.options.prepareWorkerLoad);
     }
     const args = ['acp', '--stdio', '--process-per-session', '--disable-telemetry'];
     if (this.options.autoApprove) args.push('--dangerously-skip-permissions');
@@ -607,20 +608,23 @@ export class AgyAcpRuntime {
         this.recoveredHistory = { count: rows.length, lastStep: rows.at(-1)?.step_index ?? -1, digest: agyHistoryDigest(rows) };
         this.restore.run(this.options.beforeManualLoad);
       }
-      const claimedWorker = this.options.worker && this.options.claimWorkerLoad && this.options.verifyWorkerLoad;
       if (!archived && this.options.recoverWorkerAssignment) {
-        // A read failure occurs after claiming the worker but before the load
-        // RPC. Use the same exit and binding checks as a rejected RPC.
-        this.workerLoadRejected = !!claimedWorker;
         archived = await this.relay.readCheckpointTranscript(this.options.sessionId);
-        this.workerLoadRejected = false;
         if (!this.options.worker) throw new Error('The aborted AGY worker history changed before load.');
         // A recovered assignment keeps the whole saved transcript as context. Unsettled
         // receipts, denials or a missing terminal stay historical and never become live work.
         this.commands = new AgyCommandTasks(this.options.sessionId, this.options.home);
       }
+      if (this.closing) throw new Error('AGY startup was retired.');
+      // A worker claim belongs to the load RPC. Failed spawn, initialize or
+      // preflight must preserve the previous policy and interrupted history.
+      const claimedWorker = this.options.claimWorkerLoad;
+      if (claimedWorker) {
+        if (!this.options.worker || !this.options.verifyWorkerLoad) throw new Error('AGY worker load verification is unavailable.');
+        this.restore.run(claimedWorker);
+        this.workerLoadRejected = true;
+      }
       if (this.options.verifyWorkerLoad) this.restore.run(this.options.verifyWorkerLoad);
-      this.workerLoadRejected = !!claimedWorker;
       session = await this.client.loadSessionWithSetup(this.options.sessionId, this.options.cwd, this.options.mcpServers,
         claimedWorker ? (loaded, configure) => {
           this.workerLoadRejected = false;

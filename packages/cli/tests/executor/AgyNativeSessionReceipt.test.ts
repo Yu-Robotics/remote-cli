@@ -34,8 +34,11 @@ vi.mock('../../src/executor/agy/AgyAcpRuntime', () => ({ AgyAcpRuntime: class {
   async start() {
     if (this.started) return; this.started = true;
     this.options.recoverStoredRecords?.();
-    if (this.options.sessionId) { this.options.claimWorkerLoad?.(); this.options.verifyWorkerLoad?.(); }
-    else this.options.beforeAllocation?.();
+    if (this.options.sessionId) {
+      this.options.prepareWorkerLoad?.();
+      this.options.claimWorkerLoad?.();
+      this.options.verifyWorkerLoad?.();
+    } else this.options.beforeAllocation?.();
     this.running = true;
     if (state.lostReply) { this.allocationUnconfirmed = true; this.running = false; throw new Error('Synthetic lost allocation reply'); }
     const store = path.join(this.options.home, '.gemini', 'antigravity-cli', 'conversations'); fs.mkdirSync(store, { recursive: true });

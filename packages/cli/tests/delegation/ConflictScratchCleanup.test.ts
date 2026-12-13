@@ -32,6 +32,37 @@ describe.skipIf(process.platform !== 'linux')('production failed-integration cle
     expect(await gitText(f.root, ['rev-parse', 'HEAD'])).toBe(head);
     expect(await fs.readFile(path.join(f.root, '.git', 'index'))).toEqual(index);
   });
+  it.each(['original', 'modified', 'staged', 'link', 'private', 'missing', 'untracked'])(
+    'checks the original Git template before retrying an old conflict (%s)', async variant => {
+      await f.close();
+      f = await cleanupFixture(true);
+      const r = await f.conflict('content', true);
+      const template = path.join(r.directory, '.env.example');
+      if (variant === 'modified' || variant === 'staged') await fs.appendFile(template, 'USER_EDIT=example\n');
+      if (variant === 'staged') await runGit(r.directory, ['add', '--force', '.env.example']);
+      if (variant === 'link' || variant === 'missing') await fs.unlink(template);
+      if (variant === 'link') await fs.symlink('source.txt', template);
+      if (variant === 'private') await fs.writeFile(path.join(r.directory, '.env'), 'SYNTHETIC=example\n');
+      if (variant === 'untracked') {
+        await fs.mkdir(path.join(r.directory, 'extra'));
+        await fs.copyFile(template, path.join(r.directory, 'extra', '.env.example'));
+      }
+      const result = await f.manager.maintainIntegrationScratch(() => true);
+      if (variant === 'original') {
+        expect(result.removed).toBe(1);
+        expect(await exists(r.directory)).toBe(false);
+        const { intent } = await current(r.id);
+        expect(intent.retention).toBe('unclassified-external-window');
+        const saved = intent.files.find((entry: any) => entry.name === '.env.example');
+        expect(saved).toBeDefined();
+        expect(saved.capture).toBeUndefined();
+      } else {
+        expect(result.held).toBe(1);
+        expect(await exists(r.directory)).toBe(true);
+        expect(await exists(evidence(r.id))).toBe(false);
+      }
+      expect((await read(f.artifactFile)).disposition).toBe('pending');
+    });
   it('does not compact-copy a large unchanged file already durable in the worker tree', async () => {
     const file = await fs.open(path.join(f.workspace.directory, 'large.bin'), 'w');
     try { await file.truncate(17 * 1024 * 1024); } finally { await file.close(); }

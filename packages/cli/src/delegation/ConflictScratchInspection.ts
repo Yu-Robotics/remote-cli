@@ -85,6 +85,9 @@ export async function inspectConflictScratch(root: string, record: IntegrationSc
   const wrapper = await runGit(source.root, ['cat-file', 'commit', head]); budget(wrapper.length);
   if (wrapper.length > 65536 || !wrapper.toString().endsWith(`\n\nRemote CLI integration input ${artifact.taskId}\n`)) scratchHold('scratch-binding-changed');
   const durable = new Set<string>();
+  // A sample is disposable only when all three immutable trees agree at the
+  // same path. An object reachable elsewhere is not evidence for this file.
+  const examples = new Map<string, { oid: string; trees: number }>();
   for (const ref of [head, merge, artifact.input.commit]) {
     const tree = await runGit(source.root, ['ls-tree', '-r', '-z', '--full-tree', ref]); budget(tree.length);
     if (!Buffer.from(tree.toString()).equals(tree)) scratchHold('scratch-unsafe-boundary');
@@ -92,6 +95,11 @@ export async function inspectConflictScratch(root: string, record: IntegrationSc
       const match = /^(100644|100755|120000) blob ([a-f0-9]{40}|[a-f0-9]{64})\t(.+)$/s.exec(line);
       if (!match) scratchHold('scratch-unsafe-boundary');
       durable.add(match![2]);
+      if (match![3].split('/').at(-1) === '.env.example') {
+        const prior = examples.get(match![3]);
+        if (match![1] !== '100644' || prior && prior.oid !== match![2]) scratchHold('scratch-unsafe-boundary');
+        examples.set(match![3], { oid: match![2], trees: (prior?.trees ?? 0) + 1 });
+      }
     }
   }
   const index = await runGit(record.directory, ['ls-files', '--stage', '-z']); budget(index.length);
@@ -112,6 +120,10 @@ export async function inspectConflictScratch(root: string, record: IntegrationSc
     if (!match || !within(record.directory, path.resolve(record.directory, match[4]))
       || match[4].split('/').includes('.git')) scratchHold('scratch-unsafe-boundary');
     const entry: ScratchIndexEntry = { mode: match![1], oid: match![2], stage: Number(match![3]), name: match![4] };
+    if (entry.name.split('/').at(-1) === '.env.example'
+      && (entry.stage !== 0 || entry.mode !== '100644' || examples.get(entry.name)?.oid !== entry.oid)) {
+      scratchHold('scratch-unsafe-boundary');
+    }
     if (!durable.has(entry.oid)) {
       const size = Number(await gitText(source.root, ['cat-file', '-s', entry.oid]));
       if (!Number.isSafeInteger(size) || size < 0 || size > limits.fileBytes) scratchHold('scratch-quota-exceeded');
@@ -130,8 +142,11 @@ export async function inspectConflictScratch(root: string, record: IntegrationSc
     for (const name of (await fs.readdir(directory)).sort()) {
       count++; budget();
       const child = relative ? `${relative}/${name}` : name, file = path.join(directory, name), current = await fs.lstat(file);
+      const example = examples.get(child);
       if (current.dev !== stat.dev || !current.isDirectory() && !current.isFile() && !current.isSymbolicLink()
-        || current.isFile() && current.nlink !== 1 || /^(?:\.env(?:\..*)?|auth\.json|credentials\.json)$/i.test(name)) scratchHold('scratch-unsafe-boundary');
+        || current.isFile() && current.nlink !== 1) scratchHold('scratch-unsafe-boundary');
+      if (/^(?:\.env(?:\..*)?|auth\.json|credentials\.json)$/i.test(name)
+        && (!example || example.trees !== 3 || !current.isFile() || expected.get(child)?.length !== 1)) scratchHold('scratch-unsafe-boundary');
       if (child === '.git' && current.isFile()) { gitNode = cleanupDigest(await readCleanupFile(file)); continue; }
       if (name === '.git') scratchHold('scratch-unsafe-boundary');
       if (current.isDirectory()) { files.push({ name: child, directory: true, identity: scratchIdentity(current) }); await walk(child); continue; }
@@ -163,6 +178,10 @@ export async function inspectConflictScratch(root: string, record: IntegrationSc
       // Windows file attributes do not encode Git's executable bit; retain the immutable index mode.
       if (process.platform === 'win32' && match) fileRecord.mode = match.mode;
       const matches = !!match;
+      if (example) {
+        if (!matches || oid !== example.oid) scratchHold('scratch-unsafe-boundary');
+        examples.delete(child);
+      }
       if (current.isSymbolicLink() && (!matches || !durable.has(oid))) scratchHold('scratch-unsafe-boundary');
       if (!matches || !durable.has(oid)) {
         if (length > limits.fileBytes) scratchHold('scratch-quota-exceeded');
@@ -172,6 +191,7 @@ export async function inspectConflictScratch(root: string, record: IntegrationSc
     }
   };
   await walk('');
+  if (examples.size) scratchHold('scratch-unsafe-boundary');
   if (!gitNode || !(await readCleanupFile(path.join(gitDirectory, 'index'), limits.readBytes)).equals(savedIndex)) scratchHold('scratch-snapshot-changed');
   await verifyWorkspaceExports(path.join(root, 'exports', artifact.taskId), artifact.exports ?? []);
   return { head, merge, gitDirectory, gitNode, indexHash: cleanupDigest(savedIndex), indexEntries, files, blobs,

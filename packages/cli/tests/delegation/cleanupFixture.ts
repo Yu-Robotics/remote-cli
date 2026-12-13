@@ -15,7 +15,7 @@ export const read = async <T = any>(file: string): Promise<T> => JSON.parse(awai
 export const write = async (file: string, value: unknown) => fs.writeFile(file, JSON.stringify(value));
 export const exists = (file: string) => fs.lstat(file).then(() => true, error => { if (error.code === 'ENOENT') return false; throw error; });
 
-export async function cleanupFixture() {
+export async function cleanupFixture(withTemplate = false) {
   const bootstrapHome = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'cleanup-bootstrap-')));
   const homedir = vi.spyOn(os, 'homedir').mockReturnValue(bootstrapHome);
   vi.stubEnv('HOME', bootstrapHome); vi.stubEnv('USERPROFILE', bootstrapHome);
@@ -32,6 +32,11 @@ export async function cleanupFixture() {
   const owner = new DelegationOwnership(path.join(root, 'fixture-owner')); await owner.acquire();
   manager.setOwnership(owner, async () => undefined);
   const source = (await manager.discover(fixture.root))!;
+  if (withTemplate) {
+    await fs.writeFile(path.join(fixture.root, '.env.example'), 'SYNTHETIC=example\n');
+    await runGit(fixture.root, ['add', '--force', '.env.example']);
+    await runGit(fixture.root, ['commit', '-m', 'Track synthetic environment example']);
+  }
   const workspace = await manager.prepare(lane, source, await manager.baseline(source), randomUUID());
   const artifactFile = path.join(storage, 'artifacts', workspace.taskId + '.json');
   const workspaceFile = path.join(storage, 'lanes', lane.id + '.json');

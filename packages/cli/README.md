@@ -14,6 +14,17 @@ From CLI 1.6.204, Claude Code model aliases show the alias name followed by the 
 
 From CLI 1.6.314, Linux service commands accept systemd output that omits empty stop-command lists, avoiding false shutdown-policy errors on generated units. Custom stop commands and incompatible signal or timeout settings still block the operation. Update the CLI to receive this fix; a Router-only update does not activate it.
 
+From CLI 1.6.331, Linux can automatically archive merge conflicts and remove
+their temporary worktrees when a tracked `.env.example` matches the same
+path in the original input, both merge trees and the Git index. Modified
+or unverified samples and private environment files still block cleanup.
+
+From CLI 1.6.331, an AGY worker keeps its saved session record if process
+startup, initialization or transcript checks fail before loading. A new
+assignment can also resume an older interrupted load after multiple denied
+retries when the manager verifies prior process exits and the original
+session identity. Unverified exits or changed session files still block reuse.
+
 From CLI 1.6.330, a confirmed native task-management refusal can leave
 later timers eligible. On the first turn after recovery, an authenticated
 background command exit can settle the original running receipt. Tool

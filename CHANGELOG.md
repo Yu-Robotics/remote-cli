@@ -13,6 +13,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 - Corrected deployment, protocol, security, backend-switching, and release instructions; marked superseded plans and test reports as historical.
 
+## [1.6.331] - 2026-12-13
+
+### Fixed
+- Recover legacy AGY worker load claims across denied assignments with verified process exits and session identity. Defer the replacement claim until initialization and transcript preflight succeed so earlier failures preserve the original recovery record.
+- Allow Linux conflict workspace cleanup to proceed with a regular .env.example only when the original input, both merge trees, stage-zero index and working file agree at the same path. Keep the original conflict recovery and ownership checks.
+
 ## [1.6.330] - 2026-12-13
 
 ### Fixed

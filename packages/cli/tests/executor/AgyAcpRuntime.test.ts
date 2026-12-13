@@ -28,6 +28,7 @@ import { JsonStore } from '../../../router/src/storage/JsonStore';
 import { ThreadManager } from '../../src/thread/ThreadManager';
 
 const native = vi.hoisted(() => ({
+  failSpawn: false, duringInitialize: undefined as (() => Promise<void>) | undefined,
   clients: [] as any[], accept: undefined as any, fault: undefined as any,
   restore: vi.fn(async () => {}), configure: vi.fn(async () => {}), bind: vi.fn(),
   settingFailure: false, settingError: undefined as Error | undefined,
@@ -75,9 +76,14 @@ vi.mock('../../src/executor/acp/AcpClient', async importOriginal => ({ ...await 
   rejectPrompt?: (error: Error) => void;
   exited: Promise<void>; onExit!: () => void;
   constructor(public command: string, public args: string[], public cwd: string, public callbacks: AcpEventCallbacks, _managed: boolean, public launch: any) {
+    if (native.failSpawn) throw new Error('Synthetic process start failure');
     native.clients.push(this); this.exited = new Promise(resolve => { this.onExit = resolve; });
   }
-  async initialize() { await native.initializeWait; return native.agentVersion ? { agentInfo: { name: 'Antigravity ACP Server', version: native.agentVersion } } : {}; }
+  async initialize() {
+    await native.initializeWait;
+    await native.duringInitialize?.();
+    return native.agentVersion ? { agentInfo: { name: 'Antigravity ACP Server', version: native.agentVersion } } : {};
+  }
   state() { return { sessionId: this.session, configOptions: [
     { id: 'model', category: 'model', type: 'select', currentValue: this.model },
     { id: 'thought_level', category: 'thought_level', type: 'select', currentValue: this.thought, options: ['low', 'medium', 'high'].map(value => ({ value, name: value })) },
@@ -202,6 +208,7 @@ beforeEach(async () => {
   native.home = home; vi.stubEnv('HOME', home); vi.stubEnv('USERPROFILE', home);
   native.realHooks = false; native.clients.length = 0; native.initializeWait = undefined; native.nativeAvailable = true; native.exitConfirmed = true;
   native.duringLoad = undefined; native.loadedRows = undefined; native.agentVersion = undefined;
+  native.failSpawn = false; native.duringInitialize = undefined;
   native.confirmTranscript.mockReset().mockResolvedValue(true);
   native.settingFailure = false; native.settingError = undefined; native.settingWait = undefined; native.sessionId = 'synthetic-session';
   native.restore.mockClear(); native.configure.mockClear(); native.bind.mockClear();
@@ -4864,7 +4871,111 @@ describe('AGY production fresh-session entry (synthetic native records)', () => 
       expect(native.clients).toHaveLength(0);
     });
 
-    it('preserves the original worker abort proof when transcript preflight fails', async () => {
+    it.each(['confirmed', 'missing intermediate exit', 'new proof', 'missing shutdown'])(
+      'checks legacy recovery across failed assignments (%s)', async kind => {
+        const { DelegatedWorkerSessionStore } = await import('../../src/delegation/DelegatedWorkerSessionStore');
+        const { policy, proof, target, transcript } = await failedLoadFixture();
+        const old = { ...await proof(), closed: false, recoveredGeneration: 33, claim: randomUUID(),
+          ...(kind === 'new proof' && { checksTranscriptPreflight: true }) };
+        await fs.writeFile(policy, JSON.stringify(old));
+        const directory = path.join(home, 'synthetic-lanes');
+        const id = workerLane.slice('delegate-lane-'.length);
+        const identity = { threadId: 'parent', backend: 'agy' as const, workingDirectory: cwd, workspaceGeneration: 0 };
+        await fs.mkdir(directory);
+        await fs.writeFile(path.join(directory, id + '.json'), JSON.stringify({ ...identity, id,
+          executorThreadId: workerLane, state: 'ready', createdAt: 1, updatedAt: 2, nativeSession: target,
+          contextGeneration: 33, nativeGroupExitGeneration: 33, shutdownConfirmedGeneration: 33 }));
+        // Reopen the manager after each failed assignment to exercise the persisted exit chain.
+        for (const generation of [34, 35]) {
+          const store = new DelegatedWorkerSessionStore(directory);
+          expect((await store.acquire(identity)).lane.contextGeneration).toBe(generation);
+          if (generation === 35 && kind === 'missing intermediate exit') {
+            await expect(store.claimAgyAssignment(id, generation)).rejects.toThrow('unconfirmed');
+          } else await store.claimAgyAssignment(id, generation);
+          if (generation !== 35 || kind !== 'missing shutdown') {
+            await store.markShutdownConfirmed(id, generation, generation !== 34 || kind !== 'missing intermediate exit');
+          }
+          await store.markReady(id);
+        }
+        const store = new DelegatedWorkerSessionStore(directory);
+        expect((await store.acquire(identity)).lane.contextGeneration).toBe(36);
+        if (kind === 'missing intermediate exit' || kind === 'missing shutdown') {
+          await expect(store.claimAgyAssignment(id, 36)).rejects.toThrow('unconfirmed');
+          expect(await proof()).toEqual(old);
+          return;
+        }
+        const agyAssignment = await store.claimAgyAssignment(id, 36);
+        expect(agyAssignment.previousExitGeneration).toBe(35);
+        executor = new AgyExecutor(new DirectoryGuard([cwd]), {
+          delegationWorker: true, initialWorkingDirectory: cwd, threadId: workerLane, agyAssignment,
+        });
+        if (kind === 'new proof') {
+          await expect(executor.execute('blocked')).rejects.toThrow('pending work is unconfirmed');
+          expect(await proof()).toEqual(old);
+          expect(native.clients).toHaveLength(0);
+          return;
+        }
+        const history = await fs.readFile(transcript);
+        await expect(executor.execute('fresh assignment')).resolves.toMatchObject({ success: true });
+        expect(last().prompts).toEqual(['fresh assignment']);
+        expect(last().session).toBe(old.sessionId);
+        await executor.destroy();
+        expect(await proof()).toMatchObject({ closed: true, recoveredGeneration: 36, checksTranscriptPreflight: true });
+        expect(await fs.readFile(transcript)).toEqual(history);
+      });
+
+    it.each(['spawn', 'initialize', 'exit pending'])('keeps the saved worker proof on startup failure (%s)', async kind => {
+      const { assign, policy, proof } = await failedLoadFixture();
+      await fs.writeFile(policy, JSON.stringify({ ...await proof(), settled: true }));
+      const original = await fs.readFile(policy);
+      executor = assign(2, 1);
+      const load = native.duringLoad = vi.fn(async () => {});
+      native.failSpawn = kind === 'spawn';
+      native.duringInitialize = async () => { throw new Error('Synthetic initialize failure'); };
+      native.exitConfirmed = kind !== 'exit pending';
+      await expect(executor.execute('first')).rejects.toThrow(kind === 'initialize' ? 'initialize' : 'startup');
+      expect(native.clients).toHaveLength(kind === 'spawn' ? 0 : 1);
+      if (!native.exitConfirmed) {
+        await expect(executor.waitForManagedProcessGroupExit()).rejects.toThrow('unconfirmed');
+        native.exitConfirmed = true;
+      }
+      await executor.destroy();
+      expect(await fs.readFile(policy)).toEqual(original);
+      native.failSpawn = false;
+      executor = assign(3, 2);
+      await expect(executor.execute('second')).rejects.toThrow('initialize');
+      await executor.destroy();
+      expect(await fs.readFile(policy)).toEqual(original);
+      expect(load).not.toHaveBeenCalled();
+      native.duringInitialize = undefined;
+      executor = assign(4, 3);
+      await expect(executor.execute('retry')).resolves.toMatchObject({ success: true });
+      expect(last().session).toBe(native.sessionId);
+      expect(last().prompts).toEqual(['retry']);
+      expect(load).toHaveBeenCalledOnce();
+    });
+
+    it.each(['policy', 'pointer', 'database'])('refuses a changed worker %s during initialization before claiming', async kind => {
+      const { policy, pointer, db, proof } = await failedLoadFixture();
+      const load = native.duringLoad = vi.fn(async () => {});
+      const saved = await fs.readFile(policy);
+      const replacement = Buffer.from(JSON.stringify({ ...await proof(), claim: randomUUID() }));
+      native.duringInitialize = async () => {
+        if (kind === 'policy') await fs.writeFile(policy, replacement);
+        if (kind === 'pointer') await fs.appendFile(pointer, ' ');
+        if (kind === 'database') {
+          await fs.rename(db, db + '.original');
+          await fs.writeFile(db, 'replacement');
+        }
+      };
+      await expect(executor.execute('blocked')).rejects.toThrow('session-load');
+      await executor.destroy();
+      expect(load).not.toHaveBeenCalled();
+      expect(last().prompts).toEqual([]);
+      expect(await fs.readFile(policy)).toEqual(kind === 'policy' ? replacement : saved);
+    });
+
+    it.each(['preflight', 'initialize'])('preserves the original worker abort proof when %s fails', async stage => {
       const { client, outcome } = await startInterruptibleWorker(false);
       expect(await executor.abort()).toBe(true);
       await outcome;
@@ -4875,23 +4986,26 @@ describe('AGY production fresh-session entry (synthetic native records)', () => 
       const transcript = transcriptPath(client.launch.env.HOME, client.session);
       const read = fs.readFile.bind(fs);
       const spy = vi.spyOn(fs, 'readFile').mockImplementation(async (file, options) => {
-        if (file === transcript) throw new Error('Synthetic transcript size limit');
+        if (stage === 'preflight' && file === transcript) throw new Error('Synthetic transcript size limit');
         return read(file, options);
       });
+      native.duringInitialize = async () => { throw new Error('Synthetic initialize failure'); };
       executor = makeWorker();
-      await expect(executor.execute('blocked')).rejects.toThrow('session-load');
+      await expect(executor.execute('blocked')).rejects.toThrow(stage === 'preflight' ? 'session-load' : 'initialize');
+      native.duringInitialize = undefined;
       spy.mockRestore();
       await executor.destroy();
       expect(await fs.readFile(file, 'utf8')).toBe(original);
-      expect(native.clients).toHaveLength(1);
+      expect(native.clients).toHaveLength(stage === 'preflight' ? 1 : 2);
       native.loadedRows = structuredClone(client.rows);
       executor = makeWorker();
       await expect(executor.execute('fresh objective')).resolves.toMatchObject({ success: true });
       expect(last().prompts).toEqual(['fresh objective']);
     });
 
-    it.each([true, false])('closes a failed worker transcript preflight only after group exit (immediate=%s)', async immediate => {
-      const { assign, transcript, proof } = await failedLoadFixture();
+    it.each([true, false])('preserves the worker proof on failed transcript preflight (immediate=%s)', async immediate => {
+      const { assign, transcript, policy } = await failedLoadFixture();
+      const original = await fs.readFile(policy);
       const load = native.duringLoad = vi.fn(async () => {});
       const read = fs.readFile.bind(fs);
       const spy = vi.spyOn(fs, 'readFile').mockImplementation(async (file, options) => {
@@ -4903,14 +5017,14 @@ describe('AGY production fresh-session entry (synthetic native records)', () => 
       spy.mockRestore();
       expect(load).not.toHaveBeenCalled();
       expect(last().prompts).toEqual([]);
-      expect(await proof()).toMatchObject({ closed: immediate, settled: false, recoveredGeneration: 2 });
+      expect(await fs.readFile(policy)).toEqual(original);
       if (!immediate) {
-        await expect(assign(3).execute('blocked')).rejects.toThrow('pending work is unconfirmed');
+        await expect(executor.waitForManagedProcessGroupExit()).rejects.toThrow('unconfirmed');
         native.exitConfirmed = true;
       }
       await executor.destroy();
-      expect(await proof()).toMatchObject({ closed: true, settled: false, recoveredGeneration: 2 });
-      executor = assign(3);
+      expect(await fs.readFile(policy)).toEqual(original);
+      executor = assign(3, 2);
       await expect(executor.execute('new assignment')).resolves.toMatchObject({ success: true });
       expect(load).toHaveBeenCalledOnce();
       expect(last().prompts).toEqual(['new assignment']);
