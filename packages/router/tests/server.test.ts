@@ -615,6 +615,26 @@ describe('RouterServer', () => {
       return { send, close, replies };
     }
 
+    it('identifies a stalled card before the receipt deadline and samples stream counts', async () => {
+      const { send, replies } = await connect();
+      await mockFeishuHandler.setOnStartStreaming.mock.calls[0][0](resume.messageId, 'user-1', 'old-card', 'device-1', 'thread-1');
+      for (const chunk of ['first', 'second']) {
+        await send({ type: 'stream', messageId: resume.messageId, openId: 'user-1', chunk });
+      }
+      let release!: () => void;
+      mockFeishuHandler.finalizeStreamingMessage.mockImplementationOnce(() => new Promise(resolve => { release = () => resolve(true); }));
+      const result = send({ type: 'response', messageId: resume.messageId, openId: 'user-1', success: true });
+      await vi.advanceTimersByTimeAsync(5100);
+      const events = () => vi.mocked(console.info).mock.calls.map(call => call[1] as any).filter(Boolean);
+      expect(events().filter(e => e.event === 'stream_progress')).toHaveLength(1);
+      expect(events()).toContainEqual(expect.objectContaining({ event: 'task_finalization_started', frames: 2 }));
+      expect(events()).toContainEqual(expect.objectContaining({ event: 'task_finalization_waiting', stage: 'card' }));
+      expect(replies().some(message => message.type === 'task_result_ack')).toBe(false);
+      release();
+      await result;
+      expect(replies().some(message => message.type === 'task_result_ack')).toBe(true);
+    });
+
     it('records failed finalization withholding ACK, connected recovery replacement, and local ACK acceptance', async () => {
       const { send, close, replies } = await connect();
       await mockFeishuHandler.setOnStartStreaming.mock.calls[0][0](resume.messageId, 'user-1', 'old-card', 'device-1', 'thread-1');
@@ -622,10 +642,12 @@ describe('RouterServer', () => {
       await send({ type: 'response', messageId: resume.messageId, openId: 'user-1', success: true });
       const events = () => vi.mocked(console.info).mock.calls.map(call => call[1] as any);
       expect(replies().some(message => message.type === 'task_result_ack')).toBe(false);
-      expect(events()).toContainEqual(expect.objectContaining({ event: 'task_finalization_failed' }));
+      expect(events()).toContainEqual(expect.objectContaining({ event: 'task_finalization_failed',
+        stage: 'card', elapsedMs: expect.any(Number), task: expect.stringMatching(/^[a-f0-9]{24}$/) }));
       expect(events().some(e => e.event === 'result_ack_send')).toBe(false);
       await send({ ...resume, taskResume: { ...resume.taskResume, state: 'completed' } });
       expect(events()).toContainEqual(expect.objectContaining({ event: 'resume_card_created', reason: 'previous_card_finalizing' }));
+      expect(events()).toContainEqual(expect.objectContaining({ event: 'task_resume_received', state: 'completed' }));
       expect(mockFeishuHandler.sendStreamingStart.mock.calls.at(-1)[4]).toBe(resume.messageId);
       expect(events()).toContainEqual(expect.objectContaining({ event: 'resume_ack_send', success: true, acceptedLocally: true }));
       expect(events().some(e => e.event === 'socket_close')).toBe(false);

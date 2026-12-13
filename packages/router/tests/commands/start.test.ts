@@ -26,7 +26,7 @@ const signals = ['SIGTERM', 'SIGINT'] as const;
 describe('Router startup admission and lifecycle', () => {
   let directory: string;
   let pidFile: string;
-  let config: { get: Mock<[string, string], string> };
+  let config: { get: Mock<[string, string], string>; getConfigPath(): string };
   let store: { initialize: ReturnType<typeof vi.fn> };
   let server: { start: ReturnType<typeof vi.fn>; stop: ReturnType<typeof vi.fn> };
   let exit: MockInstance<Parameters<typeof process.exit>, ReturnType<typeof process.exit>>;
@@ -51,7 +51,8 @@ describe('Router startup admission and lifecycle', () => {
     directory = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'router-start-test-')));
     pidFile = path.join(directory, '.remote-cli-router', 'server.pid');
     vi.spyOn(os, 'homedir').mockReturnValue(directory);
-    config = { get: vi.fn((_section: string, key: string): string => key === 'appId' ? 'synthetic-app' : 'synthetic-placeholder') };
+    config = { getConfigPath: () => path.join(path.dirname(pidFile), 'config.json'),
+      get: vi.fn((_section: string, key: string): string => key === 'appId' ? 'synthetic-app' : 'synthetic-placeholder') };
     vi.mocked(ConfigManager.initialize).mockResolvedValue(config as unknown as ConfigManager);
     store = { initialize: vi.fn().mockResolvedValue(undefined) };
     vi.mocked(JsonStore).mockImplementation(() => store as unknown as JsonStore);

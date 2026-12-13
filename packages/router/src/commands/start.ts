@@ -2,6 +2,8 @@ import { ConfigManager } from '../config/ConfigManager';
 import { JsonStore } from '../storage/JsonStore';
 import { RouterServer } from '../server';
 import { PidManager } from '../utils/PidManager';
+import { startDeliveryJournal } from '../utils/DeliveryDiagnostics';
+import path from 'path';
 
 const SHUTDOWN_TIMEOUT_MS = 5000;
 const PID_CLEANUP_TIMEOUT_MS = 1000;
@@ -10,6 +12,7 @@ const PID_CLEANUP_TIMEOUT_MS = 1000;
 export async function startCommand(): Promise<void> {
   const pidManager = new PidManager();
   let server: RouterServer | undefined;
+  let closeJournal: (() => Promise<void>) | undefined;
   let shuttingDown = false;
   let finalizing = false;
   let finished = false;
@@ -68,6 +71,7 @@ export async function startCommand(): Promise<void> {
         console.error('Error during shutdown:', error);
         code = 1;
       }
+      if (closeJournal) await closeJournal();
       finalize(code);
     });
   };
@@ -117,6 +121,7 @@ export async function startCommand(): Promise<void> {
       if (shuttingDown) return;
       await store.initialize();
       if (shuttingDown) return;
+      closeJournal = startDeliveryJournal(path.dirname(config.getConfigPath()));
       server = new RouterServer(config, store);
       if (shuttingDown) return;
       await server.start();

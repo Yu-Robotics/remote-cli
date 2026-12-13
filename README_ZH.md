@@ -846,6 +846,14 @@ in the original thread. After foreground recovery, that thread can create manage
 schedules even when old tool calls failed or have no final result.
 Missed occurrences stay skipped.
 
+From 1.6.333, match the CLI and Router stream counts and result receipts
+using the same hashed task ID. The Router keeps delivery timing, card status,
+error codes and recovery events in `delivery.jsonl` beside its configuration.
+The current file and its previous copy (`.1`) each hold up to 4 MiB. Mount
+this directory persistently to retain records across container replacement.
+The journal excludes message bodies and raw identifiers. Heavy load, disk
+errors or abrupt exits can cause gaps. Recovery does not replay lost text.
+
 From CLI 1.6.332, an AGY thread uses the model selected with `/model <name>`
 on its first prompt. If AGY explicitly rejects an unknown model, you can
 select another model in the same chat. Resetting a resumed session uses

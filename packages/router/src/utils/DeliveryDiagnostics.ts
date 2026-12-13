@@ -1,4 +1,15 @@
 import { createHash, createHmac, randomBytes } from 'crypto';
+import { DeliveryJournal } from './DeliveryJournal';
+
+let journal: DeliveryJournal | undefined;
+
+export function startDeliveryJournal(directory: string): () => Promise<void> {
+  const writer = journal = new DeliveryJournal(directory);
+  return async () => {
+    if (journal === writer) journal = undefined;
+    await writer.flush();
+  };
+}
 
 /** Shared with the CLI: only hash the existing opaque task identifier, never content. */
 export function taskCorrelation(id: unknown): string | undefined {
@@ -10,6 +21,7 @@ export function taskCorrelation(id: unknown): string | undefined {
 
 /** Callers supply fixed event names and allowlisted metadata, never arbitrary error objects. */
 export function deliveryEvent(event: string, fields: Record<string, unknown> = {}): void {
+  journal?.write(event, fields);
   try { console.info('[DeliveryDiagnostics]', { event, ...fields }); } catch { /* Diagnostics cannot fail delivery. */ }
 }
 

@@ -13,6 +13,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 - Corrected deployment, protocol, security, backend-switching, and release instructions; marked superseded plans and test reports as historical.
 
+## [1.6.333] - 2026-12-13
+
+### Added
+- Correlate CLI and Router stream counts with card delivery, stalled finalization and recovery receipts. Keep a bounded, filtered delivery journal in the Router data directory across restarts.
+
 ## [1.6.332] - 2026-12-13
 
 ### Fixed

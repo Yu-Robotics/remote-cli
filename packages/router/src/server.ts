@@ -112,6 +112,9 @@ interface StreamingMessageState {
   imageHashes?: Set<string>;
   imageDrainDeadline?: number;
   lastRenderedTextLength: number;
+  receivedFrames?: number;
+  lastFrameAt?: number;
+  lastProgressLogAt?: number;
   delegationProgress: Map<string, DelegationProgressState>;
   toolCalls: Map<string, ToolCallProgressState>;
 }
@@ -857,6 +860,7 @@ export class RouterServer {
       // Handle incoming messages
       ws.on('message', async (data: Buffer) => {
         let finishQueueMessage: (() => void) | undefined;
+        let diagnosticId: unknown;
         try {
           if (this.stopping || socketClosed || (!registered && (data.byteLength > INGRESS_LIMITS.preauthBytes
             || !admission.active() || (!observesWire && !admission.receive(data.byteLength))))) {
@@ -864,6 +868,7 @@ export class RouterServer {
           }
           const message = JSON.parse(data.toString());
           if (!message || typeof message !== 'object') return;
+          diagnosticId = message.messageId;
 
           if (!deviceId && message.type !== MessageType.BINDING_REQUEST && message.type !== MessageType.HEARTBEAT) return;
 
@@ -1035,7 +1040,8 @@ export class RouterServer {
               if (!taskRecoveryEnabled || !deviceId) break;
               const current = imageCurrent;
               let success = false;
-              deliveryEvent('task_resume_received', { task: taskCorrelation(message.messageId), connectionEpoch });
+              deliveryEvent('task_resume_received', { task: taskCorrelation(message.messageId), connectionEpoch,
+                state: ['completed', 'failed', 'running'].includes(message.taskResume?.state) ? message.taskResume.state : undefined });
               try {
                 success = await this.handleTaskResume(message, deviceId, current);
               } catch (error) {
@@ -1501,6 +1507,16 @@ export class RouterServer {
             case 'stream':
               // Handle streaming output from device
               if (message.messageId && message.openId) {
+                const stream = this.streamingMessages.get(executionKey(deviceId!, message.messageId));
+                if (stream && stream.openId === message.openId && !stream.finalizing) {
+                  stream.receivedFrames = (stream.receivedFrames ?? 0) + 1;
+                  stream.lastFrameAt = Date.now();
+                  if (stream.lastProgressLogAt === undefined || stream.lastFrameAt - stream.lastProgressLogAt >= 30_000) {
+                    stream.lastProgressLogAt = stream.lastFrameAt;
+                    deliveryEvent('stream_progress', { task: taskCorrelation(message.messageId), connectionEpoch,
+                      frames: stream.receivedFrames, lastFrameAt: stream.lastFrameAt, pendingUpdate: !!stream.updateInFlight });
+                  }
+                }
                 const streamType = message.streamType || 'text';
 
                 switch (streamType) {
@@ -1566,7 +1582,7 @@ export class RouterServer {
               console.log('Unknown message type:', message.type);
           }
         } catch (error) {
-          deliveryEvent('router_message_failed', { connectionEpoch, ...safeCardError(error) });
+          deliveryEvent('router_message_failed', { connectionEpoch, task: taskCorrelation(diagnosticId), ...safeCardError(error) });
         } finally {
           finishQueueMessage?.();
         }
@@ -2890,7 +2906,16 @@ Directory: \`${escape(info.cwd)}\` · Remaining: ${info.remainingCount}</font>`;
     const streamData = this.streamingMessages.get(executionKey(deviceId, messageId));
     if (!streamData) return false;
     const task = taskCorrelation(messageId);
-    deliveryEvent('task_finalization_started', { task, card: taskCorrelation(streamData.feishuMessageId) });
+    const started = Date.now();
+    let stage = 'images';
+    let finished = false;
+    const progress = () => ({ task, card: taskCorrelation(streamData.feishuMessageId),
+      stage, elapsedMs: Math.max(0, Date.now() - started) });
+    deliveryEvent('task_finalization_started', { ...progress(), frames: streamData.receivedFrames ?? 0,
+      lastFrameAt: streamData.lastFrameAt, pendingUpdate: !!streamData.updateInFlight });
+    // Record the wait before the CLI's usual 15-second receipt deadline.
+    const slow = setTimeout(() => deliveryEvent('task_finalization_waiting', progress()), 5000);
+    slow.unref?.();
     try {
 
       const route = this.imageReplies.get(executionKey(deviceId, messageId));
@@ -2906,11 +2931,16 @@ Directory: \`${escape(info.cwd)}\` · Remaining: ${info.remainingCount}</font>`;
       streamData.finalizing = true;
       streamData.updatePending = false;
       this.clearDelegationProgressTimers(streamData);
+      stage = 'pending_update';
       await streamData.updateInFlight;
+      stage = 'route';
       if (!await this.canDispatchStreamOutput(messageId, streamData)) return false;
 
+      stage = 'inline_parent';
       await this.admitInlineParent(deviceId, messageId).catch(() => {});
+      stage = 'route';
       if (deliveryCurrent && !await deliveryCurrent()) return false;
+      stage = 'card';
       const { feishuMessageId, openId } = streamData;
 
       if (feishuMessageId) {
@@ -3022,6 +3052,7 @@ Directory: \`${escape(info.cwd)}\` · Remaining: ${info.remainingCount}</font>`;
           .filter(Boolean);
         if (output && !parts.includes(output)) parts.push(output);
         if (!await this.canDispatchStreamOutput(messageId, streamData)) return false;
+        stage = 'fallback';
         const receipt = streamData.fallbackReceipt ??= this.feishuLongConnHandler.sendMessageWithReceipt(openId,
           [`Device: ${this.deviceLabel(openId, streamData.deviceId)} / ${streamData.threadName ?? streamData.threadId ?? 'unknown thread'}`, ...parts, success ? '✅ Completed' : `❌ Error: ${error || 'Command failed'}`].join('\n\n'));
         const deliveredId = await receipt;
@@ -3030,6 +3061,7 @@ Directory: \`${escape(info.cwd)}\` · Remaining: ${info.remainingCount}</font>`;
           return false;
         }
         if (streamData.threadId && !streamData.managementReceipt) {
+          stage = 'registration';
           await this.registerDeliveredThreadCards(messageId, streamData, [deliveredId]);
           const route = this.store.getCardThread(deliveredId);
           if (route?.threadId !== streamData.threadId || route.deviceId !== streamData.deviceId || route.openId !== openId
@@ -3038,7 +3070,8 @@ Directory: \`${escape(info.cwd)}\` · Remaining: ${info.remainingCount}</font>`;
         if (!await this.canDispatchStreamOutput(messageId, streamData)) return false;
       }
 
-      deliveryEvent('task_finalization_complete', { task });
+      finished = true;
+      deliveryEvent('task_finalization_complete', progress());
       // Keep durable card associations after removing the completed streaming session.
       if (this.streamingMessages.get(executionKey(deviceId, messageId)) === streamData) {
         this.streamingMessages.delete(executionKey(deviceId, messageId));
@@ -3046,8 +3079,12 @@ Directory: \`${escape(info.cwd)}\` · Remaining: ${info.remainingCount}</font>`;
       }
       return true;
     } catch (failure) {
-      deliveryEvent('task_finalization_failed', { task, ...safeCardError(failure) });
+      finished = true;
+      deliveryEvent('task_finalization_failed', { ...progress(), ...safeCardError(failure) });
       throw failure;
+    } finally {
+      clearTimeout(slow);
+      if (!finished) deliveryEvent('task_finalization_skipped', progress());
     }
   }
 

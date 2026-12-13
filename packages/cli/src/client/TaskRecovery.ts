@@ -15,6 +15,9 @@ export interface RecoverableTask {
 }
 
 interface TaskState {
+  sentFrames: number;
+  lastFrameAt?: number;
+  lastProgressAt?: number;
   task: RecoverableTask;
   recoveryId: string;
   needsRecovery: boolean;
@@ -53,7 +56,7 @@ export class TaskRecovery {
       task: { ...task, threadName: task.threadName.slice(0, 100), backend: task.backend.slice(0, 100),
         cwd: task.cwd.slice(0, 4096), preview: task.preview.replace(/\s+/g, ' ').slice(0, 240) },
       recoveryId: uuidv4(), needsRecovery: !this.connected, recovered: !this.connected,
-      recoveryFailures: 0, recoveryPaused: false,
+      recoveryFailures: 0, recoveryPaused: false, sentFrames: 0,
     });
   }
 
@@ -128,6 +131,15 @@ export class TaskRecovery {
       if (message.type === 'response') this.resultEvent(message.messageId, false);
       this.disconnected();
       return false;
+    }
+    if (message.type === 'stream') {
+      entry.sentFrames++;
+      entry.lastFrameAt = Date.now();
+      if (entry.lastProgressAt === undefined || entry.lastFrameAt - entry.lastProgressAt >= 30_000) {
+        entry.lastProgressAt = entry.lastFrameAt;
+        taskEvent('stream_progress', { task: taskCorrelation(message.messageId), frames: entry.sentFrames,
+          lastFrameAt: entry.lastFrameAt, connectionEpoch: this.connectionEpoch });
+      }
     }
     if (message.type === 'response') this.resultEvent(message.messageId, true);
     if (entry.result) {
@@ -211,6 +223,7 @@ export class TaskRecovery {
     this.acknowledgementTimer = setTimeout(() => this.failRecovery(), RETRY_DELAY);
     this.acknowledgementTimer.unref?.();
     taskEvent('task_resume_send', { task: taskCorrelation(task.messageId), state: taskResume.state,
+      resultAgeMs: result ? Math.max(0, Date.now() - result.finishedAt) : undefined,
       reason: entry.recoveryReason ?? 'connection_loss', connected: this.connected, connectionEpoch: this.connectionEpoch });
     try {
       this.sendRaw({ type: 'task_resume', messageId: task.messageId, openId: task.openId,
@@ -274,7 +287,9 @@ export class TaskRecovery {
   }
 
   private resultEvent(messageId: string, acceptedLocally: boolean): void {
+    const entry = this.tasks.get(messageId);
     taskEvent('result_send', { task: taskCorrelation(messageId), acceptedLocally,
+      frames: entry?.sentFrames, lastFrameAt: entry?.lastFrameAt, sentAt: Date.now(),
       connected: this.connected, connectionEpoch: this.connectionEpoch, receiptTimer: this.resultTimer ? this.receiptSequence : undefined });
   }
 

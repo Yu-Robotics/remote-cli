@@ -25,6 +25,23 @@ describe('TaskRecovery', () => {
   });
   afterEach(() => { recovery.destroy(); vi.useRealTimers(); vi.restoreAllMocks(); });
 
+  it('correlates bounded stream progress and terminal timing without logging text', () => {
+    const events = (event: string) => vi.mocked(console.info).mock.calls.map(call => call[1] as any).filter(e => e.event === event);
+    const stream = { type: 'stream', messageId: 'm1', chunk: 'private-sentinel' };
+    recovery.send(stream);
+    recovery.send(stream);
+    vi.advanceTimersByTime(30_000);
+    recovery.send(stream);
+    const lastFrameAt = Date.now();
+    vi.advanceTimersByTime(100);
+    recovery.send({ type: 'response', messageId: 'm1', success: true });
+    expect(events('stream_progress').map(e => e.frames)).toEqual([1, 3]);
+    expect(events('result_send')[0]).toMatchObject({ frames: 3, lastFrameAt, sentAt: lastFrameAt + 100 });
+    vi.advanceTimersByTime(15_000);
+    expect(events('task_resume_send')[0]).toMatchObject({ reason: 'result_ack_timeout', resultAgeMs: 15_000 });
+    expect(JSON.stringify(vi.mocked(console.info).mock.calls)).not.toContain('private-sentinel');
+  });
+
   it('diagnoses the shared receipt deadline while still connected without replaying output', () => {
     const events = (event: string) => vi.mocked(console.info).mock.calls.map(call => call[1] as any).filter(e => e.event === event);
     recovery.send({ ...result(), output: 'private-output-sentinel' });
