@@ -56,7 +56,7 @@ export class ThreadExecutorPool {
   private scheduleCatalog?: (threadId: string) => string | undefined;
   setScheduleCatalog(resolve: NonNullable<ThreadExecutorPool['scheduleCatalog']>): void { this.scheduleCatalog = resolve; }
   private executors = new Map<string, IExecutor>();
-  private busy = new Map<string, boolean>();
+  private busy = new Map<string, boolean | symbol>();
   private errorFlag = new Map<string, boolean>();
   private executorConfig: ExecutorConfig;
   private readonly threadManager: ThreadManager;
@@ -110,9 +110,13 @@ export class ThreadExecutorPool {
   getExistingExecutor(threadId: string): IExecutor | undefined { return this.executors.get(threadId); }
 
   /** Retire only the exact, still sessionless object validated under settings admission. */
-  async retireColdSettingsExecutor(threadId: string, expected: IExecutor): Promise<void> {
+  async retireColdSettingsExecutor(threadId: string, expected: IExecutor, owner?: symbol): Promise<void> {
     this.threadManager.contextResets.assertReady(threadId);
-    if (this.executors.get(threadId) !== expected || this.isThreadBusy(threadId) || expected.canPreviewSettings?.() !== true) {
+    // A text command holds its own thread lock until its response is sent.
+    // Only that exact operation may retire the idle, sessionless executor.
+    const occupied = owner === undefined ? this.isThreadBusy(threadId)
+      : this.busy.get(threadId) !== owner || expected.isBusy?.() || expected.hasUncertainShutdown?.();
+    if (this.executors.get(threadId) !== expected || occupied || expected.canPreviewSettings?.() !== true) {
       throw new Error('The settings host changed; the saved preference may require fresh confirmation.');
     }
     await expected.destroy();
@@ -222,12 +226,12 @@ export class ThreadExecutorPool {
   isThreadBusy(threadId: string, setting?: 'model'): boolean {
     const executor = this.executors.get(threadId);
     const retry = setting === 'model' && executor?.canRetrySettingsChange?.(setting) === true;
-    return (this.busy.get(threadId) ?? false) || (!retry && executor?.isBusy?.() === true)
+    return !!this.busy.get(threadId) || (!retry && executor?.isBusy?.() === true)
       || executor?.hasUncertainShutdown?.() === true;
   }
 
-  setThreadBusy(threadId: string, busy: boolean): void {
-    this.busy.set(threadId, busy);
+  setThreadBusy(threadId: string, busy: boolean, owner?: symbol): void {
+    this.busy.set(threadId, busy && owner !== undefined ? owner : busy);
     if (busy) {
       // Clear error flag when thread starts running
       this.errorFlag.set(threadId, false);

@@ -65,6 +65,20 @@ export function agySettingsDiagnostic(error: unknown, startup = false): string |
   return startup === true ? renderStartup(failure) : render(failure);
 }
 
+/** The original default was unavailable before a reset request could be sent. */
+export class AgyModelDefaultUnavailable extends Error {
+  constructor() { super('AGY native setting default is unavailable.'); }
+}
+
+/** Reject only known failures with no outstanding model change. */
+export function rejectedAgyModelDiagnostic(error: unknown): string | undefined {
+  if (error instanceof AgyModelDefaultUnavailable) return 'AGY native setting default is unavailable.';
+  const failure = error && typeof error === 'object' ? failures.get(error) : undefined;
+  if (failure?.setting === 'model' && failure.reason === 'unknown-model' && failure.rpc === -32602) {
+    return render(failure);
+  }
+}
+
 /** Preserve only explicit native statements and numeric RPC identity, never RPC data. */
 export function agyNativeSettingsError(setting: Setting, error: unknown): AgySessionSettingsError {
   const existing = error && typeof error === 'object' ? failures.get(error) : undefined;

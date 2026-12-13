@@ -1173,7 +1173,8 @@ export class MessageHandler {
     const goalActivation = goalRequest ? { cancelled: false } : undefined;
     if (goalActivation) this.pendingGoalActivations.set(resolvedThreadId, goalActivation);
     const operationToken = this.beginThreadOperation(resolvedThreadId, messageId,
-      (!!resumeMessage || !content?.trim().startsWith('/')) && !workingDirectory);
+      (!!resumeMessage || !content?.trim().startsWith('/')) && !workingDirectory,
+      /^\/model\s+\S/.test(settingsCommand) && this.threadPool.getBackendKey(resolvedThreadId) === 'agy');
 
     try {
       this.trackTask(messageId, resolvedThreadId, resumeMessage ? 'Resuming AGY chat' : content || '');
@@ -1236,7 +1237,8 @@ export class MessageHandler {
         messageId,
         resolvedThreadId,
         content!,
-        executor
+        executor,
+        operationToken
       );
       if (builtInResult || this.cancelledOperations.has(operationToken) || this.activeThreadOperations.get(resolvedThreadId)?.token !== operationToken) return;
 
@@ -1599,7 +1601,8 @@ export class MessageHandler {
     messageId: string,
     threadId: string,
     content: string,
-    executor: IExecutor
+    executor: IExecutor,
+    operationToken: symbol
   ): Promise<boolean> {
     const trimmed = content.trim();
     if (trimmed === '/files' || trimmed === '/files clear') {
@@ -1964,7 +1967,7 @@ You can also use natural language commands to control Claude Code CLI.`,
         return true;
       }
       const result = await this.applyPreference(threadId, this.threadPool.getBackendKey(threadId), 'model', modelArg,
-        chunk => this.sendStreamChunk(messageId, threadId, chunk));
+        chunk => this.sendStreamChunk(messageId, threadId, chunk), operationToken);
       this.sendResponse(messageId, threadId, result.success
         ? { success: true, output: result.output || `✅ Model set to ${modelArg}` }
         : { success: false, error: result.error || 'Failed to set model' }
@@ -2344,12 +2347,13 @@ You can also use natural language commands to control Claude Code CLI.`,
     return active;
   }
 
-  private beginThreadOperation(threadId: string, messageId?: string, recoverable = false): symbol {
+  private beginThreadOperation(threadId: string, messageId?: string, recoverable = false, modelCommand = false): symbol {
     const token = Symbol(threadId);
     let resolveDone!: () => void;
     const done = new Promise<void>((resolve) => { resolveDone = resolve; });
     this.activeThreadOperations.set(threadId, { token, done, resolveDone, messageId, recoverable, cancellation: new AbortController() });
-    this.threadPool.setThreadBusy(threadId, true);
+    if (modelCommand) this.threadPool.setThreadBusy(threadId, true, token);
+    else this.threadPool.setThreadBusy(threadId, true);
     return token;
   }
 
@@ -4676,7 +4680,7 @@ You can also use natural language commands to control Claude Code CLI.`,
 
   /** Shared native/persistent mutation for cards and parameterized text commands. */
   private async applyPreference(threadId: string, backend: SettingsBackend, kind: 'model' | 'effort' | 'speed',
-    value: string | undefined, onStream?: (chunk: string) => void): Promise<ExecuteResult> {
+    value: string | undefined, onStream?: (chunk: string) => void, operationToken?: symbol): Promise<ExecuteResult> {
     this.threadManager.contextResets.assertReady(threadId);
     const thread = this.threadManager.getThread(threadId);
     if (!thread) return { success: false, error: 'This thread no longer exists.' };
@@ -4693,11 +4697,13 @@ You can also use natural language commands to control Claude Code CLI.`,
     let offlineReset: ReturnType<NonNullable<IExecutor['prepareOfflineEffortReset']>> | undefined;
     const main = backend === coordinator ? this.threadPool.getExecutor(threadId) : undefined;
     const cold = main?.canPreviewSettings?.() === true;
+    const owner = cold && backend === 'agy' && kind === 'model' ? operationToken : undefined;
     const nativeSession = main?.getSessionId?.();
     const saved = Object.freeze({ model: thread.models?.[backend] ?? configuredBackendModel(config, backend),
       effort: thread.efforts?.[backend], speed: thread.speeds?.[backend], provider: backend === 'pi' ? config.pi?.provider : undefined });
     const guard = (fresh: Readonly<typeof thread>) => {
       if (finished || this.isDestroyed || Date.now() > deadline
+        || owner !== undefined && this.activeThreadOperations.get(threadId)?.token !== owner
         || JSON.stringify(this.executorConfiguration()) !== configuration
         || this.threadPool.getBackendKey(threadId) !== coordinator
         || fresh.createdAt !== captured.createdAt || fresh.workingDirectory !== captured.workingDirectory
@@ -4763,7 +4769,8 @@ You can also use natural language commands to control Claude Code CLI.`,
         if (!result.success) return result;
         clearModelEffort = result.clearedEffort === true;
         await persist();
-        if (cold) await this.threadPool.retireColdSettingsExecutor(threadId, main!);
+        if (owner !== undefined) await this.threadPool.retireColdSettingsExecutor(threadId, main!, owner);
+        else if (cold) await this.threadPool.retireColdSettingsExecutor(threadId, main!);
         return result;
       };
       if (main && !cold && backend !== 'codex' && backend !== 'claude' && main.isProcessRunning?.() !== true) {

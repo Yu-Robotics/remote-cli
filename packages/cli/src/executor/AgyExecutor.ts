@@ -620,13 +620,14 @@ export class AgyExecutor implements IExecutor {
       verifyAssignmentFiles();
     };
     let firstManualPrompt = !!manual;
+    const nativeDefaultModel = original && !this.delegationWorker ? this.nativeDefaultModel(this.hostSelection(original)) : undefined;
     this.acp = new AgyAcpRuntime({ command: this.agyCommand, home: this.agyHome, cwd: this.currentWorkingDirectory,
       threadId: this.threadId, env,
       recoverStoredRecords: () => {
         archiveAgyRecoveryRecords(this.sessionFilePath);
         this.allocationUnconfirmed = false;
       },
-      model: this.model ?? (original && !this.delegationWorker ? this.nativeDefaultModel(this.hostSelection(original)) : undefined),
+      model: this.model ?? nativeDefaultModel, nativeDefaultModel,
       effort: this.effort, autoApprove: this.autoApprove,
       sessionId: original ?? undefined, worker: this.delegationWorker,
       managedCoordinator: !!this.delegationConnection && this.delegationConnection.groups?.includes('delegation') !== false,

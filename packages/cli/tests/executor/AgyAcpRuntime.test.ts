@@ -2422,6 +2422,79 @@ describe('AGY production fresh-session entry (synthetic native records)', () => 
     expect(native.clients).toHaveLength(1);
   });
 
+  it.each(['cold text', 'cold card', 'rejected text', 'rejected card', 'timeout', 'mismatch', 'other rejection'])(
+    'checks AGY model switching through the real thread pool (%s)', async scenario => {
+      const threads = await ThreadManager.initialize(home);
+      const threadId = threads.getDefaultThread().id;
+      await threads.updateThread(threadId, { workingDirectory: cwd, delegation: false });
+      const config = { type: 'agy' as const };
+      const guard = new DirectoryGuard([cwd]);
+      const pool = new ThreadExecutorPool(threads, guard, config);
+      const send = vi.fn();
+      const cli = new MessageHandler({ send, trackTask: vi.fn(), onClose: () => {}, isConnected: () => true } as any,
+        pool, threads, guard, { get: (key: string) => key === 'executor' ? config : undefined, getConfigDir: () => home } as any);
+      vi.spyOn(cli as any, 'detectBackends').mockResolvedValue([{ id: 'agy', label: 'AGY', installed: true }]);
+      vi.spyOn((cli as any).delegation.registry, 'list').mockResolvedValue([{ backend: 'agy', installed: true, worker: true, readOnly: false, version: '1.0.0' }]);
+      vi.spyOn(AgyExecutor.prototype, 'listModels').mockResolvedValue(['old-choice', 'next-model'].map(id => ({ id, displayName: id })));
+      const command = async (content: string) => {
+        const messageId = randomUUID();
+        const card = scenario.endsWith('card') && content.startsWith('/model ');
+        await cli.handleMessage({ type: 'command', messageId, threadId, openId: 'synthetic', timestamp: Date.now(),
+          content: card ? '/model' : content, isSlashCommand: content.startsWith('/') });
+        const result = send.mock.calls.map(([frame]) => frame).find(frame => frame.messageId === messageId && frame.type === 'response');
+        if (!card) return result;
+        await cli.handleMessage({ type: 'settings_action', messageId: randomUUID(), snapshotId: result.settingsMenu.snapshotId,
+          threadId, openId: 'synthetic', operation: 'apply', value: content.split(' ')[1], timestamp: Date.now() } as any);
+        return send.mock.calls.map(([frame]) => frame).filter(frame => frame.type === 'settings_result').at(-1);
+      };
+      try {
+        await cli.handleMessage({ type: 'binding_confirm', data: { success: true, capabilities: { settingsCards: true } } } as any);
+        const cold = scenario.startsWith('cold');
+        if (!cold) {
+          expect((await command('first')).success).toBe(true);
+          if (scenario === 'timeout') native.settingError = new Error('ACP session/set_config_option timed out after 10000ms');
+          else if (scenario === 'mismatch') vi.spyOn(last(), 'setConfigOption').mockResolvedValueOnce(last().state());
+          else native.settingError = new AcpResponseError(scenario === 'other rejection' ? -32603 : -32602, 'Unknown model');
+          expect((await command('/model old-choice')).success).toBe(false);
+          native.settingError = undefined;
+          expect(threads.getThread(threadId)?.models?.agy).toBeUndefined();
+          if (!scenario.startsWith('rejected')) {
+            await expect(pool.getExecutor(threadId).execute('blocked')).rejects.toThrow('settings are unconfirmed');
+            expect(last().prompts).toHaveLength(1);
+            return;
+          }
+        }
+        const selected = await command('/model next-model');
+        const chat = await command('continue');
+        expect(selected.success).toBe(true);
+        expect(chat.success).toBe(true);
+        expect((await ThreadManager.initialize(home)).getThread(threadId)?.models?.agy).toBe('next-model');
+        expect(last().model).toBe('next-model');
+        expect(last().prompts).toHaveLength(cold ? 1 : 2);
+        if (!cold) expect(native.clients).toHaveLength(1);
+      } finally { await cli.destroy(); }
+    });
+
+  it('does not mistake a retained override for an unrecorded AGY default', async () => {
+    await savedManualChat();
+    await resume('recovered');
+    const previous = last().controls.length;
+    await expect(executor.clearModel()).rejects.toThrow('native setting default is unavailable');
+    expect(last().controls).toHaveLength(previous);
+    await expect(executor.setModel('explicit-model')).resolves.toMatchObject({ success: true });
+  });
+
+  it('resets the live model after loading a retained override to the original AGY default', async () => {
+    await captureTimedSession();
+    await executor.destroy();
+    executor = make();
+    native.duringLoad = async () => { last().model = 'retained-old-model'; };
+    await executor.execute('recovered');
+    await executor.clearModel();
+    expect(last().controls.at(-1)).toEqual(['model', 'synthetic-default']);
+    expect(last().model).toBe('synthetic-default');
+  });
+
   it('confirms the recorded original default even when load retains the old native model', async () => {
     const { id } = await captureTimedSession();
     await executor.destroy();

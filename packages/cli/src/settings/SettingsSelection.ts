@@ -1,4 +1,5 @@
 import type { ExecuteResult, IExecutor } from '../executor/IExecutor';
+import { rejectedAgyModelDiagnostic } from '../executor/agy/AgySessionSettings';
 import type { SettingsBackend } from '../types/Settings';
 
 export interface SavedSettingsPreferences {
@@ -29,7 +30,18 @@ export async function applySettingsSelection(executor: IExecutor, backend: Setti
       if (!selected?.success) throw new Error('Configured model confirmation failed.');
     }
     mutated = true;
-    const result = await apply();
+    let result: ExecuteResult;
+    try {
+      result = await apply();
+    } catch (error) {
+      // Scope this exception to the single settled live control. Later effort
+      // reconciliation, verification and persistence can still fail after mutation.
+      if (backend === 'agy' && kind === 'model' && !preview && executor.isBusy?.() === false) {
+        const diagnostic = rejectedAgyModelDiagnostic(error);
+        if (diagnostic) return { success: false, settingsMutation: 'none', error: diagnostic };
+      }
+      throw error;
+    }
     if (!result.success) {
       if (result.settingsMutation === 'none') return result;
       // A rejected RPC may follow native mutation; never infer atomic failure.

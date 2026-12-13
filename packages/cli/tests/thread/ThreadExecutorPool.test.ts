@@ -63,6 +63,25 @@ describe('ThreadExecutorPool', () => {
     expect(pool.getExistingExecutor(id)).toBeUndefined();
   });
 
+  it.each(['owner', 'other', 'released', 'busy', 'uncertain'] as const)('checks cold model command ownership (%s)', async state => {
+    const id = manager.getDefaultThread().id;
+    const executor = pool.getExecutor(id);
+    Object.assign(executor, { canPreviewSettings: () => true, isBusy: () => state === 'busy', hasUncertainShutdown: () => state === 'uncertain' });
+    const owner = Symbol('model');
+    pool.setThreadBusy(id, true, owner);
+    if (state === 'other') pool.setThreadBusy(id, true, Symbol('other'));
+    if (state === 'released') pool.setThreadBusy(id, false);
+    if (state === 'owner') {
+      await expect(pool.retireColdSettingsExecutor(id, executor)).rejects.toThrow('host changed');
+      await pool.retireColdSettingsExecutor(id, executor, owner);
+      expect(pool.isThreadBusy(id)).toBe(true);
+      expect(pool.getExistingExecutor(id)).toBeUndefined();
+    } else {
+      await expect(pool.retireColdSettingsExecutor(id, executor, owner)).rejects.toThrow('host changed');
+      expect(executor.destroy).not.toHaveBeenCalled();
+    }
+  });
+
   it.each(['replaced', 'live', 'unknown'] as const)('refuses %s cold settings retirement', async state => {
     const id = manager.getDefaultThread().id;
     const executor = pool.getExecutor(id);

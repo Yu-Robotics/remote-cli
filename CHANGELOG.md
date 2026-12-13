@@ -13,6 +13,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 - Corrected deployment, protocol, security, backend-switching, and release instructions; marked superseded plans and test reports as historical.
 
+## [1.6.332] - 2026-12-13
+
+### Fixed
+- Allow retry after an explicit AGY unknown-model rejection while keeping uncertain settings blocked. Let the originating model command retire its own idle executor so the first prompt uses the saved selection. Reset loaded sessions to the recorded native model default.
+
 ## [1.6.331] - 2026-12-13
 
 ### Fixed

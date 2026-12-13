@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { agyNativeSettingsError, agySettingsDiagnostic, AgySessionSettingsError, applyAgySessionSettings } from '../../src/executor/agy/AgySessionSettings';
+import { agyNativeSettingsError, agySettingsDiagnostic, AgySessionSettingsError, applyAgySessionSettings, rejectedAgyModelDiagnostic } from '../../src/executor/agy/AgySessionSettings';
 
 const state = (model = 'synthetic-model', thought = 'low') => ({ configOptions: [
   { id: 'model', category: 'model', type: 'select', currentValue: model },
@@ -7,6 +7,14 @@ const state = (model = 'synthetic-model', thought = 'low') => ({ configOptions: 
 ] });
 
 describe('AGY initial session settings confirmation', () => {
+  it('requires original AGY refusal metadata and never relays a mutated diagnostic', () => {
+    const refusal = new AgySessionSettingsError('model', 'unknown-model', -32602);
+    refusal.message = 'private';
+    expect(rejectedAgyModelDiagnostic(refusal)).toContain('unknown-model');
+    expect(rejectedAgyModelDiagnostic(refusal)).not.toContain('private');
+    expect(rejectedAgyModelDiagnostic({ ...refusal })).toBeUndefined();
+    expect(rejectedAgyModelDiagnostic(new AgySessionSettingsError('model', 'timeout', -32602))).toBeUndefined();
+  });
   it('leaves unspecified native defaults untouched', async () => {
     const configure = vi.fn(); await applyAgySessionSettings({}, configure, {});
     expect(configure).not.toHaveBeenCalled();

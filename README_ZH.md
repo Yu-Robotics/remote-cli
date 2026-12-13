@@ -846,6 +846,11 @@ in the original thread. After foreground recovery, that thread can create manage
 schedules even when old tool calls failed or have no final result.
 Missed occurrences stay skipped.
 
+From CLI 1.6.332, an AGY thread uses the model selected with `/model <name>`
+on its first prompt. If AGY explicitly rejects an unknown model, you can
+select another model in the same chat. Resetting a resumed session uses
+the recorded original default. If it is missing, select a model explicitly.
+
 From CLI 1.6.331, Linux can automatically archive merge conflicts and remove
 their temporary worktrees when a tracked `.env.example` matches the same
 path in the original input, both merge trees and the Git index. Modified

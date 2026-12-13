@@ -15,7 +15,7 @@ import { ActivityTracker } from '../Activity';
 import type { AcpContentBlock, AcpSessionResult } from '../acp/AcpTypes';
 import { randomUUID } from 'crypto';
 import { AcpClient, AcpResponseError, type AcpTransport, type AcpEventCallbacks, type AcpSessionSetup, type AcpToolCallUpdate } from '../acp/AcpClient';
-import { applyAgySessionSettings } from './AgySessionSettings';
+import { AgyModelDefaultUnavailable, applyAgySessionSettings } from './AgySessionSettings';
 import { AgyAcpStartupError, type AgyAcpStartupStage } from './AgyAcpDiagnostics';
 import type { AcpMcpServer } from '../acp/AcpTypes';
 import type { AgyHumanConfirmation, ExecuteOptions, ExecuteResult } from '../IExecutor';
@@ -30,7 +30,7 @@ function foreignMessage(row: TranscriptRecord): boolean {
 
 export interface AgyAcpRuntimeOptions {
   command: string; home: string; cwd: string; threadId: string; env: NodeJS.ProcessEnv;
-  model?: string; effort?: string; autoApprove: boolean;
+  model?: string; nativeDefaultModel?: string; effort?: string; autoApprove: boolean;
   mcpServers?: AcpMcpServer[];
   sessionId?: string;
   worker?: boolean;
@@ -582,7 +582,10 @@ export class AgyAcpRuntime {
       catch { throw new Error('AGY ACP session identity could not be persisted. No prompt was sent.'); }
       if (this.closing) throw new Error('AGY startup was retired.');
       setStage('session-settings');
-      this.defaults = { model: session.configOptions?.find(o => o.id === 'model')?.currentValue, effort: session.configOptions?.find(o => o.id === 'thought_level')?.currentValue };
+      // A loaded session can report its last override as the current model.
+      this.defaults = { model: this.options.sessionId ? this.options.nativeDefaultModel
+        : session.configOptions?.find(o => o.id === 'model')?.currentValue,
+        effort: session.configOptions?.find(o => o.id === 'thought_level')?.currentValue };
       this.settings = session;
       this.confirmedModel = await applyAgySessionSettings(session, async (id, value) => {
         if (this.closing) throw new Error('AGY startup was retired.');
@@ -954,7 +957,8 @@ export class AgyAcpRuntime {
       await this.start();
       const selection = { mode: requested.mode, model: requested.resetModel ? this.defaults?.model : requested.model,
         effort: requested.resetEffort ? this.defaults?.effort : requested.effort };
-      if (requested.resetModel && !selection.model || requested.resetEffort && !selection.effort) throw new Error('AGY native setting default is unavailable.');
+      if (requested.resetModel && !selection.model) throw new AgyModelDefaultUnavailable();
+      if (requested.resetEffort && !selection.effort) throw new Error('AGY native setting default is unavailable.');
       if (this.prompted) this.hostScheduleUnsafe = true;
       // Controls revoke the original scheduling token. No later setting recreates it.
       if (!this.chat) this.chat = new AgyChatHost(this.client!, this.sessionId!, this.options.cwd, this.options.threadId, this.latestRecords, [], this.nativeVersion, !this.options.worker);
