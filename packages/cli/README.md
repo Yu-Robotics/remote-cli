@@ -14,6 +14,14 @@ From CLI 1.6.204, Claude Code model aliases show the alias name followed by the 
 
 From CLI 1.6.314, Linux service commands accept systemd output that omits empty stop-command lists, avoiding false shutdown-policy errors on generated units. Custom stop commands and incompatible signal or timeout settings still block the operation. Update the CLI to receive this fix; a Router-only update does not activate it.
 
+From CLI 1.6.337, use `/cd <path>` or the directory browser to select an
+accessible project outside your home directory, including mounted drives.
+No directory registration is required. Filesystem roots are for browsing only.
+Protected system directories remain blocked. The optional
+`security.allowedDirectories` list still supplies browser shortcuts, recovery
+candidates and roots for guarded local image reads. It can be empty.
+Changing directories does not grant additional sandbox or attachment permissions.
+
 From CLI 1.6.336, background maintenance on supported local Linux volumes
 reclaims uv, Go, npm and node-gyp caches from retired AGY workers covered by
 a previous parent `/clear` or `/new`. Upgrades include existing workers, even
@@ -113,7 +121,7 @@ user request can receive a separate confirmation notice. A timeout is not proof 
 ## Features
 
 - **Remote Control**: Control your local development environment from anywhere via mobile
-- **Access Controls**: Working-directory allowlist and user-device binding
+- **Access Controls**: Protected system directories and user-device binding
 - **Mobile-Optimized**: Simplified commands and rich text formatting for Feishu
 - **Illustrated Tips**: Browse Router-owned tutorials with `/tips`; copyable examples appear directly below usage instructions, with only Next, Mastered, and Settings controls. See [Illustrated Tips](../../README.md#illustrated-tips).
 - **Readable Code Changes**: Edit operations show collapsible, line-aware diff previews inside the existing progress card
@@ -247,7 +255,7 @@ Send the binding code to the Feishu bot:
 /bind ABC-123-XYZ
 ```
 
-### 3. Configure Allowed Directories
+### 3. Optional Directory and Image Roots
 
 ```bash
 remote-cli config add-dir ~/projects ~/work
@@ -292,7 +300,7 @@ From CLI 1.6.219, managed child-session cleanup uses bundled Node-API helpers on
 | `remote-cli service uninstall` | Remove automatic startup |
 | `remote-cli service status` | Check the user-level startup service |
 | `remote-cli config show` | View configuration |
-| `remote-cli config add-dir <path>` | Add allowed directory |
+| `remote-cli config add-dir <path>` | Add a browser shortcut and local image root |
 
 Linux users upgrading from version 1.6.23 or earlier should run `remote-cli service install` again to regenerate the systemd unit with corrected path escaping.
 
@@ -912,7 +920,7 @@ From CLI and Router 1.6.176, the `/model` card includes a separate **Speed** sec
 
 Use one thread per project or task so each thread keeps its own working directory, backend session, model, and queue. Use `/backend <index>` for a global switch, or `/backend <index> @` to override only the current thread. `/backend default @` removes that override.
 
-With CLI and Router 1.6.168 or newer, `/cd` opens a directory-only browser with child, Parent, Allowed roots, Refresh, Use this directory, and Cancel controls. Navigation never changes context or runs a backend. Only Apply changes the original thread, following the existing all-backend context reset and delegation-lane invalidation; the same directory remains a no-op. Both card Apply and text `/cd <path>` share exclusive settings admission and reject active, delegated, queued, aborting, or updating work. Older peers retain text behavior. Symbolic-link directories are omitted; Parent stops at the nearest allowed root. Snapshots expire after ten minutes and reject changed policy, cwd, root, directory, or ancestor identity. Scans cap at 4096 entries, 128 directories, or five seconds between filesystem operations, with explicit partial-list guidance; at most 32 roots are offered. Cards fill before budget-driven paging. Application-level canonical and identity checks are not an OS sandbox or protection against all external filesystem races and bind mounts.
+With CLI and Router 1.6.168 or newer, `/cd` opens a directory-only browser with child, Parent, Browse roots, Refresh, Use this directory, and Cancel controls. Navigation never changes context or runs a backend. Only Apply changes the original thread, following the existing all-backend context reset and delegation-lane invalidation; the same directory remains a no-op. Both card Apply and text `/cd <path>` share exclusive settings admission and reject active, delegated, queued, aborting, or updating work. Older peers retain text behavior. Symbolic-link directories are omitted; Parent can navigate above configured shortcuts. Snapshots expire after ten minutes and reject changed policy, cwd, root, directory, or ancestor identity. Scans cap at 4096 entries, 128 directories, or five seconds between filesystem operations, with explicit partial-list guidance; up to 32 configured shortcuts plus the current volume root are offered. Cards fill before budget-driven paging. Application-level canonical and identity checks are not an OS sandbox or protection against all external filesystem races and bind mounts.
 
 With CLI 1.6.93 or newer, `/cd` to a different normalized directory clears saved conversation bindings for every backend in that thread, including inactive ones. Returning to the old directory does not restore its previous conversation. Selecting the same directory preserves context; backend switching without a directory change still resumes conversations. Thread identity, model, effort, sandbox grants, delegation settings, and native history files remain intact. Separate plans should use separate threads, even when they share a directory. This change requires a CLI upgrade and works with existing Routers.
 
@@ -966,7 +974,7 @@ Codex supports an opt-in native sandbox through `/sandbox on`, `/sandbox read-on
 
 Claude Code also supports opt-in `/sandbox` policies. Workspace-write mode automatically permits ordinary file edits inside the workspace and explicitly authorized writable directories through a process-scoped native hook. Real file destinations are checked, and native deny/ask rules remain effective. Outside writes, protected files, and all read-only-mode file modifications still require approval. Startup verifies the hook before sending a task and fails if native hook restrictions prevent it from running. Missing Linux dependencies (`bubblewrap` and `socat` on `PATH`) stop execution instead of falling back to full access. Permission cards use text replies (`yes` / `no`, or a request ID when several approvals are pending) if cards are unavailable. Pending approvals expire when the task ends or the process stops. Sandboxed commands can access network domains without per-domain approval by default; `/sandbox network on` restores this behavior while preserving filesystem isolation, native domain deny rules, and administrator-managed restrictions. Previously saved network-off settings remain disabled until explicitly changed. `/sandbox network off` overrides saved domain allowlists for sandboxed commands; it does not block Claude API traffic or in-process web tools. See [Claude sandbox configuration](../../README.md#optional-claude-code-sandbox).
 
-- **Directory whitelisting**: Controls which working directory a thread can select; it is not a process sandbox
+- **Working directories**: Select ordinary projects directly with `/cd <path>`. System directories remain protected.
 - **Backend permissions**: AI processes inherit the operating-system user's permissions. remote-cli does not install a global Claude security hook or automatically filter backend shell commands.
 - **Device authentication**: Each device has a unique hardware-based ID
 - **Binding codes**: Expire after 5 minutes

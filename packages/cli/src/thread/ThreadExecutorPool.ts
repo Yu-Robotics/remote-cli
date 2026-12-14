@@ -192,6 +192,7 @@ export class ThreadExecutorPool {
       throw error;
     });
     if (!destination.isDirectory()) throw new Error(`Not a directory: ${cwd}`);
+    await fs.access(cwd, fs.constants.R_OK | fs.constants.X_OK);
     if (executor.isBusy?.()) throw new Error('Cannot change working directory while this thread is busy');
 
     await this.threadManager.contextResets.begin(threadId);

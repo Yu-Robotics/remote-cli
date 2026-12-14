@@ -99,7 +99,7 @@ async function handleAddDirectory(
   if (currentDirs.includes(directory)) {
     return {
       success: false,
-      error: `Directory already exists in allowed list: ${directory}`,
+      error: `Directory already exists in configured roots: ${directory}`,
     };
   }
 
@@ -136,15 +136,7 @@ async function handleRemoveDirectory(
   if (!currentDirs.includes(directory)) {
     return {
       success: false,
-      error: `Directory not found in allowed list: ${directory}`,
-    };
-  }
-
-  // Prevent removing last directory
-  if (currentDirs.length === 1) {
-    return {
-      success: false,
-      error: 'Cannot remove last directory. At least one directory must be allowed.',
+      error: `Directory not found in configured roots: ${directory}`,
     };
   }
 

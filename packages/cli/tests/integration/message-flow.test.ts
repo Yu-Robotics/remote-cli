@@ -139,7 +139,7 @@ describe('Integration: Message Flow', () => {
         type: 'command',
         messageId: 'msg_002',
         content: 'Read restricted file',
-        workingDirectory: path.join(home, 'restricted'),
+        workingDirectory: path.parse(home).root,
         timestamp: Date.now(),
       };
 
@@ -147,7 +147,7 @@ describe('Integration: Message Flow', () => {
 
       expect(executor.execute).not.toHaveBeenCalled();
       expect(wsClient.send).toHaveBeenCalledWith(
-        expect.objectContaining({ type: 'response', messageId: 'msg_002', success: false, error: expect.stringContaining('whitelist') })
+        expect.objectContaining({ type: 'response', messageId: 'msg_002', success: false, error: expect.stringContaining('not allowed') })
       );
     });
 
@@ -283,7 +283,7 @@ describe('Integration: Message Flow', () => {
     it('rejects a catalog request for a disallowed working directory', async () => {
       mockThreadPool.getBackendKey.mockReturnValue('pi');
       (handler as any).config.get.mockImplementation((key: string) => key === 'sessionSharing' ? { enabled: true } : undefined);
-      const guardSpy = vi.spyOn(guard, 'isSafePath').mockReturnValue(false);
+      const guardSpy = vi.spyOn(guard, 'isWorkingDirectoryAllowed').mockReturnValue(false);
       await handler.handleMessage({ type: 'command', messageId: 'resume-denied', content: '/r', timestamp: Date.now() });
       expect(wsClient.send).toHaveBeenCalledWith(expect.objectContaining({ messageId: 'resume-denied', success: false, error: expect.stringContaining('not allowed') }));
       guardSpy.mockRestore();
@@ -405,13 +405,12 @@ describe('Integration: Message Flow', () => {
       }));
     });
 
-    it('should reject path traversal attempts', async () => {
+    it('accepts a normalized directory outside the configured roots', async () => {
+      executor.execute.mockResolvedValueOnce({ success: true, output: 'Done' });
       await handler.handleMessage({ type: 'command', messageId: 'msg_012', content: 'Read file', workingDirectory: '~/projects/../restricted', timestamp: Date.now() });
 
-      expect(executor.execute).not.toHaveBeenCalled();
-      expect(wsClient.send).toHaveBeenCalledWith(
-        expect.objectContaining({ type: 'response', messageId: 'msg_012', success: false, error: expect.stringContaining('whitelist') })
-      );
+      expect(executor.execute).toHaveBeenCalledWith(expect.stringContaining('Read file'), expect.any(Object));
+      expect(mockThreadManager.getDefaultThread().workingDirectory).toBe(path.join(home, 'restricted'));
     });
   });
 

@@ -398,7 +398,7 @@
     "benefit": "用目录卡片逐级选择项目，确认后再切换，减少输错路径的麻烦。",
     "action": "发送 /cd，点击文件夹进入，或点 ↑ Parent 返回上一级；选好后点 Use this directory，等成功确认再发任务。",
     "example": "/cd",
-    "detail": "只显示允许的目录；浏览不切换。换目录会重置本线程主助手和委派助手对话；文件不删，回原目录也不恢复旧对话；有任务、队列或委派助手在跑时不能应用。",
+    "detail": "可浏览其他磁盘的项目，浏览时不切换。换目录会重置本线程主助手和委派助手对话；文件不删，回原目录也不恢复旧对话；有任务、队列或委派助手在跑时不能应用。",
     "image": "directory-browser.png",
     "illustration": {
       "layout": "directory-browser",
@@ -559,7 +559,7 @@
     "benefit": "在支持的 Codex 或 Claude Code 线程里，查看并选择原生命令沙箱限制。",
     "action": "空闲时先发送 /sandbox 查看状态；需要时用 /sandbox on 或 /sandbox read-only，按当前后端的实际支持设置；/sandbox default 恢复跟随本地配置。",
     "example": "/sandbox\n/sandbox read-only",
-    "detail": "不隔离整个AI进程；Claude 的沙箱主要限制 Bash，不支持原生 Windows。/cd 目录白名单是另一项设置；额外授权可能放行越界操作。",
+    "detail": "不隔离整个AI进程；Claude 的沙箱主要限制 Bash，不支持原生 Windows。切换 /cd 工作目录不会自动更改沙箱设置；额外授权可能放行越界操作。",
     "image": "sandbox-thread-controls.png",
     "illustration": {
       "layout": "sandbox-thread-controls",
@@ -569,7 +569,7 @@
         "按后端支持选择限制",
         "只作用于当前线程",
         "不等于整个进程隔离",
-        "与 /cd 目录白名单不同"
+        "/cd 不会关闭沙箱"
       ],
       "takeaway": "先看支持范围，再选择命令沙箱模式"
     }

@@ -500,19 +500,16 @@ describe('start command', () => {
       expect(result.error).toContain('serverUrl');
     });
 
-    it('should validate allowed directories exist', async () => {
+    it.each([{}, { allowedDirectories: [] }])('starts without configured roots (%j)', async security => {
       mockConfig.getAll.mockReturnValue({
         deviceId: 'dev_test_12345',
         serverUrl: 'https://test-server.com',
-        security: {},
+        security,
       });
 
-      const result = await startCommand({
-        daemon: false,
-      });
-
-      expect(result.success).toBe(false);
-      expect(result.error).toContain('allowedDirectories');
+      const result = await startCommand({ daemon: true });
+      expect(result.success).toBe(true);
+      expect(mockWsClient.connect).toHaveBeenCalled();
     });
   });
 

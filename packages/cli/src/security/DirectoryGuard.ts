@@ -1,9 +1,9 @@
+import { realpathSync } from 'fs';
 import path from 'path';
 import os from 'os';
 
 /**
- * Directory Security Guard
- * Responsible for validating path safety and preventing path traversal attacks
+ * Working-directory selection and independently restricted local file reads.
  */
 export class DirectoryGuard {
   private allowedDirs: Set<string>;
@@ -25,37 +25,31 @@ export class DirectoryGuard {
       throw new Error('Path cannot be empty');
     }
 
-    let normalized: string;
+    if (targetPath.includes('\0')) throw new Error('Invalid path');
+    if (targetPath === '~' || targetPath.startsWith('~/') || (path.sep === '\\' && targetPath.startsWith('~\\'))) {
+      return path.resolve(path.join(this.homeDir, targetPath.slice(2)));
+    }
+    return path.resolve(cwd || process.cwd(), targetPath);
+  }
 
-    // Handle paths starting with ~
-    if (targetPath.startsWith('~/')) {
-      normalized = path.join(this.homeDir, targetPath.slice(2));
+  /** Apply the same protected-directory policy to typed paths and browser choices. */
+  isWorkingDirectoryAllowed(targetPath: string, cwd?: string): boolean {
+    const normalized = this.normalizePath(targetPath, cwd);
+    const root = path.parse(normalized).root;
+    if (normalized === root) return false;
+    if (process.platform === 'win32') {
+      if (/^\\\\[?.]\\/.test(normalized)) return false;
+      const first = normalized.slice(root.length).split(path.sep)[0].replace(/[ .]+$/, '').toLowerCase();
+      return !['windows', 'program files', 'program files (x86)', 'programdata', 'system volume information'].includes(first);
     }
-    // Handle relative paths
-    else if (targetPath.startsWith('./') || targetPath.startsWith('../')) {
-      const basePath = cwd || process.cwd();
-      normalized = path.resolve(basePath, targetPath);
-    }
-    // Handle absolute paths
-    else if (path.isAbsolute(targetPath)) {
-      normalized = path.resolve(targetPath);
-    }
-    // Treat other cases as relative paths
-    else {
-      const basePath = cwd || process.cwd();
-      normalized = path.resolve(basePath, targetPath);
-    }
-
-    // Remove trailing slash
-    if (normalized.endsWith(path.sep) && normalized !== path.sep) {
-      normalized = normalized.slice(0, -1);
-    }
-
-    return normalized;
+    const value = process.platform === 'darwin' ? normalized.toLowerCase() : normalized;
+    const protectedPaths = ['/etc', '/var', '/usr', '/bin', '/sbin', '/System', '/Library', '/boot', '/dev', '/proc', '/sys'];
+    if (process.platform === 'darwin') protectedPaths.push('/system', '/library', '/private/etc');
+    return !protectedPaths.some(dir => value === dir || value.startsWith(dir + path.sep));
   }
 
   /**
-   * Check if path is safe
+   * Check an explicitly guarded local file read, independently of working-directory selection.
    * @param targetPath Target path
    * @param cwd Current working directory
    * @returns Whether it is safe
@@ -107,9 +101,17 @@ export class DirectoryGuard {
   resolveWorkingDirectory(targetPath: string, cwd?: string): string {
     const normalized = this.normalizePath(targetPath, cwd);
 
-    if (!this.isSafePath(targetPath, cwd)) {
-      throw new Error(`Path ${normalized} is not allowed. Please add it to the allowed directories list.`);
+    const denied = () => new Error(`Path ${normalized} is not allowed as a working directory. Choose a non-system directory.`);
+    if (!this.isWorkingDirectoryAllowed(normalized)) throw denied();
+    // Preserve the selected spelling for session identity, but reject aliases to protected paths.
+    let canonical: string;
+    try { canonical = realpathSync.native(normalized); }
+    catch (error) {
+      // The caller checks existence before switching. A stale cwd must still allow /cd recovery.
+      if (['ENOENT', 'ENOTDIR'].includes((error as NodeJS.ErrnoException).code ?? '')) return normalized;
+      throw error;
     }
+    if (!this.isWorkingDirectoryAllowed(canonical)) throw denied();
 
     return normalized;
   }

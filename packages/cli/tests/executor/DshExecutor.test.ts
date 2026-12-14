@@ -168,7 +168,7 @@ describe('DshExecutor', () => {
   });
 
   it('fails before creating a process when the requested working directory is not allowed', () => {
-    expect(() => create({ initialWorkingDirectory: '/outside-dsh-test' })).toThrow();
+    expect(() => create({ initialWorkingDirectory: path.parse(directory).root })).toThrow();
     expect(transports).toHaveLength(0);
   });
 

@@ -332,7 +332,7 @@ describe('SettingsCards', () => {
     expect(JSON.stringify(elements)).toContain('**1 · Browse directories**');
     expect(JSON.stringify(elements)).toContain('**2 · Apply to this thread**');
     expect(JSON.stringify(elements)).toContain('clears conversation bindings');
-    expect(buttonsOf(elements).map(button => button.text.content)).toContain('Use this directory');
+    expect(buttonsOf(elements).map(button => button.text.content)).toEqual(expect.arrayContaining(['Use this directory', 'Browse roots']));
     const payload = clickPayload(elements, 'view', 'child-token');
     expect(JSON.stringify(payload)).not.toContain('/example');
     await cards.click('owner', 'card-1', payload);

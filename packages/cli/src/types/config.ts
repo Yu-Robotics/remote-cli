@@ -7,7 +7,7 @@ import type { SharedSymlinkGrant } from '../delegation/SharedSymlinks';
  * Security configuration
  */
 export interface SecurityConfig {
-  /** Allowed directory list (supports ~ and relative paths) */
+  /** Optional browser and local image roots. Working directories are selected independently. */
   allowedDirectories: string[];
   /** Denied command patterns */
   deniedCommands: string[];

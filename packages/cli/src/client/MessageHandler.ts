@@ -911,7 +911,7 @@ export class MessageHandler {
           output: 'Directory browser. Navigation does not change the thread; choose Use this directory to apply. Text command: /cd <path>.', settingsMenu: menu }, true);
       } catch {
         this.sendResponse(messageId, resolvedThreadId, { success: false,
-          error: 'The directory browser could not open. Check allowed directories and permissions, or use /cd <path>.' }, true);
+          error: 'The directory browser could not open. Check directory permissions, or use /cd <path>.' }, true);
       }
       return;
     }
@@ -1182,16 +1182,6 @@ export class MessageHandler {
       this.trackTask(messageId, resolvedThreadId, resumeMessage ? 'Resuming AGY chat' : content || '');
       // Validate and set working directory if provided
       if (workingDirectory) {
-        if (!this.directoryGuard.isSafePath(workingDirectory, executor.getCurrentWorkingDirectory())) {
-          this.sendResponse(messageId, resolvedThreadId, {
-            success: false,
-            error: `Directory not in whitelist: ${workingDirectory}\n\nAllowed directories:\n${this.directoryGuard
-              .getAllowedDirectories()
-              .map((d) => `• ${d}`)
-              .join('\n')}`,
-          });
-          return;
-        }
         if (this.delegation.hasActiveTasks(resolvedThreadId)) {
           throw new Error('Cannot change working directory while a delegated worker is running. Wait for it to finish or send /abort first.');
         }
@@ -1737,7 +1727,7 @@ export class MessageHandler {
 - Model: ${modelDescription(backend, executor, model)}
 - Reasoning effort: ${effort}
 - Working Directory: ${cwd}
-- Allowed Directories: ${allowedDirs.join(', ')}
+- Directory browser and image roots: ${allowedDirs.join(', ') || 'none configured'}
 - Connection: Active
 - Threads:\n${threadList}${accountUsageSection}`,
       });

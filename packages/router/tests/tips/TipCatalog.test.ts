@@ -148,7 +148,8 @@ describe('reviewed illustrated tip catalog', () => {
     expect(goal.action).toMatch(/\/goal pause.*\/goal resume/);
     expect(goal.detail).toContain('/goal clear');
     expect(find('sandbox-thread-controls').example).toBe('/sandbox\n/sandbox read-only');
-    expect(find('sandbox-thread-controls').detail).toMatch(/Bash.*Windows/);
+    expect(find('sandbox-thread-controls').detail).toMatch(/Bash.*Windows.*\/cd/);
+    expect(JSON.stringify([directory, find('sandbox-thread-controls')])).not.toContain('\u767d\u540d\u5355');
   });
 
   it('illustrates each new workflow with its actual operation controls', () => {

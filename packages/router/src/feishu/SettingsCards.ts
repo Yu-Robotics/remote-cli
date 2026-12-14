@@ -763,7 +763,7 @@ export class SettingsCards {
     ]), this.note(`Page ${page.index + 1} of ${page.total}`));
     elements.push(this.row([
       this.button(state, 'view', '↑ Parent', { value: directory.parent, disabled: pending || !directory.parent }),
-      this.button(state, 'view', 'Allowed roots', { value: directory.roots, disabled: pending }),
+      this.button(state, 'view', 'Browse roots', { value: directory.roots, disabled: pending }),
       this.button(state, 'view', 'Refresh', { value: directory.refresh, disabled: pending }),
     ]));
     if (directory.notice) elements.push(this.note(escapeMarkdown(directory.notice)));

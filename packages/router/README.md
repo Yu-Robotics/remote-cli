@@ -76,6 +76,14 @@ Choices use opaque stored tokens rather than command text or stale ordinals. Cal
 
 ## Scheduled tasks
 
+From CLI 1.6.337, use `/cd <path>` or the directory browser to select an
+accessible project outside your home directory, including mounted drives.
+No directory registration is required. Filesystem roots are for browsing only.
+Protected system directories remain blocked. The optional
+`security.allowedDirectories` list still supplies browser shortcuts, recovery
+candidates and roots for guarded local image reads. It can be empty.
+Changing directories does not grant additional sandbox or attachment permissions.
+
 From CLI 1.6.336, background maintenance on supported local Linux volumes
 reclaims uv, Go, npm and node-gyp caches from retired AGY workers covered by
 a previous parent `/clear` or `/new`. Upgrades include existing workers, even
@@ -774,7 +782,7 @@ In Feishu, `/skills` opens the command card and `/skills list` lists the active 
 
 CLI 1.6.93 makes `/cd` to a different directory start fresh conversations for all backends in that thread, including inactive ones. Returning to the old directory does not restore its old conversations. Same-directory `/cd` and backend-only switches preserve context. Thread settings and native history files remain intact. The CLI enforces this behavior without a protocol change; upgrading only the Router does not change an older CLI's directory behavior.
 
-From 1.6.168, `directoryCards` is an optional capability requiring `settingsCards` on both peers. Bare `/cd` becomes a directory-only browser; older peers retain text `/cd <path>`. Router reuses settings-card owner/device/delivered-card/revision binding, pending suppression, and exact-request confirmation. Child, Parent, roots, and refresh actions query the original CLI with opaque tokens; Router never reads the CLI filesystem. Only Use this directory applies a cwd change; Cancel closes locally. Navigation leaves context unchanged. The CLI checks policy, snapshot, directory/ancestor identity, busy/queue state, and shared mutation admission at Apply. Large lists use budget-driven paging and bounded scans with explicit omissions. Directory symlinks are omitted, and Parent stops at the nearest allowed root. These checks are not an OS sandbox or complete protection from concurrent filesystem changes or bind mounts. Protocol version remains 1.
+From 1.6.168, `directoryCards` is an optional capability requiring `settingsCards` on both peers. Bare `/cd` becomes a directory-only browser; older peers retain text `/cd <path>`. Router reuses settings-card owner/device/delivered-card/revision binding, pending suppression, and exact-request confirmation. Child, Parent, roots, and refresh actions query the original CLI with opaque tokens; Router never reads the CLI filesystem. Only Use this directory applies a cwd change; Cancel closes locally. Navigation leaves context unchanged. The CLI checks policy, snapshot, directory/ancestor identity, busy/queue state, and shared mutation admission at Apply. Large lists use budget-driven paging and bounded scans with explicit omissions. Directory symlinks are omitted, and Parent can navigate above configured shortcuts. These checks are not an OS sandbox or complete protection from concurrent filesystem changes or bind mounts. Protocol version remains 1.
 
 With CLI 1.6.84 or newer, `/status` also shows `Delegation: on/off (current thread)`.
 The CLI reads this effective setting without initializing delegation or starting workers.

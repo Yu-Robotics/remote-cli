@@ -9,7 +9,7 @@ import type { SettingsActionMessage, SettingsMenu } from '../../src/types/Settin
 
 vi.mock('fs/promises', async importOriginal => {
   const actual = await importOriginal<typeof import('fs/promises')>();
-  return { ...actual, lstat: vi.fn(actual.lstat) };
+  return { ...actual, lstat: vi.fn(actual.lstat), opendir: vi.fn(actual.opendir) };
 });
 
 describe('directory browser snapshots and Apply admission', () => {
@@ -26,6 +26,7 @@ describe('directory browser snapshots and Apply admission', () => {
   beforeEach(async () => {
     const actual = await vi.importActual<typeof import('fs/promises')>('fs/promises');
     vi.mocked(fs.lstat).mockImplementation(actual.lstat);
+    vi.mocked(fs.opendir).mockImplementation(actual.opendir);
     root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'directory-browser-')));
     other = path.join(root, 'root-two');
     await fs.mkdir(other);
@@ -52,7 +53,7 @@ describe('directory browser snapshots and Apply admission', () => {
     const menu = await open();
     expect(menu.kind).toBe('directory');
     expect(menu.choices.map(choice => choice.label)).toEqual(['.hidden', 'project-a', 'root-two']);
-    expect(menu.directory?.parent).toBeUndefined();
+    expect(menu.directory?.parent).toBeDefined();
     expect(menu.choices.every(choice => !choice.value.includes(root))).toBe(true);
     expect(apply).not.toHaveBeenCalled();
   });
@@ -73,7 +74,7 @@ describe('directory browser snapshots and Apply admission', () => {
     const choice = menu.choices.find(entry => entry.label === 'root-two')!;
     expect(choice).toBeDefined();
     replaced = true;
-    const result = await browser.action(request(menu, 'apply', choice.value));
+    const result = await browser.action(request(menu, 'view', choice.value));
     expect(result.success).toBe(false);
     expect(apply).not.toHaveBeenCalled();
   });
@@ -102,18 +103,79 @@ describe('directory browser snapshots and Apply admission', () => {
     expect(menu.directory?.notice).toContain('Symbolic-link directories are not listed');
   });
 
-  it('opens only allowed roots when the current directory is missing or unauthorized', async () => {
+  it('offers configured shortcuts and the current volume when the current directory is missing', async () => {
     state.cwd = path.join(root, 'missing');
     const menu = await open();
-    expect(menu.directory?.browsingPath).toBe('Allowed directories');
+    expect(menu.directory?.browsingPath).toBe('Directory shortcuts');
     expect(menu.directory?.apply).toBeUndefined();
-    expect(menu.choices.map(choice => choice.label)).toEqual([root]);
+    expect(menu.choices.map(choice => choice.label)).toEqual([root, path.parse(root).root]);
   });
 
-  it('stops Parent at the nearest nested allowed root', async () => {
+  it.each([true, false])('browses and applies directories outside HOME and shortcuts (configured=%s)', async configured => {
+    vi.mocked(os.homedir).mockReturnValue(other);
+    guard = new DirectoryGuard(configured ? [other] : []);
+    browser.destroy();
+    browser = new DirectoryBrowser({ guard, state: () => state, busy: () => false,
+      exclusive: (id, body) => admission.mutation(id, body), apply, now: () => now });
+    const sibling = path.join(root, 'sibling');
+    const project = path.join(sibling, 'project');
+    await fs.mkdir(project, { recursive: true });
+    state.cwd = sibling;
+    const menu = await open();
+    expect(menu.directory?.browsingPath).toBe(sibling);
+    const child = await browser.action(request(menu, 'view', menu.choices[0].value));
+    expect(child.menu?.directory?.browsingPath).toBe(project);
+    const applied = await browser.action(request(child.menu!, 'apply', child.menu?.directory?.apply));
+    expect(applied.success).toBe(true);
+    expect(apply).toHaveBeenCalledWith('thread-a', project);
+  });
+
+  it('navigates above a configured shortcut and applies its parent', async () => {
+    guard.removeAllowedDirectory(root);
     guard.addAllowedDirectory(other);
     state.cwd = other;
-    expect((await open()).directory?.parent).toBeUndefined();
+    const menu = await open();
+    const parent = await browser.action(request(menu, 'view', menu.directory?.parent));
+    expect(parent.menu?.directory?.browsingPath).toBe(root);
+    expect(apply).not.toHaveBeenCalled();
+    expect((await browser.action(request(parent.menu!, 'apply', parent.menu?.directory?.apply))).success).toBe(true);
+    expect(apply).toHaveBeenCalledWith('thread-a', root);
+  });
+
+  it('offers only the current volume without shortcuts and never applies its root', async () => {
+    guard.removeAllowedDirectory(root);
+    const volume = path.parse(root).root;
+    const menu = await open();
+    const shortcuts = await browser.action(request(menu, 'view', menu.directory?.roots));
+    expect(shortcuts.menu?.choices.map(choice => choice.label)).toEqual([volume]);
+    const token = shortcuts.menu!.choices[0].value;
+    expect((await browser.action(request(shortcuts.menu!, 'apply', token))).success).toBe(false);
+    // Exercise root navigation without enumerating the host's actual root entries.
+    const actual = await vi.importActual<typeof import('fs/promises')>('fs/promises');
+    vi.mocked(fs.opendir).mockImplementationOnce(async directory => {
+      expect(directory).toBe(volume);
+      return actual.opendir(other);
+    });
+    const view = await browser.action(request(shortcuts.menu!, 'view', token));
+    expect(view.menu?.directory?.browsingPath).toBe(volume);
+    expect(view.menu?.directory?.parent).toBeUndefined();
+    expect(view.menu?.directory?.apply).toBeUndefined();
+    expect((await browser.action(request(view.menu!, 'apply', view.menu?.directory?.refresh))).success).toBe(false);
+    expect(apply).not.toHaveBeenCalled();
+  });
+
+  it('omits protected directories and rechecks the working directory policy before Apply', async () => {
+    const allowed = guard.isWorkingDirectoryAllowed.bind(guard);
+    const policy = vi.spyOn(guard, 'isWorkingDirectoryAllowed').mockImplementation(target => target !== other && allowed(target));
+    guard.addAllowedDirectory(other);
+    const menu = await open();
+    expect(menu.choices).toEqual([]);
+    const shortcuts = await browser.action(request(menu, 'view', menu.directory?.roots));
+    expect(shortcuts.menu?.choices.map(choice => choice.label)).not.toContain(other);
+    const fresh = await open();
+    policy.mockReturnValue(false);
+    expect((await browser.action(request(fresh, 'apply', fresh.directory?.apply))).success).toBe(false);
+    expect(apply).not.toHaveBeenCalled();
   });
 
   it.each(['busy', 'changed-state', 'expired', 'policy', 'removed', 'replaced', 'symlink'])('rejects unsafe Apply after %s', async mode => {
@@ -206,13 +268,16 @@ describe('directory browser snapshots and Apply admission', () => {
     await expect(browser.open('thread-a', 'overflow')).rejects.toThrow('Too many');
   });
 
-  it('rejects missing and symbolic allowed roots instead of reading outside them', async () => {
+  it('skips missing and symbolic shortcuts without blocking a valid current directory', async () => {
     browser.destroy();
     const link = path.join(root, 'root-link');
     await fs.symlink(other, link, 'dir');
     browser = new DirectoryBrowser({ guard: new DirectoryGuard([link, path.join(root, 'absent')]), state: () => state,
       busy: () => false, exclusive: (id, body) => admission.mutation(id, body), apply });
-    await expect(open()).rejects.toThrow('No readable');
+    const menu = await open();
+    expect(menu.directory?.browsingPath).toBe(root);
+    const shortcuts = await browser.action(request(menu, 'view', menu.directory?.roots));
+    expect(shortcuts.menu?.choices.map(choice => choice.label)).toEqual([path.parse(root).root]);
   });
 
   it('contains Apply failures without claiming success or deleting the cached failure receipt', async () => {

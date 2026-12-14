@@ -178,10 +178,10 @@ describe('same-thread chat after file and directory errors', () => {
     beforeEach(openFixture);
     afterEach(closeFixture);
 
-    it.each(['outside', 'missing', 'regular-file'] as const)('keeps the current conversation after /cd to %s', async kind => {
-      const target = kind === 'outside' ? home : path.join(cwd, kind);
+    it.each(['root', 'missing', 'regular-file'] as const)('keeps the current conversation after /cd to %s', async kind => {
+      const target = kind === 'root' ? path.parse(home).root : path.join(cwd, kind);
       if (kind === 'regular-file') await fs.writeFile(target, bytes);
-      const expected = { outside: 'is not allowed', missing: 'Directory does not exist', 'regular-file': 'Not a directory' };
+      const expected = { root: 'is not allowed', missing: 'Directory does not exist', 'regular-file': 'Not a directory' };
       expect(await command('invalid-directory', '/cd ' + target)).toMatchObject({
         success: false, error: expect.stringContaining(expected[kind]), cwd,
       });

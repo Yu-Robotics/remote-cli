@@ -49,7 +49,7 @@ program
   .command('init')
   .description('Initialize remote CLI and request device binding and file-key approval')
   .requiredOption('-s, --server <url>', 'Router server URL')
-  .option('-d, --dirs <dirs...>', 'Allowed directories (can specify multiple)')
+  .option('-d, --dirs <dirs...>', 'Optional directory browser and local image roots')
   .option('-f, --force', 'Force re-initialization')
   .addOption(new Option('--with-files', 'Request file-key approval (default; requires Router file support and TLS)').conflicts('withoutFiles'))
   .option('--without-files', 'Explicitly use legacy binding without file-key enrollment')
@@ -213,7 +213,7 @@ program
           }
 
           if (result.status.allowedDirectories && result.status.allowedDirectories.length > 0) {
-            console.log(chalk.gray('\nAllowed Directories:'));
+            console.log(chalk.gray('\nDirectory browser and image roots:'));
             result.status.allowedDirectories.forEach((dir) => {
               console.log(chalk.gray('  •'), dir);
             });
@@ -278,7 +278,7 @@ const configCmd = program
 
 configCmd
   .command('add-dir <directory>')
-  .description('Add directory to allowed list')
+  .description('Add a directory browser and local image root')
   .action(async (directory) => {
     try {
       const result = await configCommand({
@@ -300,7 +300,7 @@ configCmd
 
 configCmd
   .command('remove-dir <directory>')
-  .description('Remove directory from allowed list')
+  .description('Remove a directory browser and local image root')
   .action(async (directory) => {
     try {
       const result = await configCommand({
@@ -322,7 +322,7 @@ configCmd
 
 configCmd
   .command('list-dirs')
-  .description('List allowed directories')
+  .description('List configured directory browser and local image roots')
   .action(async () => {
     try {
       const result = await configCommand({
@@ -330,7 +330,7 @@ configCmd
       });
 
       if (result.success && result.directories) {
-        console.log(chalk.blue('📁 Allowed Directories:\n'));
+        console.log(chalk.blue('📁 Directory browser and image roots:\n'));
         if (result.directories.length === 0) {
           console.log(chalk.yellow('  No directories configured'));
         } else {

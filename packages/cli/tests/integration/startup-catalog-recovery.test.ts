@@ -145,6 +145,21 @@ describe('startup with a damaged thread catalog', () => {
   });
 });
 
+describe('Feishu recovery with no configured roots', () => {
+  const device = useDevice();
+  it('can create a recovery thread with an empty directory list', async () => {
+    await device.initialize();
+    const config = JSON.parse(await fs.readFile(device.config, 'utf8'));
+    config.security.allowedDirectories = [];
+    await fs.writeFile(device.config, JSON.stringify(config));
+    await fs.writeFile(device.catalog, 'damaged');
+    await fs.writeFile(device.catalog + '.bak', 'damaged');
+    expect(await device.start()).toMatchObject({ success: true });
+    expect((await device.createFromMobile())[14]).toBe('8');
+    await device.verifyPointer();
+  });
+});
+
 describe('Feishu recovery without a verified thread catalog backup', () => {
   const device = useDevice();
   it('keeps fresh chat across restart and leaves the unknown identities and legacy session untouched', async () => {

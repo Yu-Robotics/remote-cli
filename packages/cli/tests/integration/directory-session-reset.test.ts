@@ -52,7 +52,7 @@ describe('Directory changes and backend session isolation', () => {
     manager = await ThreadManager.initialize(home);
     threadId = manager.getDefaultThread().id;
     await manager.updateThread(threadId, { workingDirectory: project });
-    guard = new DirectoryGuard([home]);
+    guard = new DirectoryGuard([project]);
     pool = new ThreadExecutorPool(manager, guard, configFor('claude'));
     await seedPointers();
   });
@@ -165,11 +165,21 @@ describe('Directory changes and backend session isolation', () => {
     for (const file of preserved) expect(await fs.readFile(file, 'utf8')).toBe(savedData);
   });
 
+  it('checks access before retiring the current conversation', async () => {
+    const executor = pool.getExecutor(threadId);
+    const access = vi.spyOn(fs, 'access').mockRejectedValueOnce(Object.assign(new Error('Permission denied'), { code: 'EACCES' }));
+    await expect(pool.setWorkingDirectory(threadId, other)).rejects.toMatchObject({ code: 'EACCES' });
+    expect(access).toHaveBeenCalledWith(other, fs.constants.R_OK | fs.constants.X_OK);
+    expect(manager.contextResets.isPending(threadId)).toBe(false);
+    expect(pool.getExecutor(threadId)).toBe(executor);
+    expect(executor.getSessionId?.()).toBe('old-claude');
+  });
+
   it('rejects invalid destinations before changing the directory or deleting session bindings', async () => {
     const file = path.join(home, 'regular-file');
     await fs.writeFile(file, 'file');
     const executor = pool.getExecutor(threadId);
-    for (const target of [path.join(home, 'missing'), file, path.join(home, '..', 'outside')]) {
+    for (const target of [path.join(home, 'missing'), file, path.parse(home).root]) {
       await expect(pool.setWorkingDirectory(threadId, target)).rejects.toThrow();
       expect(executor.getCurrentWorkingDirectory()).toBe(project);
       expect(executor.getSessionId?.()).toBe('old-claude');

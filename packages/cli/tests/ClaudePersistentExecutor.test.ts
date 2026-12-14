@@ -12,6 +12,7 @@ vi.mock('child_process', () => ({
 
 // Mock fs for session file operations
 vi.mock('fs', () => ({
+  realpathSync: { native: (file: string) => file },
   default: {
     existsSync: vi.fn((file: any) => String(file).includes('claude-sandbox') ? false : true),  // Default to true for working directory checks
     readFileSync: vi.fn(() => JSON.stringify({ id: 'test-session' })),
@@ -259,7 +260,7 @@ describe('ClaudePersistentExecutor', () => {
     });
 
     it('should fall back to process.cwd() if custom directory is invalid', () => {
-      const invalidDir = '/etc/passwd'; // Not in allowed directories
+      const invalidDir = path.parse(os.homedir()).root;
       const customExecutor = new ClaudePersistentExecutor(directoryGuard, invalidDir);
       const cwd = customExecutor.getCurrentWorkingDirectory();
       // Should fall back to process.cwd()
@@ -276,7 +277,7 @@ describe('ClaudePersistentExecutor', () => {
     });
 
     it('should throw error if path is not safe', async () => {
-      const unsafePath = '/etc/passwd';
+      const unsafePath = path.parse(os.homedir()).root;
       await expect(executor.setWorkingDirectory(unsafePath)).rejects.toThrow();
     });
 

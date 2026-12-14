@@ -95,7 +95,7 @@ describe('config command', () => {
       expect(result.error).toContain('not found');
     });
 
-    it('should prevent removing last directory', async () => {
+    it('allows removing the last configured root', async () => {
       mockConfig.getAll.mockReturnValue({
         deviceId: 'dev_test_12345',
         serverUrl: 'https://test-server.com',
@@ -109,8 +109,8 @@ describe('config command', () => {
         directory: '~/projects',
       });
 
-      expect(result.success).toBe(false);
-      expect(result.error).toContain('At least one directory');
+      expect(result).toMatchObject({ success: true, directories: [] });
+      expect(mockConfig.set).toHaveBeenCalledWith('security.allowedDirectories', []);
     });
   });
 

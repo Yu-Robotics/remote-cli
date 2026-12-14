@@ -40,7 +40,7 @@ user request can receive a separate confirmation notice. A timeout is not proof 
 - 🤖 **多后端支持**：支持 Claude Code（默认）、AGY CLI（Antigravity）、Codex CLI（OpenAI）、OpenCode CLI、Kimi Code CLI、ZCode 和 Pi，可随时切换
 - 🧵 **多会话管理**：支持创建多个独立的会话线程（Threads），并行处理不同任务。支持通过飞书卡片按钮快速切换和创建新线程。
 - ⚡ **持久进程**：通过 stdio 双向流保持 AI 进程长期运行，极大提升响应速度
-- 📂 **工作目录控制**：会话只能选择明确加入白名单的本地工作目录
+- 📂 **Working directories** — Select accessible projects with `/cd`, including projects on mounted drives.
 - 🚀 **简单 setup**：一键安装和初始化，支持后台守护进程模式 (`-d`)
 
 ### Execution Metadata
@@ -159,7 +159,7 @@ remote-cli init --server https://router.example.com
 
 # Approve the printed /bind CODE in Feishu before starting the CLI
 
-# Add allowed directories
+# Optional directory browser and local image roots
 remote-cli config add-dir ~/projects
 
 # Start the authenticated service after approval
@@ -497,14 +497,15 @@ Initialization requests file-key approval by default and requires an upgraded Ro
 
 ### 3. 配置安全设置
 
-添加允许 Claude Code 操作的目录：
+Optionally configure directory browser shortcuts and roots for local image reads. These are independent of `/cd` permission.
 
 ```bash
 # 添加单个目录
 remote-cli config add-dir ~/projects
 
 # 添加多个目录
-remote-cli config add-dir ~/work ~/code/company-repos
+remote-cli config add-dir ~/work
+remote-cli config add-dir ~/code/company-repos
 
 # 查看当前配置
 remote-cli config show
@@ -845,6 +846,14 @@ creation receipt. When the binding cannot be verified, send a regular message
 in the original thread. After foreground recovery, that thread can create managed
 schedules even when old tool calls failed or have no final result.
 Missed occurrences stay skipped.
+
+From CLI 1.6.337, use `/cd <path>` or the directory browser to select an
+accessible project outside your home directory, including mounted drives.
+No directory registration is required. Filesystem roots are for browsing only.
+Protected system directories remain blocked. The optional
+`security.allowedDirectories` list still supplies browser shortcuts, recovery
+candidates and roots for guarded local image reads. It can be empty.
+Changing directories does not grant additional sandbox or attachment permissions.
 
 From CLI 1.6.336, background maintenance on supported local Linux volumes
 reclaims uv, Go, npm and node-gyp caches from retired AGY workers covered by
@@ -1562,9 +1571,7 @@ available CPUs use at most four isolated Git processes plus at most four
 lightweight threads; lower-core pool limits and ordinary deadlines are unchanged.
 Existing conflicts, unsafe links, known untracked credential files, unsupported
 filesystem entries, and broken Git metadata stop setup rather
-than falling back to shared parallel writes. The whole repository must be
-within the directory-selection policy; allowing only a subdirectory is not
-enough. Unsupported repositories fail delegation setup, not ordinary backend
+than falling back to shared parallel writes. The repository root must also pass the protected-directory check. Unsupported repositories fail delegation setup, not ordinary backend
 execution. Standard Git configuration, including clean filters, still runs;
 captured tree entries are also validated after filtering. Integration patch output is
 bounded to 32 MiB. Larger patches require manual integration. Ignored files,
@@ -2450,9 +2457,9 @@ The built-in commands (`/help`, `/status`, `/context`, `/clear`, `/new`, `/compa
 
 ### 用 thread 隔离不同工作目标
 
-With CLI and Router 1.6.168 or newer, bare `/cd` opens a directory-only browser. Child buttons, Parent, Allowed roots, and Refresh only navigate; **Use this directory** applies to the original thread and **Cancel** closes without changing it. The card warns that a real directory change clears this thread's direct and delegated conversation bindings. Same-directory Apply preserves context. Browse remains available while busy; Apply and text `/cd <path>` reject active or queued work and concurrent settings changes. Older peers keep the text command and its usage response for bare `/cd`.
+With CLI and Router 1.6.168 or newer, bare `/cd` opens a directory-only browser. Child buttons, Parent, Browse roots, and Refresh only navigate; **Use this directory** applies to the original thread and **Cancel** closes without changing it. The card warns that a real directory change clears this thread's direct and delegated conversation bindings. Same-directory Apply preserves context. Browse remains available while busy; Apply and text `/cd <path>` reject active or queued work and concurrent settings changes. Older peers keep the text command and its usage response for bare `/cd`.
 
-The browser uses the existing directory allowlist, stops Parent at the nearest containing allowed root, and omits symbolic-link directories. Entries and ancestors are identity-checked again before Apply; changed, expired, or disconnected listings must be reopened. Choices fill one card when possible and page only for card budgets. Scans stop after 4096 entries, 128 directories, or five seconds between filesystem operations, with explicit partial-list guidance to use `/cd <path>`. At most 32 non-symbolic roots are offered. Filesystem errors may hide unavailable roots or entries with a notice. These are application-level checks, not an OS sandbox: bind mounts and concurrent external filesystem replacement are not fully isolated. Navigation does not run an AI backend and displays no files.
+From CLI 1.6.337, Parent can navigate above configured shortcuts. Symbolic-link directories are omitted. Entries and ancestors are identity-checked again before Apply; changed, expired, or disconnected listings must be reopened. Choices fill one card when possible and page only for card budgets. Scans stop after 4096 entries, 128 directories, or five seconds between filesystem operations, with explicit partial-list guidance to use `/cd <path>`. Up to 32 configured shortcuts and the current volume root are offered. Filesystem errors may hide unavailable roots or entries with a notice. These are application-level checks, not an OS sandbox: bind mounts and concurrent external filesystem replacement are not fully isolated. Navigation does not run an AI backend and displays no files.
 
 建议为不同项目、故障或目标分别创建 thread，避免把无关任务混在同一个上下文中：
 
@@ -2575,10 +2582,10 @@ docker compose logs --tail=100 router
 
 ### 工作目录选择
 
-只有显式添加到白名单的目录才能被选为会话工作目录：
+Use `/cd <path>` directly to select a readable, searchable project directory. Registration is optional, including for directories outside HOME.
 
 ```bash
-remote-cli config add-dir ~/safe/directory
+/cd ~/projects
 ```
 
 ### 执行信任模型
@@ -2886,7 +2893,7 @@ Sandboxing is opt-in; upgrading keeps existing execution behavior. On a Codex th
 
 Workspace-write permits cross-project reads and enables networking by default. Writable locations include the current working directory, a dedicated `<system-temp>/remote-cli/<threadId>` directory, `~/workspace/_incoming` for downloaded repositories, `~/.npm`, and pip/uv/go-build caches under `~/.cache` (under `~/Library/Caches` on macOS). The tool environment points `TMPDIR`, `TMP`, and `TEMP` at the dedicated temporary directory. These locations are created when needed; unrelated projects and the whole system temporary directory are not automatically writable. Set `developmentDirectories: false` to omit the download and cache locations. Read-only mode grants no writable directories.
 
-Use `/sandbox allow /absolute/directory` to authorize an additional writable directory for this thread and `/sandbox remove /absolute/directory` to remove that extra grant. Paths may contain spaces; do not add shell quotes. `/sandbox network off` restricts sandboxed command networking; `/sandbox network on` allows it. Settings are stored locally under `~/.remote-cli/codex-sandbox/<threadId>.json`, survive `/clear`, backend switches, and CLI restarts, and are deleted with the thread. Extra directory grants are separate from the working-directory whitelist and do not authorize `/cd` by themselves.
+Use `/sandbox allow /absolute/directory` to authorize an additional writable directory for this thread and `/sandbox remove /absolute/directory` to remove that extra grant. Paths may contain spaces; do not add shell quotes. `/sandbox network off` restricts sandboxed command networking; `/sandbox network on` allows it. Settings are stored locally under `~/.remote-cli/codex-sandbox/<threadId>.json`, survive `/clear`, backend switches, and CLI restarts, and are deleted with the thread. Extra write grants are independent of working-directory selection.
 
 When both CLI and Router support approval cards, Codex and Claude Code send a separate card with a colored header showing the status, the originating thread and workspace, the requested action (commands render in a code block), and the permission scope. Click **Allow once**, **Deny**, or **Always allow**. The persistent choice appears only for explicit directory grants in workspace-write mode; it is not offered for unrestricted command execution or network grants. Native permission approvals apply to the current turn. Command/file approvals may permit the requested action outside the sandbox.
 

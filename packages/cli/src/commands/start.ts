@@ -20,6 +20,7 @@ import { backendProbeFailure, getBackendCommand } from '../utils/BackendCommand'
 import { backendKeyOf } from '../types/config';
 import { MaintenanceClient } from '../maintenance/MaintenanceClient';
 import path from 'path';
+import os from 'os';
 import fs from 'fs/promises';
 import { kernelGate, type KernelGate } from '../delegation/OwnershipRuntime';
 
@@ -171,13 +172,7 @@ export async function startCommand(
       };
     }
 
-    if (!security?.allowedDirectories || security.allowedDirectories.length === 0) {
-      spinner.fail('Missing allowedDirectories');
-      return {
-        success: false,
-        error: 'Configuration error: allowedDirectories is missing',
-      };
-    }
+    const allowedDirectories = security?.allowedDirectories ?? [];
 
     routerOwner = kernelGate(path.join(config.getConfigDir(), 'router-owner.lock'));
     if (!routerOwner) throw new Error('Another client owns this device Router connection.');
@@ -190,7 +185,7 @@ export async function startCommand(
     // Initialize components
     spinner.text = 'Initializing components...';
 
-    const directoryGuard = new DirectoryGuard(security.allowedDirectories);
+    const directoryGuard = new DirectoryGuard(allowedDirectories);
 
     // Remove the global PreToolUse hook installed by older remote-cli versions.
     spinner.text = 'Removing legacy security hooks...';
@@ -207,17 +202,19 @@ export async function startCommand(
     // Initialize thread manager (creates default thread if not exists, migrates from single session)
     spinner.text = 'Initializing thread manager...';
     const threadManager = await ThreadManager.initialize(undefined, { retryDeferredDeletion: true, recovery: {
-      deviceId, serverUrl, allowedDirectories: security.allowedDirectories, workingDirectory: async () => {
-        for (const entry of security.allowedDirectories) {
-          if (!directoryGuard.isSafePath(entry)) continue;
+      deviceId, serverUrl, allowedDirectories, workingDirectory: async () => {
+        for (const entry of [...allowedDirectories, os.homedir()]) {
+          if (typeof entry !== 'string' || !entry.trim() || entry.includes('\0') || !directoryGuard.isWorkingDirectoryAllowed(entry)) continue;
           try {
-            const directory = await fs.realpath(directoryGuard.resolveWorkingDirectory(entry));
-            if (directoryGuard.isSafePath(directory) && (await fs.stat(directory)).isDirectory()) return directory;
+            const directory = await fs.realpath(directoryGuard.normalizePath(entry));
+            if (!directoryGuard.isWorkingDirectoryAllowed(directory) || !(await fs.stat(directory)).isDirectory()) continue;
+            await fs.access(directory, fs.constants.R_OK | fs.constants.X_OK);
+            return directory;
           } catch (error) {
-            if (!['ENOENT', 'ENOTDIR', 'EACCES'].includes((error as NodeJS.ErrnoException).code ?? '')) throw error;
+            if (!['ENOENT', 'ENOTDIR', 'EACCES', 'EPERM', 'ELOOP'].includes((error as NodeJS.ErrnoException).code ?? '')) throw error;
           }
         }
-        throw new Error('No allowed working directory is available for thread recovery.');
+        throw new Error('No usable working directory is available for thread recovery.');
       },
     } });
 

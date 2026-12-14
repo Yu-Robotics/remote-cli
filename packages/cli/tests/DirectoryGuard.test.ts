@@ -122,13 +122,35 @@ describe('DirectoryGuard', () => {
       expect(resolved).toBe(path.join(homeDir, 'projects/my-app'));
     });
 
-    it('should reject unsafe working directory', () => {
-      const denied = path.join(homeDir, 'outside');
-      expect(() => guard.resolveWorkingDirectory(denied)).toThrow(`${denied} is not allowed`);
+    it('selects an existing sibling outside HOME without granting local file reads', () => {
+      const outside = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mounted-project-')));
+      try {
+        for (const policy of [guard, new DirectoryGuard([])]) {
+          expect(policy.resolveWorkingDirectory(outside)).toBe(outside);
+          expect(policy.resolveWorkingDirectory(path.relative(homeDir, outside), homeDir)).toBe(outside);
+          expect(policy.isSafePath(path.join(outside, 'image.png'))).toBe(false);
+        }
+      } finally { fs.rmSync(outside, { recursive: true, force: true }); }
     });
 
-    it('should reject path traversal in working directory', () => {
-      expect(() => guard.resolveWorkingDirectory('~/projects/../../etc')).toThrow('not allowed');
+    it('rejects filesystem roots, protected subtrees and normalized aliases to them', () => {
+      const root = path.parse(homeDir).root;
+      const system = process.platform === 'win32' ? 'WiNdOwS' : 'etc';
+      expect(() => guard.resolveWorkingDirectory(root)).toThrow('not allowed');
+      expect(() => guard.resolveWorkingDirectory(path.join(root, system, 'config'))).toThrow('not allowed');
+      expect(() => guard.resolveWorkingDirectory('../' + system, path.join(root, 'projects'))).toThrow('not allowed');
+      expect(guard.isWorkingDirectoryAllowed(path.join(root, system + '-project'))).toBe(true);
+      expect(() => guard.resolveWorkingDirectory('bad\0name')).toThrow('Invalid path');
+    });
+
+    it('rejects an existing link to a protected root', context => {
+      const link = path.join(homeDir, 'link');
+      try { fs.symlinkSync(path.parse(homeDir).root, link, 'dir'); }
+      catch (error) {
+        if (['EPERM', 'ENOTSUP', 'EACCES'].includes((error as NodeJS.ErrnoException).code ?? '')) return context.skip();
+        throw error;
+      }
+      expect(() => guard.resolveWorkingDirectory(link)).toThrow('not allowed');
     });
 
     it('should accept relative working directory from allowed cwd', () => {

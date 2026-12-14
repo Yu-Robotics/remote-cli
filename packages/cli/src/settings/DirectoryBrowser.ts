@@ -26,10 +26,7 @@ export interface DirectoryBrowserDependencies {
 export const DIRECTORY_LIMITS = { entries: 4096, choices: 128, snapshots: 32, receipts: 256, ttl: 10 * 60_000 } as const;
 const stale = 'This directory listing is stale or unavailable. Open /cd again.';
 const display = (value: string) => value.replace(/[\x00-\x1f\x7f]/g, ' ');
-const inside = (root: string, target: string) => {
-  const relative = path.relative(root, target);
-  return relative === '' || (!relative.startsWith(`..${path.sep}`) && relative !== '..' && !path.isAbsolute(relative));
-};
+const isVolumeRoot = (target: string) => path.isAbsolute(target) && path.parse(target).root === target;
 
 /** Read-only navigation snapshots; only Apply acquires command admission and changes context. */
 export class DirectoryBrowser {
@@ -63,23 +60,26 @@ export class DirectoryBrowser {
     if (actual.dev !== identity.dev || actual.ino !== identity.ino || await fs.realpath(identity.path) !== identity.path) throw new Error(stale);
   }
 
-  private async selection(target: string, roots: Identity[]): Promise<Selection> {
-    // Validate both lexical and canonical destinations. A directory alias is not a separate project.
-    if (!this.deps.guard.isSafePath(target) || await fs.realpath(target) !== target) throw new Error(stale);
-    const root = roots.filter(entry => inside(entry.path, target)).sort((a, b) => b.path.length - a.path.length)[0];
-    if (!root) throw new Error(stale);
-    await this.verify(root);
-    const chain = [root];
-    let cursor = root.path;
-    for (const component of path.relative(root.path, target).split(path.sep).filter(Boolean)) {
+  private async assertBrowsable(target: string): Promise<void> {
+    if (!path.isAbsolute(target) || (!isVolumeRoot(target) && !this.deps.guard.isWorkingDirectoryAllowed(target))
+      || await fs.realpath(target) !== target) throw new Error(stale);
+  }
+
+  private async selection(target: string): Promise<Selection> {
+    await this.assertBrowsable(target);
+    // Pin ancestors all the way to this volume, even above configured shortcuts.
+    const root = path.parse(target).root;
+    const chain = [await this.identity(root)];
+    let cursor = root;
+    for (const component of path.relative(root, target).split(path.sep).filter(Boolean)) {
       cursor = path.join(cursor, component);
       chain.push(await this.identity(cursor));
     }
     return { path: target, chain };
   }
 
-  private async verifySelection(selection: Selection, roots: Identity[]): Promise<void> {
-    await this.selection(selection.path, roots);
+  private async verifySelection(selection: Selection): Promise<void> {
+    await this.assertBrowsable(selection.path);
     for (const identity of selection.chain) await this.verify(identity);
     await fs.access(selection.path, constants.R_OK | constants.X_OK);
   }
@@ -101,16 +101,18 @@ export class DirectoryBrowser {
       if (record.owner === owner && record.menu.threadId === threadId && !this.active.has(id)) this.snapshots.delete(id);
     }
     const roots: Identity[] = [];
-    for (const entry of this.deps.guard.getAllowedDirectories().slice(0, 32)) {
+    const configured = this.deps.guard.getAllowedDirectories().slice(0, 32);
+    if (path.isAbsolute(state.cwd)) configured.push(path.parse(state.cwd).root);
+    for (const entry of configured) {
       try {
-        const normalized = this.deps.guard.normalizePath(entry, state.cwd);
-        if (!this.deps.guard.isSafePath(normalized) || await fs.realpath(normalized) !== normalized) continue;
-        roots.push(await this.identity(normalized));
-      } catch { /* Unavailable roots are described below, never enumerated. */ }
+        const normalized = isVolumeRoot(entry) ? entry : this.deps.guard.normalizePath(entry, state.cwd);
+        if (roots.some(root => root.path === normalized)) continue;
+        const shortcut = await this.selection(normalized);
+        roots.push(shortcut.chain[shortcut.chain.length - 1]);
+      } catch { /* Skip missing, protected or aliased shortcuts. */ }
     }
-    if (!roots.length) throw new Error('No readable, non-symbolic allowed directory roots are available. Check the directory allowlist.');
     let target: Selection | 'roots' = 'roots';
-    try { target = await this.selection(state.cwd, roots); } catch { /* An unauthorized or missing cwd opens the allowed-root chooser. */ }
+    try { target = await this.selection(state.cwd); } catch { /* Fall back to the directory shortcuts. */ }
     return this.build(threadId, owner, state, roots, target, requestId);
   }
 
@@ -126,7 +128,7 @@ export class DirectoryBrowser {
       const targets = new Map<string, Selection | 'roots'>();
       const token = (selection: Selection | 'roots') => { const id = randomUUID(); targets.set(id, selection); return id; };
       const directory: NonNullable<SettingsMenu['directory']> = {
-        currentPath: display(initial.cwd), browsingPath: target === 'roots' ? 'Allowed directories' : display(target.path),
+        currentPath: display(initial.cwd), browsingPath: target === 'roots' ? 'Directory shortcuts' : display(target.path),
         roots: token('roots'), refresh: token(target),
       };
       const choices: SettingsMenu['choices'] = [];
@@ -134,14 +136,16 @@ export class DirectoryBrowser {
       let skipped = 0;
       if (target === 'roots') {
         for (const root of roots) {
-          try { choices.push({ value: token(await this.selection(root.path, roots)), label: display(root.path) }); }
+          try { choices.push({ value: token(await this.selection(root.path)), label: display(root.path) }); }
           catch { skipped++; }
         }
       } else {
-        await this.verifySelection(target, roots);
-        directory.apply = token(target);
-        const root = roots.filter(entry => inside(entry.path, target.path)).sort((a, b) => b.path.length - a.path.length)[0];
-        if (target.path !== root.path) directory.parent = token(await this.selection(path.dirname(target.path), roots));
+        await this.verifySelection(target);
+        if (!isVolumeRoot(target.path)) {
+          directory.apply = token(target);
+          try { directory.parent = token(await this.selection(path.dirname(target.path))); }
+          catch { /* A protected or inaccessible parent cannot be browsed. */ }
+        }
         const handle = await fs.opendir(target.path);
         const started = this.now();
         let scanned = 0;
@@ -150,18 +154,21 @@ export class DirectoryBrowser {
             if (++scanned > DIRECTORY_LIMITS.entries || choices.length >= DIRECTORY_LIMITS.choices || this.now() - started > 5_000) { omitted = true; break; }
             if (!entry.isDirectory() || entry.isSymbolicLink()) continue;
             try {
-              const selected = await this.selection(path.join(target.path, entry.name), roots);
+              // The parent chain is checked before and after the listing.
+              const child = path.join(target.path, entry.name);
+              await this.assertBrowsable(child);
+              const selected = { path: child, chain: [...target.chain, await this.identity(child)] };
               choices.push({ value: token(selected), label: display(entry.name) });
             } catch { skipped++; }
           }
         } finally { await handle.close().catch(() => undefined); }
-        await this.verifySelection(target, roots);
+        await this.verifySelection(target);
         choices.sort((a, b) => a.label.localeCompare(b.label));
       }
-      directory.notice = 'Symbolic-link directories are not listed. Parent stops at the nearest allowed root.'
+      directory.notice = 'Symbolic-link directories are not listed. Volume roots are for browsing only.'
         + (omitted ? ' Partial listing: the scan limit was reached. Use /cd <path> for an unlisted directory.' : '')
         + (skipped ? ` ${skipped} unavailable or changed directories were skipped.` : '')
-        + (this.deps.guard.getAllowedDirectories().length > roots.length ? ' Some configured roots are unavailable, symbolic or exceed the root limit.' : '');
+        + (this.deps.guard.getAllowedDirectories().length > 32 ? ' Only the first 32 configured shortcuts are considered.' : '');
       const current = this.deps.state(threadId);
       if (this.destroyed || epoch !== this.epoch || !current || current.revision !== initial.revision || policy !== this.policy()) throw new Error(stale);
       const menu: SettingsMenu = {
@@ -200,17 +207,17 @@ export class DirectoryBrowser {
         if (!target) throw new Error('This directory was not present on the original card.');
         if (request.operation === 'view') {
           if (request.value === record.menu.directory?.apply) throw new Error('Invalid directory navigation.');
-          if (target !== 'roots') await this.verifySelection(target, record.roots);
+          if (target !== 'roots') await this.verifySelection(target);
           this.validate(record);
           const menu = await this.build(request.threadId, request.openId, state, record.roots, target, undefined, request.snapshotId);
           this.snapshots.delete(request.snapshotId);
           return { ...failure(''), success: true, error: undefined, menu };
         }
-        if (request.value !== record.menu.directory?.apply || target === 'roots') throw new Error('Invalid directory selection.');
+        if (request.value !== record.menu.directory?.apply || target === 'roots' || isVolumeRoot(target.path)) throw new Error('Invalid directory selection.');
         const result = await this.deps.exclusive(request.threadId, async () => {
           this.validate(record);
           if (this.deps.busy(request.threadId)) throw new Error('This thread has active or queued work. Retry after it finishes.');
-          await this.verifySelection(target, record.roots);
+          await this.verifySelection(target);
           this.validate(record);
           if (this.deps.busy(request.threadId)) throw new Error('The thread became busy. No directory was changed.');
           mutationStarted = true;

@@ -13,6 +13,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 - Corrected deployment, protocol, security, backend-switching, and release instructions; marked superseded plans and test reports as historical.
 
+## [1.6.337] - 2026-12-14
+
+### Changed
+- Allow ordinary working directories outside HOME and configured roots across text commands, directory cards and delegated workspaces. Validate protected destinations and access before a context reset. Keep local image checks, attachment rules and command sandbox settings independent of directory selection.
+- Let the CLI start with an empty directory list. Existing entries remain browser shortcuts, recovery candidates and local image roots.
+
 ## [1.6.336] - 2026-12-14
 
 ### Fixed
