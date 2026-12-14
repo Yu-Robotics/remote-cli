@@ -272,7 +272,15 @@ describe('AGY ACP-only executor policies', () => {
     await executor.execute('first'); await executor.setWorkingDirectory(cwd); expect(last().closed).toBe(false);
     const next = path.join(cwd, 'next'); fs.mkdirSync(next); await executor.setWorkingDirectory(next);
     expect(executor.getSessionId()).toBeNull(); expect(executor.getCurrentWorkingDirectory()).toBe(next);
-    await expect(executor.setWorkingDirectory(path.dirname(fixture.home))).rejects.toThrow();
+    const external = fs.realpathSync.native(fs.mkdtempSync(path.join(path.dirname(fixture.home), 'agy-external-')));
+    try {
+      await executor.setWorkingDirectory(external);
+      expect(executor.getCurrentWorkingDirectory()).toBe(external);
+      await expect(executor.setWorkingDirectory(path.parse(external).root)).rejects.toThrow('not allowed');
+      expect(executor.getCurrentWorkingDirectory()).toBe(external);
+    } finally {
+      fs.rmSync(external, { recursive: true, force: true });
+    }
   });
   it('preserves supported images for the ACP runtime and does not manufacture output', async () => {
     const attachment = { type: 'image' as const, data: imageSamples['image/png'], mimeType: 'image/png' };
