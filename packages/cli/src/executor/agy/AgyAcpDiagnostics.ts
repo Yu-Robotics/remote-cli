@@ -54,8 +54,19 @@ function ownershipMessage(error: unknown): string | undefined {
 export class AgyAcpStartupError extends Error {
   constructor(stage: AgyAcpStartupStage, error: unknown, cleanup?: unknown) {
     const primary = describeAgyAcpFailure(error, stage);
+    let guidance = '';
+    if (primary.startsWith('AGY ACP startup failed (stage=session-load, reason=timeout')) {
+      if (stage === 'session-load') {
+        guidance = field(error, 'message') === 'ACP session/load timed out after 60000ms'
+          ? 'The CLI waited 60 seconds for the saved conversation.'
+          : 'The saved conversation timed out during loading.';
+        guidance += ' No prompt was sent. Retry in the same thread.';
+      }
+    } else if (!primary.startsWith('AGY ACP startup failed (stage=session-settings,')) {
+      guidance = 'Verify AGY 1.5.10 or newer and the remote-cli native helper for your platform. No legacy transport fallback is available.';
+    }
     super(transcriptLimitMessage(error) ?? ownershipMessage(error) ?? (primary
-      + (primary.startsWith('AGY ACP startup failed (stage=session-settings,') ? '' : ' Verify AGY 1.5.10 or newer and the remote-cli native helper for your platform. No legacy transport fallback is available.')
+      + (guidance ? ` ${guidance}` : '')
       + (cleanup === undefined ? '' : ` ${describeAgyAcpFailure(cleanup, 'cleanup')}`)));
     this.name = 'AgyAcpStartupError';
     startupMessages.set(this, this.message);

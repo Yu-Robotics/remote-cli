@@ -847,6 +847,11 @@ in the original thread. After foreground recovery, that thread can create manage
 schedules even when old tool calls failed or have no final result.
 Missed occurrences stay skipped.
 
+From CLI 1.6.335, AGY can take up to 60 seconds to load a saved conversation.
+Use `/abort` to interrupt a pending load. If loading times out, retry in the
+same thread. The CLI does not automatically replay the message. New session
+creation and individual settings requests retain their 10-second limits.
+
 From CLI 1.6.334, cancelling a reused Git worker after checkout preparation
 and before executor startup no longer blocks later delegations when the CLI
 can verify the previous worker exited and the checkout still matches its input.

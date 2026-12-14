@@ -297,6 +297,51 @@ describe('AcpClient', () => {
     await expect(pending).resolves.toEqual({ stopReason: 'end_turn' });
   });
 
+  it('waits for a slow saved AGY session without duplicating load or granting fresh admission', async () => {
+    vi.useFakeTimers();
+    const saved = new AcpClient('agy', ['acp'], process.cwd(), callbacks, false, { sessionLoadTimeoutMs: 60_000 });
+    try {
+      const setup = vi.fn(async () => {});
+      const loading = saved.loadSessionWithSetup('saved', process.cwd(), [], setup);
+      const result = expect(loading).resolves.toMatchObject({ sessionId: 'saved' });
+      await vi.advanceTimersByTimeAsync(15_000);
+      expect(setup).not.toHaveBeenCalled();
+      expect(fake.lines).toHaveLength(1);
+      fake.process.push({ jsonrpc: '2.0', id: request(fake.lines, 'session/load').id, result: { sessionId: 'saved' } });
+      await result;
+      expect(setup).toHaveBeenCalledOnce();
+      expect(saved.sessionAdmission('saved')).toBeUndefined();
+      expect(vi.getTimerCount()).toBe(0);
+    } finally { saved.destroy(); }
+  });
+
+  it.each(['default load', 'extended load', 'new', 'settings'] as const)(
+    'keeps a finite deadline and ignores late replies for %s', async operation => {
+      vi.useFakeTimers();
+      const transport = operation === 'default load' ? client
+        : new AcpClient('agy', ['acp'], process.cwd(), callbacks, false, { sessionLoadTimeoutMs: 60_000 });
+      try {
+        const setup = vi.fn(async () => {});
+        const pending = operation === 'new' ? transport.newSessionWithSetup(process.cwd(), [], setup)
+          : operation === 'settings' ? transport.setConfigOption('saved', 'model', 'synthetic')
+            : transport.loadSessionWithSetup('saved', process.cwd(), [], setup);
+        const limit = operation === 'extended load' ? 60_000 : 10_000;
+        const result = expect(pending).rejects.toThrow(`timed out after ${limit}ms`);
+        await vi.advanceTimersByTimeAsync(limit - 1);
+        if (operation === 'extended load') {
+          fake.process.push({ jsonrpc: '2.0', method: 'session/update',
+            params: { sessionId: 'saved', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'history' } } } });
+        }
+        await vi.advanceTimersByTimeAsync(1);
+        await result;
+        fake.process.push({ jsonrpc: '2.0', id: JSON.parse(fake.lines[0]).id, result: { sessionId: 'saved' } });
+        await vi.advanceTimersByTimeAsync(1);
+        expect(setup).not.toHaveBeenCalled();
+        expect(transport.sessionAdmission('saved')).toBeUndefined();
+        expect(fake.lines).toHaveLength(1);
+      } finally { transport.destroy(); }
+    });
+
   it('reports native request disposition independently of a local control timeout', async () => {
     vi.useFakeTimers();
     try {

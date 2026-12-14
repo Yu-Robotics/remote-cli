@@ -227,6 +227,26 @@ function initialRuntime(overrides: Partial<ConstructorParameters<typeof AgyAcpRu
   runtimes.add(runtime); return { runtime, pointer, saveSession, ownedSessionClosed };
 }
 
+it('interrupts an unanswered saved load on abort and joins its group before returning', async () => {
+  const { runtime, saveSession } = initialRuntime({ sessionId: native.sessionId });
+  const joined = vi.fn(async () => {});
+  native.duringLoad = async () => {
+    const client = last();
+    client.waitForManagedProcessGroupExit = joined;
+    client.callbacks.onRequestDisposition?.(1, 'session/load', 'sent');
+    await client.exited;
+    throw new Error('Synthetic interrupted load');
+  };
+  const result = expect(runtime.execute('must not run', {})).rejects.toThrow('session-load');
+  await vi.waitFor(() => expect(last()?.waitForManagedProcessGroupExit).toBe(joined));
+  await expect(runtime.abort('cancelled')).resolves.toBe(true);
+  await result;
+  expect(joined).toHaveBeenCalledOnce();
+  expect(saveSession).not.toHaveBeenCalled();
+  expect(last().prompts).toEqual([]);
+  expect(runtime.allocationUnconfirmed).toBe(false);
+});
+
 describe('secondary AGY model settings parity', () => {
   it.each(['accepted', 'rejected', 'effort-changed'] as const)('handles the thread-2 preference shape: %s', async outcome => {
     const threads = await ThreadManager.initialize(home), thread = threads.getDefaultThread();
@@ -1469,6 +1489,7 @@ describe('AGY production fresh-session entry (synthetic native records)', () => 
     await Promise.resolve();
     await expect(resume('fresh human after idle exit')).resolves.toMatchObject({ success: true });
     expect(last().session).toBe(id);
+    expect(last().launch.sessionLoadTimeoutMs).toBe(60_000);
     expect(last().prompts).toEqual(['fresh human after idle exit']);
     expect(last().launch.env.REMOTE_CLI_TOOL_GROUPS).toBe('["scheduling"]');
     expect(executor.hasDeferredManagedTools()).toBe(false);

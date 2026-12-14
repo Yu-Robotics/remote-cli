@@ -87,6 +87,8 @@ export interface AcpTransport {
 
 /** Optional launch policy for specialized transports; existing ACP launches are unchanged. */
 export interface AcpLaunchOptions {
+  /** Applies only to the saved session load RPC, never to initial settings. */
+  sessionLoadTimeoutMs?: number;
   delegationWorker?: boolean;
   env?: NodeJS.ProcessEnv;
   onStderr?: (message: string) => void;
@@ -95,6 +97,7 @@ export interface AcpLaunchOptions {
 export class AcpClient implements AcpTransport {
   private readonly workerGroups = new ManagedProcessGroups();
   private readonly workerGroupEnabled: boolean;
+  private readonly sessionLoadTimeoutMs: number;
   private readonly child: ChildProcess;
   private readonly callbacks: AcpEventCallbacks;
   private readonly pendingRequests = new Map<number, PendingRequest>();
@@ -111,6 +114,7 @@ export class AcpClient implements AcpTransport {
   private readonly exited: Promise<void>;
 
   constructor(command: string, args: string[], cwd: string, callbacks: AcpEventCallbacks, private readonly managedProcess = false, launch: AcpLaunchOptions = {}) {
+    this.sessionLoadTimeoutMs = launch.sessionLoadTimeoutMs ?? CONTROL_REQUEST_TIMEOUT_MS;
     this.workerGroupEnabled = launch.delegationWorker === true;
     this.callbacks = callbacks;
     assertWorkingDirectoryExists(cwd);
@@ -295,10 +299,11 @@ export class AcpClient implements AcpTransport {
       const id = this.nextId++;
       // Inference may wait for tools or human input. Only control RPCs have
       // this deadline, so settings cannot hold command admission indefinitely.
+      const timeoutMs = method === 'session/load' ? this.sessionLoadTimeoutMs : CONTROL_REQUEST_TIMEOUT_MS;
       const timer = method === 'session/prompt' ? undefined : setTimeout(() => {
         this.pendingRequests.delete(id);
-        reject(new Error(`ACP ${method} timed out after ${CONTROL_REQUEST_TIMEOUT_MS}ms`));
-      }, CONTROL_REQUEST_TIMEOUT_MS);
+        reject(new Error(`ACP ${method} timed out after ${timeoutMs}ms`));
+      }, timeoutMs);
       this.pendingRequests.set(id, { resolve, reject, timer });
       try {
         if (this.callbacks.onRequestDisposition) {

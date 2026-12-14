@@ -154,11 +154,13 @@ export class AgyAcpRuntime {
   private unattendedInput?: () => void;
   private questionAuth?: RecoveryQuestionAuthority;
   private answerQuestion?: (answer: string | undefined, source?: AgyHumanConfirmation) => void;
+  private loadingSession = false;
   private callbacks: AcpEventCallbacks;
   constructor(private readonly options: AgyAcpRuntimeOptions) {
     this.manualTurnPending = !!options.beforeManualLoad;
     this.callbacks = {
       onRequestDisposition: (id, method, disposition) => {
+        if (method === 'session/load') this.loadingSession = disposition === 'sent';
         if (!['session/prompt', 'session/set_config_option'].includes(method)) return;
         if (disposition === 'sent') this.nativeRequests.add(id);
         else {
@@ -563,7 +565,8 @@ export class AgyAcpRuntime {
     if (this.options.autoApprove) args.push('--dangerously-skip-permissions');
     setStage('process');
     this.client = this.restore.run(() => new AcpClient(this.options.command, args, this.options.cwd, this.callbacks, true,
-      { env: this.options.env, delegationWorker: true, onStderr: () => {} }));
+      // AGY authenticates and refreshes its model catalog inside the cold load RPC.
+      { env: this.options.env, delegationWorker: true, sessionLoadTimeoutMs: 60_000, onStderr: () => {} }));
     setStage('initialize');
     const agent = (await this.client.initialize() as { agentInfo?: { version?: unknown } } | undefined)?.agentInfo;
     this.nativeVersion = typeof agent?.version === 'string' ? agent.version : undefined;
@@ -878,6 +881,10 @@ export class AgyAcpRuntime {
     }
   }
   async abort(reason?: 'cancelled' | 'timed_out'): Promise<boolean> {
+    if (this.loadingSession && this.starting && !this.closing) {
+      await this.close();
+      return true;
+    }
     // Only an explicit executor abort can arm worker continuity. Local deadlines
     // use cancelForeground directly. A prompt must already have reached native hooks.
     const prefix = reason !== 'timed_out' && !this.workerAbort && this.options.worker && this.workerInFlight && this.chat?.hasForegroundToolCoverage(this.latestRecords)
@@ -989,6 +996,9 @@ export class AgyAcpRuntime {
     if (!this.closing && this.workerAbort && this.workerInFlight) this.workerAbort.confirmed = true;
     this.closing = true; this.permissions.cancel(); this.answerQuestion?.(undefined);
     return this.closePromise ??= (async () => {
+      // Interrupt only an unanswered load. A new allocation or live settings RPC
+      // still needs its original settlement and process-group retirement checks.
+      if (this.loadingSession && this.starting) this.client?.destroy();
       await this.starting?.catch(() => {});
       await this.finishClose();
     })().catch(error => { this.closePromise = undefined; throw error; });

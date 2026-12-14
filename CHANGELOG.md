@@ -13,6 +13,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 - Corrected deployment, protocol, security, backend-switching, and release instructions; marked superseded plans and test reports as historical.
 
+## [1.6.335] - 2026-12-14
+
+### Fixed
+- Allow 60 seconds for the AGY ACP saved session load RPC, preserving the 10-second default for other transports and controls. Abort an unanswered load through managed process retirement and give same-thread retry guidance on load timeout.
+
 ## [1.6.334] - 2026-12-14
 
 ### Fixed

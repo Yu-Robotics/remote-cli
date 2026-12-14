@@ -4,6 +4,20 @@ import { describe, expect, it } from 'vitest';
 import { AgyAcpStartupError, describeAgyAcpFailure } from '../../src/executor/agy/AgyAcpDiagnostics';
 
 describe('AGY ACP startup diagnostics', () => {
+  it('gives safe same-thread retry guidance when a saved session load times out', () => {
+    const failure = new AgyAcpStartupError('session-load', new Error('ACP session/load timed out after 60000ms'));
+    const wrapped = new AgyAcpStartupError('startup', failure, new Error('Synthetic cleanup timeout'));
+    expect(wrapped.message).toContain('stage=session-load, reason=timeout');
+    expect(wrapped.message).toContain('same thread');
+    expect(wrapped.message).toContain('60 seconds');
+    const remote = new AgyAcpStartupError('session-load', new Error('Synthetic remote timeout'));
+    expect(remote.message).toContain('same thread');
+    expect(remote.message).not.toContain('60 seconds');
+    expect(remote.message).not.toContain('Synthetic');
+    expect(wrapped.message).toContain('stage=cleanup, reason=timeout');
+    expect(wrapped.message).not.toContain('Verify AGY');
+  });
+
   it.each(['active', 'unknown', 'changed'] as const)('gives precise %s overlay guidance without blaming native helpers', category => {
     const error = new AgyHookOwnershipError(category);
     const wrapped = new AgyAcpStartupError('hooks', error);

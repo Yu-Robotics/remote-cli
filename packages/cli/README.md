@@ -14,6 +14,11 @@ From CLI 1.6.204, Claude Code model aliases show the alias name followed by the 
 
 From CLI 1.6.314, Linux service commands accept systemd output that omits empty stop-command lists, avoiding false shutdown-policy errors on generated units. Custom stop commands and incompatible signal or timeout settings still block the operation. Update the CLI to receive this fix; a Router-only update does not activate it.
 
+From CLI 1.6.335, AGY can take up to 60 seconds to load a saved conversation.
+Use `/abort` to interrupt a pending load. If loading times out, retry in the
+same thread. The CLI does not automatically replay the message. New session
+creation and individual settings requests retain their 10-second limits.
+
 From CLI 1.6.334, cancelling a reused Git worker after checkout preparation
 and before executor startup no longer blocks later delegations when the CLI
 can verify the previous worker exited and the checkout still matches its input.
