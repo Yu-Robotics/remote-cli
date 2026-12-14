@@ -13,6 +13,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 - Corrected deployment, protocol, security, backend-switching, and release instructions; marked superseded plans and test reports as historical.
 
+## [1.6.336] - 2026-12-14
+
+### Fixed
+- Reclaim allowlisted tool cache files in bounded idle passes for reset AGY workers on verified local Linux volumes, including previously completed deletions. Legacy workers missing exit receipts require matching directory identities across a same-host reboot. Cache cleanup grants no native history or workspace deletion authority.
+
 ## [1.6.335] - 2026-12-14
 
 ### Fixed

@@ -30,6 +30,7 @@ describe('CLI test scheduling', () => {
     'tests/MessageHandler.schedule.test.ts',
     'tests/ScheduleRecovery.test.ts',
     'tests/delegation/ManagedNativeSessionDeletion.test.ts',
+    'tests/delegation/AgyWorkerCache.test.ts',
     'tests/delegation/ManagedHistoryBackends.test.ts',
   ])('isolates native lock release and reacquisition in %s', file => {
     expect(config.test?.poolMatchGlobs?.some(([glob, pool]) =>

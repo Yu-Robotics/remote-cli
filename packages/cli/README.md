@@ -14,6 +14,15 @@ From CLI 1.6.204, Claude Code model aliases show the alias name followed by the 
 
 From CLI 1.6.314, Linux service commands accept systemd output that omits empty stop-command lists, avoiding false shutdown-policy errors on generated units. Custom stop commands and incompatible signal or timeout settings still block the operation. Update the CLI to receive this fix; a Router-only update does not activate it.
 
+From CLI 1.6.336, background maintenance on supported local Linux volumes
+reclaims uv, Go, npm and node-gyp caches from retired AGY workers covered by
+a previous parent `/clear` or `/new`. Upgrades include existing workers, even
+when native session deletion has already finished. No cleanup command is needed.
+For older workers without exit receipts, the CLI records directory identities
+and checks them again after the next system reboot on the same machine.
+Active workers and uncertain ownership are skipped. Cache cleanup leaves main
+chats, native history, credentials, schedules and workspaces alone.
+
 From CLI 1.6.335, AGY can take up to 60 seconds to load a saved conversation.
 Use `/abort` to interrupt a pending load. If loading times out, retry in the
 same thread. The CLI does not automatically replay the message. New session

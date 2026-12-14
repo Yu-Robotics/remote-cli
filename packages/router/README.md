@@ -76,6 +76,15 @@ Choices use opaque stored tokens rather than command text or stale ordinals. Cal
 
 ## Scheduled tasks
 
+From CLI 1.6.336, background maintenance on supported local Linux volumes
+reclaims uv, Go, npm and node-gyp caches from retired AGY workers covered by
+a previous parent `/clear` or `/new`. Upgrades include existing workers, even
+when native session deletion has already finished. No cleanup command is needed.
+For older workers without exit receipts, the CLI records directory identities
+and checks them again after the next system reboot on the same machine.
+Active workers and uncertain ownership are skipped. Cache cleanup leaves main
+chats, native history, credentials, schedules and workspaces alone.
+
 From CLI 1.6.335, AGY can take up to 60 seconds to load a saved conversation.
 Use `/abort` to interrupt a pending load. If loading times out, retry in the
 same thread. The CLI does not automatically replay the message. New session

@@ -34,6 +34,8 @@ export interface DelegatedWorkerLane {
   cleanupPending?: boolean;
   /** Permanent deletion is authorized only by a durable parent clear/new fence. */
   nativeDeleteRequested?: boolean;
+  /** Cache-only observation for old AGY workers. Never an exit or history receipt. */
+  agyCacheObservation?: { boot: string; checksum: string };
   nativeDeletion?: NativeDeletionResult;
   nativeSession?: NativeSessionDeletionTarget;
   /** Earlier native identities remain owned after fallback or a worker-only reset. */
@@ -438,6 +440,18 @@ export class DelegatedWorkerSessionStore {
     return ![...this.lanes.values()].some(lane => lane.id !== id && lane.backend === target.backend
       && (lane.nativeSession?.sessionId === target.sessionId || lane.initializedPrompt?.sessionId === target.sessionId
         || lane.nativeSessionHistory?.some(previous => previous.sessionId === target.sessionId)));
+  }
+
+  async observeAgyCache(id: string, generation: number, observation: NonNullable<DelegatedWorkerLane['agyCacheObservation']>): Promise<void> {
+    await this.initialize();
+    await this.mutate(async () => {
+      const lane = this.lanes.get(id);
+      if (lane?.backend !== 'agy' || lane.state !== 'dirty' || !lane.nativeDeleteRequested
+        || lane.nativeDeletion?.state !== 'waiting-exit' || (lane.contextGeneration ?? 0) !== generation) return;
+      const next = { ...lane, agyCacheObservation: observation };
+      if (Buffer.byteLength(JSON.stringify(next)) > 60 * 1024) throw new Error('AGY worker metadata limit reached');
+      await this.writeAndRemember(next);
+    });
   }
 
   async recordNativeDeletion(id: string, generation: number, result: NativeDeletionResult): Promise<void> {

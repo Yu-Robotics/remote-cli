@@ -1,3 +1,4 @@
+import { reclaimAgyWorkerCache } from './AgyWorkerCache';
 import { hasExactWorkerExit, permitsFailedWorkspaceDisposal, permitsWorkspaceReclamation } from './WorkspaceExitProof';
 import { NATIVE_IDENTITY_HOLD_REASON } from './NativeSessionDeletion';
 import { CAPTURE_FAILURE_REASONS } from './WorkspaceDisposal';
@@ -294,6 +295,8 @@ export class DelegationManager {
   private readonly maintenanceLanes = new Set<string>();
   private cleanupCursor = 0;
   private nativeCleanupCursor = 0;
+  private cacheCursor = 0;
+  private readonly cacheChecked = new Map<string, number>();
   private readonly maintenanceLogs = new Map<string, { held: number; at: number }>();
   private readonly disposalReservations = new Set<string>();
   private workspaceMaintenanceTimer?: ReturnType<typeof setTimeout>;
@@ -424,7 +427,7 @@ export class DelegationManager {
     this.workspaceMaintenanceTimer.unref();
   }
 
-  private logMaintenance(reason: 'workspace-check-held' | 'authorized-cleanup-held' | 'storage-or-ownership-unavailable', reclaimed: number, held: number): void {
+  private logMaintenance(reason: 'agy-cache' | 'workspace-check-held' | 'authorized-cleanup-held' | 'storage-or-ownership-unavailable', reclaimed: number, held: number): void {
     if (!reclaimed && !held) return;
     const previous = this.maintenanceLogs.get(reason);
     if (!reclaimed && previous?.held === held && Date.now() - previous.at < 3_600_000) return;
@@ -438,7 +441,7 @@ export class DelegationManager {
     const operation = (async () => {
       await this.ensureOwnership();
       await this.laneStore.initialize();
-      await this.retireRequestedNativeSessions();
+      const requests = await this.retireRequestedNativeSessions();
       const candidates = await this.laneStore.cleanupCandidates();
       const selected = candidates.slice(this.cleanupCursor, this.cleanupCursor + 10);
       this.cleanupCursor = this.cleanupCursor + 10 >= candidates.length ? 0 : this.cleanupCursor + 10;
@@ -446,11 +449,50 @@ export class DelegationManager {
         && !this.maintenanceLanes.has(lane.id));
       const result = await this.removeWorkerLanes(safe, true, true);
       if (!this.stopping) await this.reconcileNativeSessionDeletions(10);
+      if (!this.stopping && process.platform === 'linux') {
+        await this.reconcileAgyCaches(requests).catch(() => this.logMaintenance('agy-cache', 0, 1));
+      }
       this.logMaintenance('authorized-cleanup-held', result.removed, result.failed);
       return result;
     })();
     this.maintenance = operation;
     try { return await operation; } finally { this.maintenance = undefined; }
+  }
+
+  /** Include completed deletion receipts on upgrade. Never hold admission during filesystem walks. */
+  private async reconcileAgyCaches(requests: NativeDeletionRequest[]): Promise<void> {
+    const lanes = (await this.laneStore.nativeDeletionCandidates(true)).filter(lane => lane.backend === 'agy');
+    const deadline = performance.now() + 5_000;
+    let files = 0, held = 0, checked = 0;
+    for (let i = 0; i < lanes.length && checked < 10 && files < 4096 && !this.stopping && performance.now() < deadline; i++) {
+      this.cacheCursor %= lanes.length;
+      const { id, threadId } = lanes[this.cacheCursor++];
+      if ((this.cacheChecked.get(id) ?? 0) > Date.now()) continue;
+      const idle = () => !this.stopping && !this.nativeMaintenance && !this.hasActiveTasks(threadId)
+        && !this.hasWorkspaceLease(threadId) && ![...this.detachedThreads.values()].includes(threadId);
+      const lane = await this.withAdmission(async () => {
+        const current = await this.laneStore.getLane(id);
+        if (!current || !idle() || this.maintenanceLanes.has(id)) return;
+        this.maintenanceLanes.add(id);
+        return current;
+      });
+      if (!lane) continue;
+      checked++;
+      try {
+        await this.ensureOwnership();
+        const result = await reclaimAgyWorkerCache(lane, requests, {
+          dryRun: false, current: idle, deadline, limit: 4096 - files,
+        });
+        files += result.files;
+        if (result.observation && idle()) {
+          await this.laneStore.observeAgyCache(id, lane.contextGeneration ?? 0, result.observation);
+        }
+        if (result.held) held++;
+        if (!result.partial) this.cacheChecked.set(id, Date.now() + (result.held ? 300_000 : 3_600_000));
+      } catch { held++; }
+      finally { this.maintenanceLanes.delete(id); }
+    }
+    this.logMaintenance('agy-cache', files, held);
   }
 
   /** No thread, executor, native deletion or schedule is loaded by this maintenance path. */
