@@ -13,6 +13,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 - Corrected deployment, protocol, security, backend-switching, and release instructions; marked superseded plans and test reports as historical.
 
+## [1.6.342] - 2026-12-15
+
+### Changed
+- Run AGY `/compact` in the current ACP conversation on AGY 1.5.31 or later when the session advertises the command. Verify the matching native Stop, appended system checkpoint and ACP completion. Preserve the session on failure or cancellation.
+- Retry a rejected AGY text request once after verified compaction only when its first invocation reached the input limit without tools, steering or other work. Surface the actual compaction outcome in Feishu.
+
 ## [1.6.341] - 2026-12-15
 
 ### Fixed

@@ -62,6 +62,25 @@ function harness(timeoutMs = 20) {
     create: (id = 'job-a', prompt = 'Equal work', admit?: () => boolean) => bridge.create(input(id, prompt), event => events.push(event), admit) };
 }
 
+it('settles only the matching initial chat input rejection without authorizing scheduling', async () => {
+  const h = harness();
+  h.bridge.beginForeground();
+  h.record('USER_INPUT', 'Rejected prompt', 'USER_EXPLICIT');
+  h.begin();
+  expect(h.bridge.rejectForegroundInput(2)).toBe(false);
+  expect(h.bridge.rejectForegroundInput(1)).toBe(true);
+  expect(h.bridge.rejectForegroundInput(1)).toBe(false);
+  expect(h.bridge.endForeground()).toEqual({ success: false, output: '' });
+  expect(h.bridge.status).toMatchObject({ qualified: false, blocked: undefined });
+  h.bridge.beginForeground();
+  h.record('USER_INPUT', 'Retry', 'USER_EXPLICIT');
+  h.begin(); h.stop();
+  expect(h.bridge.endForeground()?.success).toBe(true);
+  await h.bridge.qualify();
+  h.bridge.beginForeground(); h.begin();
+  expect(h.bridge.rejectForegroundInput(h.records.length)).toBe(false);
+});
+
 it('joins one extra foreground Stop after an ordinary tool and resets at the RPC boundary', () => {
   const h = harness();
   expect(h.bridge.beginForegroundAddition()).toBe(false);

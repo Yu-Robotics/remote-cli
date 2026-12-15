@@ -256,6 +256,17 @@ export class AgySessionSchedules {
   get foregroundInvocationStart(): number | undefined {
     return this.foreground && this.executionForeground && !this.operation && !this.invocation?.outputs ? this.invocation?.start : undefined;
   }
+  /** A verified chat input rejection has no PostInvocation. It never settles a wake or a management operation. */
+  rejectForegroundInput(start: number): boolean {
+    if (!this.canAddForegroundInput || this.executionManagement || this.foregroundResult || !this.options.isCurrent()
+      || this.boundary !== start || this.foregroundInvocationStart !== start || this.invocation?.number !== 0) return false;
+    this.lastTerminal = start - 1;
+    this.invocation = undefined;
+    this.boundary = undefined;
+    this.executionForeground = false;
+    this.foregroundResult = { success: false, output: '' };
+    return true;
+  }
   suspendForeground(): boolean {
     if (this.failure || !this.foreground || !this.invocation || this.invocation.outputs || this.foregroundResult) return false;
     this.endOperationTurn();

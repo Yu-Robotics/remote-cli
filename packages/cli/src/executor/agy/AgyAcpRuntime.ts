@@ -4,6 +4,7 @@ import fs from 'fs/promises';
 import { isDeepStrictEqual } from 'node:util';
 import type { AgyHookLease } from '../../scheduling/agy/AgyHookOwnership';
 import { AgyChatHost, restoreAgyToolErrors } from './AgyChatHost';
+import { AgyCompaction, AgyInputRejection, isAgyContextOverflow, supportsAgyCompaction } from './AgyCompaction';
 import { agyHostScheduleHistory } from './AgySessionSelection';
 import { creationReceipt, nativeRestartNotice, nativeWake, receiptText, type TranscriptRecord } from '../../scheduling/agy/transcript';
 import { AgyCommandTasks, type AgyCommandCheckpoint } from './AgyCommandTasks';
@@ -176,6 +177,9 @@ export class AgyAcpRuntime {
   private controlRecords: TranscriptRecord[] = [];
   private readonly tracker = new ActivityTracker();
   private nativeVersion?: string;
+  private compactSessionId?: string;
+  private compaction?: AgyCompaction;
+  private inputRejection?: AgyInputRejection;
   private streamed = '';
   private question?: { args?: Record<string, unknown>; pendingCall?: string };
   private unattendedInput?: () => void;
@@ -186,6 +190,11 @@ export class AgyAcpRuntime {
   constructor(private readonly options: AgyAcpRuntimeOptions) {
     this.manualTurnPending = !!options.beforeManualLoad;
     this.callbacks = {
+      onAvailableCommands: (session, names) => {
+        if (this.allocatedSessionId && this.allocatedSessionId !== session) return;
+        this.compactSessionId = names.includes('compact') ? session : undefined;
+        if (!this.compactSessionId) this.compaction?.invalidate();
+      },
       onRequestDisposition: (id, method, disposition) => {
         if (method === 'session/load') this.loadingSession = disposition === 'sent';
         if (!['session/prompt', 'session/set_config_option'].includes(method)) return;
@@ -198,6 +207,8 @@ export class AgyAcpRuntime {
       // ACP may flush old autonomous chunks into the next prompt. Only use it
       // before any managed timer exists; afterwards use current native records.
       onTextChunk: block => {
+        if (this.compaction) { this.compaction.invalidate(); return; }
+        if (this.inputRejection?.consumeWarning(block.type === 'text' && typeof block.text === 'string' ? block.text : undefined)) return;
         this.activity?.();
         if (!this.retained && this.active && block.type === 'text' && typeof block.text === 'string') {
           const prompt = this.foregroundPrompt;
@@ -211,10 +222,14 @@ export class AgyAcpRuntime {
           } else this.emitText(block.text);
         }
       },
+      onThoughtChunk: () => this.invalidateCompaction(),
+      onPlan: () => this.invalidateCompaction(),
       onToolActivity: sessionId => {
+        this.invalidateCompaction();
         if (this.active && this.sessionId === sessionId) this.activity?.();
       },
       onToolCall: (call: AcpToolCallUpdate & { name?: string }) => {
+        this.invalidateCompaction();
         if (this.workerAbort) this.workerFault = true;
         this.chat?.observeDispatch(call);
         if (call.name === 'ask_question' && this.foregroundPrompt) {
@@ -225,11 +240,14 @@ export class AgyAcpRuntime {
           && isDeepStrictEqual(this.question.args, call.rawInput)) this.question.pendingCall = call.toolCallId;
       },
       onToolResult: (call: AcpToolCallUpdate & { name?: string }) => {
+        this.invalidateCompaction();
         this.chat?.observeDispatch(call);
         const question = this.question;
         if (question && question.pendingCall === call.toolCallId) question.pendingCall = undefined;
       },
       onPermissionRequest: async (title, choices) => {
+        this.invalidateCompaction();
+        if (this.compaction) return -1;
         this.disableAdditionRepair();
         if (this.workerAbort) { this.workerFault = true; return -1; }
         const turn = this.active;
@@ -245,6 +263,10 @@ export class AgyAcpRuntime {
         return index;
       },
     };
+  }
+  private invalidateCompaction(): void {
+    this.compaction?.invalidate();
+    this.inputRejection?.invalidate();
   }
   get sessionId(): string | undefined { return this.host?.sessionId ?? this.chat?.sessionId; }
   get hasJobs(): boolean { return this.retained; }
@@ -313,7 +335,7 @@ export class AgyAcpRuntime {
       && !this.settingsBusy;
   }
   get hostScheduleAvailable(): boolean {
-    return !this.foregroundPrompt?.addition && !this.manualTurnPending && this.hostScheduleSafe && !this.commands?.pending
+    return !this.compaction && !this.foregroundPrompt?.addition && !this.manualTurnPending && this.hostScheduleSafe && !this.commands?.pending
       && (this.active !== undefined || this.hostScheduleSettled && this.foregroundReusable);
   }
   get canScheduleAfterManualResume(): boolean {
@@ -463,6 +485,7 @@ export class AgyAcpRuntime {
             throw new Error('AGY command notification Stop is unconfirmed.');
           }
         } catch (error) {
+          this.invalidateCompaction();
           this.hostScheduleUnsafe = true;
           const reason = this.commands.liveDenial ? 'AGY idle command denial is unconfirmed.'
             : error instanceof Error ? error.message : 'AGY command evidence is unconfirmed.';
@@ -742,6 +765,52 @@ export class AgyAcpRuntime {
     });
   }
 
+  async compact(inactivityTimeout: number, assertCurrent: () => void): Promise<ExecuteResult> {
+    if (!this.ordinaryIdle || !this.chat || !this.relay || this.options.worker || this.manualTurnPending
+      || this.commands?.pending || this.cleanupMutationPending || !this.prompted || !this.latestRecords.length) {
+      return { success: false, error: 'AGY needs an idle live conversation with confirmed history and no pending commands to compact.' };
+    }
+    if (!supportsAgyCompaction(this.nativeVersion) || this.compactSessionId !== this.chat.sessionId) {
+      return { success: false, error: 'Native /compact requires AGY 1.5.31 or later and an ACP session advertising compact. The session was not reset.' };
+    }
+    try { assertCurrent(); }
+    catch { return { success: false, error: 'The original AGY session could not be verified. No compaction was requested.' }; }
+    const relay = this.relay;
+    const receipt = this.compaction = new AgyCompaction(this.latestRecords.slice());
+    this.active = {};
+    let confirmed = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      if (inactivityTimeout > 0) timer = setTimeout(() => this.cancelForeground(), inactivityTimeout);
+      const completed = await this.chat.compact(receipt, assertCurrent, async () => {
+        if (timer) clearTimeout(timer);
+        const terminal = this.latestRecords;
+        return await relay.confirmsTerminal(terminal) && terminal === this.latestRecords;
+      });
+      if (completed && receipt.confirmed
+        && !this.blocked && !this.relayFault && !this.closing && !this.processExited && !this.commands?.pending) {
+        assertCurrent();
+        confirmed = true;
+        return { success: true, output: 'AGY compacted the context in the current conversation.' };
+      }
+    } catch {
+      // Native diagnostics can contain private history or provider details.
+    } finally {
+      if (timer) clearTimeout(timer);
+      this.compaction = undefined;
+      this.active = undefined;
+      this.commands?.endForeground();
+      if (!confirmed) {
+        this.hostScheduleUnsafe = true;
+        this.chat.restrictAutomation('AGY native compaction was not confirmed.');
+      }
+    }
+    return { success: false, error: this.hasOutstandingRequest
+      ? 'AGY compaction is still unconfirmed. Wait for the native reply or use /abort. The session was not reset.'
+      : this.chat.cancellationRequested ? 'AGY compaction was cancelled. The session was not reset.'
+        : 'AGY did not confirm native compaction. The session was not reset.' };
+  }
+
   async execute(prompt: string, options: ExecuteOptions, confirmHuman?: () => void,
     questionAuth?: RecoveryQuestionAuthority): Promise<ExecuteResult> {
     const images = (options.attachments ?? []).filter(item => item.type === 'image').map(normalizeIncomingImage);
@@ -776,8 +845,13 @@ export class AgyAcpRuntime {
     try {
       if (options.timeout && options.timeout > 0) timer = setTimeout(() => this.cancelForeground(), options.timeout);
       this.options.beforePrompt?.();
-      const blocks = [{ type: 'text', text: options.resolvePrompt?.(this.sessionId ?? null) ?? prompt },
-        ...images];
+      const text = options.resolvePrompt?.(this.sessionId ?? null) ?? prompt;
+      const blocks = [{ type: 'text', text }, ...images];
+      if (ordinaryMain && options.agyHumanMessage && this.chat && this.latestRecords.length && !this.manualTurnPending && !confirmHuman && !questionAuth
+        && !options.beforeHostScheduleDispatch && !options.onUnattendedInputRequired && !this.commands?.pending
+        && !this.observationRestricted && !this.retained && !images.length) {
+        this.inputRejection = new AgyInputRejection(this.latestRecords.slice(), text);
+      }
       if (confirmHuman) this.restore!.run(confirmHuman);
       this.prompted = true;
       const dispatch = (input: AcpContentBlock[]) => {
@@ -801,7 +875,7 @@ export class AgyAcpRuntime {
         return this.promptWithQuestions(input, steerable);
       };
       this.ordinaryMain = ordinaryMain;
-      const work = this.chat ? this.chat.prompt(blocks, dispatch) : this.host!.prompt(blocks, dispatch);
+      const work = this.chat ? this.chat.prompt(blocks, dispatch, this.inputRejection) : this.host!.prompt(blocks, dispatch);
       const result = await work;
       if (this.options.worker && this.commands?.observedBackgroundCommand) {
         // The current turn can consume its own command exit. Its history still
@@ -859,7 +933,12 @@ export class AgyAcpRuntime {
       }
       const fallbackOutput = this.retained ? undefined : this.streamed || undefined;
       const output = this.foregroundPrompt?.addition && this.streamed ? this.streamed : result.output || fallbackOutput;
+      const overflow = nativeError && isAgyContextOverflow(nativeError);
+      const retryable = overflow && result.stopReason === 'end_turn' && this.inputRejection?.confirmed(nativeError)
+        && !this.foregroundPrompt?.addition && !this.permissionDeclined && !this.chat?.liveManagement && !this.commands?.pending
+        && !this.observationRestricted && !this.hasOutstandingRequest;
       return { success: result.success, output, sessionAbbr: this.sessionId?.slice(0, 8),
+        ...(overflow && { agyContextOverflow: retryable ? 'retryable' as const : 'manual' as const }),
         ...(nativeFailureError && { confirmedHostScheduleFailure: true as const }),
         ...(!result.success && { error: nativeError || result.output || 'AGY native turn failed.' }) };
     } catch (error) {
@@ -873,6 +952,7 @@ export class AgyAcpRuntime {
       this.tracker.reset(); this.tracker.setCallback(undefined); this.activity = undefined; this.active = undefined; this.tools.clear();
       this.humanQueryAdmission = undefined;
       this.foregroundPrompt = undefined;
+      this.inputRejection = undefined;
       this.ordinaryMain = false;
       this.commands?.endForeground();
     }
@@ -1034,6 +1114,7 @@ export class AgyAcpRuntime {
     }
   }
   private cancelForeground(): boolean {
+    this.compaction?.invalidate();
     this.humanQueryAdmission = undefined;
     if (this.foregroundPrompt) this.foregroundPrompt.token = undefined;
     if (this.answerQuestion) {

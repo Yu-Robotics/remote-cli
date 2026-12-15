@@ -110,7 +110,7 @@ vi.mock('../../src/executor/acp/AcpClient', async importOriginal => ({
       this.exited = new Promise(resolve => { this.onExit = resolve; });
     }
 
-    async initialize() { return { agentInfo: { name: 'Antigravity ACP Server', version: '1.5.10' } }; }
+    async initialize() { return { agentInfo: { name: 'Antigravity ACP Server', version: '1.5.31' } }; }
     state() {
       return {
         sessionId: this.session,
@@ -175,6 +175,15 @@ vi.mock('../../src/executor/acp/AcpClient', async importOriginal => ({
       this.callbacks.onRequestDisposition?.(reqId, 'session/prompt', 'sent');
       const text = blocks[0].text;
       this.prompts.push(text);
+      if (text === '/compact') {
+        this.rows.push({ step_index: this.cursor++, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE',
+          content: '<USER_REQUEST>\n/compact\n</USER_REQUEST>' });
+        this.hook('PreInvocation', { initialNumSteps: this.cursor });
+        this.rows.push({ step_index: this.cursor++, source: 'SYSTEM', type: 'CHECKPOINT', status: 'DONE', content: 'Synthetic summary' });
+        this.hook('Stop', { terminationReason: 'TERMINAL_CUSTOM_HOOK', error: '', fullyIdle: true, continuationActive: false });
+        this.callbacks.onRequestDisposition?.(reqId, 'session/prompt', 'response');
+        return { stopReason: 'end_turn' };
+      }
       this.hook('SessionStart');
       this.hook('PreInvocation', { initialNumSteps: this.cursor });
       if (state.promptBehavior === 'hold') {
@@ -1025,8 +1034,11 @@ describe('AGY R1 recovery and resilience regressions', () => {
       expect(state.clients).toHaveLength(1);
       expect(state.clients[0].prompts).toEqual(['Run failing tool', 'Continue after tool error']);
 
+      state.clients[0].callbacks.onAvailableCommands(state.sessionId, ['compact']);
       const compacted = await exec.compactWhenFull();
       expect(compacted.success).toBe(true);
+      expect(state.clients[0].prompts.at(-1)).toBe('/compact');
+      expect(exec.getSessionId()).toBe(state.sessionId);
     });
   });
 

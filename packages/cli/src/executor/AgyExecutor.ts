@@ -16,7 +16,6 @@ import { DirectoryGuard } from '../security/DirectoryGuard';
 import type { AgyHumanConfirmation, IExecutor, ExecuteOptions, ExecuteResult, ExecutorModelInfo, ExecutorEffortInfo } from './IExecutor';
 import { FEISHU_MESSAGE_CLOCK_SKEW_MS, FEISHU_MESSAGE_MAX_AGE_MS, type ApprovalAction } from '../types';
 import { configuredExecutionMetadata } from './ExecutionMetadata';
-import { COMPACT_HANDOFF_PROMPT, seedPromptWithHandoff } from './compactHandoff';
 import { stripAnsi } from '../utils/stripAnsi';
 import { delegationSessionServers, delegationEnvironment, sameConnection, type DelegationConnection } from '../delegation/contract';
 import { isValidModelSlug, parseAgyModels } from './agy/AgyModels';
@@ -145,7 +144,6 @@ export class AgyExecutor implements IExecutor {
   private isProcessing = false;
   private transitioning = false;
   private shutdownUncertain = false;
-  private pendingContextSeed: string | null = null;
   private delegationConnection?: DelegationConnection;
   private pendingDelegationConnection?: { connection?: DelegationConnection };
   private nativeObserver?: (target: AgyDeletionTarget) => Promise<void>;
@@ -1005,7 +1003,7 @@ export class AgyExecutor implements IExecutor {
   canPreviewSettings(): boolean {
     return !this.settingsBlocked && !this.isDestroyed && !this.isBusy() && !this.acp && !this.conversationId
       && !this.workerProof && !this.legacy && !this.allocationUnconfirmed && !this.scheduleOwner
-      && !this.pendingContextSeed && !this.acpLeaseUnconfirmed && hasNoSettingsSelection(this.sessionFilePath);
+      && !this.acpLeaseUnconfirmed && hasNoSettingsSelection(this.sessionFilePath);
   }
 
   isProcessRunning(): boolean { return !!this.acp?.running; }
@@ -1038,7 +1036,7 @@ export class AgyExecutor implements IExecutor {
     // Copy options before awaiting startup so the confirmation cannot be redirected.
     const turn = { ...options, inactivityTimeout: options.inactivityTimeout ?? this.inactivityTimeoutMs };
     if (!message.trim() || turn.hostScheduleSessionId !== undefined || turn.resolvePrompt || turn.attachments?.length
-      || this.pendingContextSeed || this.isBusy() || !this.conversationId || this.resumeCurrent) {
+      || this.isBusy() || !this.conversationId || this.resumeCurrent) {
       throw new Error('AGY recovery requires one fresh human text message on the original idle chat.');
     }
     const id = this.conversationId;
@@ -1117,7 +1115,7 @@ export class AgyExecutor implements IExecutor {
   async execute(prompt: string, options: ExecuteOptions = {}): Promise<ExecuteResult> {
     if (this.settingsBlocked) throw new Error('Native settings are unconfirmed. Execution is blocked; use explicit context recovery.');
     if (this.isBusy() || this.isDestroyed) throw new Error('AGY executor is busy or destroyed.');
-    // Reject malformed image input before starting AGY or consuming a pending handoff.
+    // Reject malformed image input before starting AGY.
     for (const attachment of options.attachments ?? []) {
       if (attachment?.type === 'image') normalizeIncomingImage(attachment);
     }
@@ -1147,11 +1145,6 @@ export class AgyExecutor implements IExecutor {
           if (this.conversationId && !this.delegationWorker) this.awaitingManualRecovery = true;
         }
         throw error;
-      }
-      if (this.pendingContextSeed) {
-        const seed = this.pendingContextSeed; this.pendingContextSeed = null;
-        const resolve = options.resolvePrompt;
-        options = { ...options, resolvePrompt: id => seedPromptWithHandoff(seed, resolve?.(id) ?? prompt) };
       }
       if (pinned !== undefined) {
         const resolve = options.resolvePrompt;
@@ -1224,7 +1217,7 @@ export class AgyExecutor implements IExecutor {
       this.hostGeneration = undefined;
       this.ownedPointer = undefined;
       this.unpromptedReconnect = undefined;
-      this.pendingContextSeed = null; this.workerProof = undefined;
+      this.workerProof = undefined;
       fs.rmSync(this.sessionFilePath + '.worker-policy', { force: true });
     } finally { this.transitioning = false; }
   }
@@ -1501,36 +1494,28 @@ export class AgyExecutor implements IExecutor {
     };
   }
 
-  async compactWhenFull(onStream?: (chunk: string) => void): Promise<ExecuteResult> {
+  async compactWhenFull(_onStream?: (chunk: string) => void): Promise<ExecuteResult> {
     this.assertNoRetainedSchedules();
-    if (this.acpLeaseUnconfirmed && !this.acp) {
+    if (this.delegationWorker || this.legacy || this.settingsBlocked || this.isDestroyed || this.isBusy()
+      || this.retiringSelection || this.allocationUnconfirmed) {
+      throw new Error('AGY compaction requires an idle, confirmed main conversation.');
+    }
+    const runtime = this.acp, id = this.conversationId;
+    if (!id) return { success: false, error: 'No active AGY conversation to compact.' };
+    if (!runtime || runtime.exitedBetweenTurns) {
       throw new Error('Send a normal message in this AGY thread to resume the saved conversation before running /compact.');
     }
-    if (!this.acp && !this.conversationId) {
-      return { success: true, output: 'No active conversation to compact.' };
-    }
-
-    onStream?.('Summarizing the conversation before resetting...\n');
-    let summary: string | null = null;
-    try {
-      const r = await this.execute(COMPACT_HANDOFF_PROMPT, onStream ? { onStream } : {});
-      if (r.success && r.output?.trim()) summary = r.output.trim();
-    } catch (error) {
-      console.warn('[AgyExecutor] Handoff summary failed, falling back to plain reset:', error);
-    }
-
-    await this.resetContext();
-    if (summary) {
-      this.pendingContextSeed = summary;
-      return {
-        success: true,
-        output: '✅ Context compacted: the conversation was summarized and carried over to a fresh session.',
-      };
-    }
-    return {
-      success: true,
-      output: '⚠️ Handoff summary failed — the conversation was reset without carryover. Context starts fresh.',
+    const assertCurrent = () => {
+      if (runtime !== this.acp || this.conversationId !== id || runtime.sessionId !== id || !runtime.running
+        || runtime.exitedBetweenTurns || this.isDestroyed || this.shutdownUncertain || this.settingsBlocked) {
+        throw new Error('The selected AGY conversation changed during compaction.');
+      }
+      this.assertNoRetainedSchedules();
+      this.verifyLiveMainSelection(id);
     };
+    this.transitioning = true;
+    try { return await runtime.compact(this.inactivityTimeoutMs, assertCurrent); }
+    finally { this.transitioning = false; }
   }
 
   canRetireAgySelection(threadId: string): boolean {

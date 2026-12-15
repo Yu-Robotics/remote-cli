@@ -3,6 +3,7 @@ import { isDeepStrictEqual } from 'util';
 import { AcpResponseError, type AcpTransport } from '../acp/AcpClient';
 import type { AcpContentBlock } from '../acp/AcpTypes';
 import type { AgyCommandTasks } from './AgyCommandTasks';
+import type { AgyCompaction, AgyInputRejection } from './AgyCompaction';
 import { AgySessionSchedules, type HookPayload } from '../../scheduling/agy/AgySessionSchedules';
 import { creationReceipt, nativeWake, receiptText, type TranscriptRecord } from '../../scheduling/agy/transcript';
 import { agyControlRejection, managementDenialMessage, nativeScheduleDenial, supportedManagementRequest,
@@ -107,11 +108,13 @@ export class AgyChatHost {
   private humanHistory?: { count: number; digest: string };
   private settledHumanTurn = false;
   private nativePending = false;
+  private compaction?: AgyCompaction;
+  private inputRejection?: AgyInputRejection;
   get humanContinuation(): boolean { return this.settledHumanTurn && !this.blocked && !this.active && !this.nativePending; }
   get requestPending(): boolean { return this.nativePending; }
   get ordinaryRequestPending(): boolean { return this.nativePending && this.nativeForeground; }
   get canAddForegroundInput(): boolean {
-    return this.mainHost && this.active && !this.cancelled && this.ordinaryRequestPending && this.monitor.canAddForegroundInput;
+    return this.mainHost && this.active && !this.compaction && !this.cancelled && this.ordinaryRequestPending && this.monitor.canAddForegroundInput;
   }
   beginForegroundAddition(): boolean {
     return this.canAddForegroundInput && this.monitor.beginForegroundAddition(this.records);
@@ -173,6 +176,11 @@ export class AgyChatHost {
         this.fence('AGY foreground history changed after its confirmed terminal.');
       }
     }
+    if (this.compaction) {
+      if (this.failure || this.cancelled) this.compaction.invalidate();
+      return this.compaction.accept(event, payload, fullHistory);
+    }
+    this.inputRejection?.observe(event, payload, fullHistory);
     this.idleStop = this.active && event === 'Stop' && payload.fullyIdle === true && payload.continuationActive === false;
     if (this.nativeForeground) {
       const nativeError = typeof payload.error === 'string' && payload.error.trim() ? payload.error : undefined;
@@ -210,7 +218,10 @@ export class AgyChatHost {
     }
     if (records.some(nativeWake)) this.restrictReuse('Unexpected native reminders were observed; this conversation is not reusable.');
     if (records.some(row => creationReceipt(row, this.sessionId, row.step_index))) this.restrictReuse('AGY background-task creation was observed; explicit clear is required before reuse.');
-    let decision = this.monitor.accept(event, payload, records);
+    const rejected = this.mainHost && this.active && !this.cancelled && !this.blocked && event === 'Stop'
+      && typeof payload.error === 'string' && this.inputRejection?.confirmed(payload.error)
+      && this.invocationStart !== undefined && this.monitor.rejectForegroundInput(this.invocationStart);
+    let decision = rejected ? {} : this.monitor.accept(event, payload, records);
     if (this.nativeForeground && this.active && !this.failure) {
       if (this.monitor.status.blocked) this.restrictAutomation(this.monitor.status.blocked);
       // Scheduling's transcript reconstruction is observational on a human turn.
@@ -435,7 +446,44 @@ export class AgyChatHost {
     const suspended = this.monitor.suspendForeground();
     return suspended || this.nativeForeground && this.active && !this.blocked;
   }
-  async prompt(blocks: AcpContentBlock[], promptNative = (input: AcpContentBlock[]) => this.client.prompt(this.sessionId, input)): Promise<{ success: boolean; settled: boolean; output: string; stopReason: string; nativeFailureError?: string; additionReplies?: string[] }> {
+  /** Share cancellation and late-reply ownership with ordinary prompts. A local timeout never settles the RPC. */
+  private waitForNative(send: () => Promise<{ stopReason: string }>): Promise<{ stopReason: string }> {
+    const ordinary = !this.compaction;
+    this.nativePending = true;
+    const native = send().then(terminal => {
+      this.nativePending = false;
+      if (ordinary) this.settledHumanTurn = true;
+      return terminal;
+    }, error => {
+      if (error instanceof AcpResponseError) {
+        this.nativePending = false;
+        if (ordinary) this.settledHumanTurn = true;
+      }
+      throw error;
+    });
+    // The race keeps both handlers attached even if local cancellation wins.
+    return Promise.race([native, new Promise<never>((_, reject) => { this.rejectWait = reject; })]);
+  }
+  private endWait(): void {
+    this.active = false; this.rejectWait = undefined;
+    if (this.timer) clearTimeout(this.timer);
+    this.timer = undefined;
+  }
+  /** Compaction has its own terminal. It cannot complete a monitored chat or scheduling invocation. */
+  async compact(receipt: AgyCompaction, assertCurrent: () => void, confirmTranscript: () => Promise<boolean>): Promise<boolean> {
+    if (!this.mainHost || this.active || this.nativePending || this.blocked) throw new Error('AGY chat is unavailable for compaction.');
+    this.active = true; this.cancelled = false; this.compaction = receipt;
+    try {
+      const terminal = await this.waitForNative(() => this.client.prompt(this.sessionId, [{ type: 'text', text: '/compact' }], assertCurrent));
+      // Keep the hook gate closed to tools during the asynchronous transcript read.
+      return terminal.stopReason === 'end_turn' && !this.cancelled && !this.blocked && receipt.confirmed && await confirmTranscript();
+    } finally {
+      this.compaction = undefined;
+      this.endWait();
+    }
+  }
+  async prompt(blocks: AcpContentBlock[], promptNative = (input: AcpContentBlock[]) => this.client.prompt(this.sessionId, input),
+    inputRejection?: AgyInputRejection): Promise<{ success: boolean; settled: boolean; output: string; stopReason: string; nativeFailureError?: string; additionReplies?: string[] }> {
     if (this.active || this.nativePending || this.blocked) throw new Error(this.blocked ?? 'AGY chat is busy or has unsettled native work.');
     // ACP owns turn completion for both main chats and workers. Observational
     // tool receipts may limit durable checkpoints, but never gate a new prompt.
@@ -452,25 +500,12 @@ export class AgyChatHost {
     this.turnStart = undefined; this.observedTools.clear(); this.postedTools.clear(); this.requiredTerminal = undefined;
     this.turnRejections.length = 0; this.dispatches.length = 0; this.invocationStart = undefined;
     this.monitor.beginForeground(); this.active = true; this.cancelled = false;
+    this.inputRejection = inputRejection;
     try {
-      this.nativePending = true;
-      const native = promptNative(blocks).then(terminal => {
-        this.nativePending = false;
-        this.settledHumanTurn = true;
-        return terminal;
-      }, error => {
-        if (error instanceof AcpResponseError) {
-          this.nativePending = false;
-          this.settledHumanTurn = true;
-        }
-        throw error;
-      });
-      // Prevent unhandled rejection if a late native RPC error arrives after local cancel timeout.
-      void native.catch(() => {});
-      const terminal = await Promise.race([native, new Promise<never>((_, reject) => { this.rejectWait = reject; })]);
+      const terminal = await this.waitForNative(() => promptNative(blocks));
       const additionReplies = this.idleStop && !this.liveManagement ? this.monitor.confirmedAddition : undefined;
       const result = this.monitor.endForeground();
-      if (!result || !this.reusable || this.ordinaryCalls.size
+      if (!result || !this.reusable || this.ordinaryCalls.size || this.inputRejection?.contradicted
         || this.turnRejections.some(rejection => this.dispatches.some(update => agyDispatchConflicts(rejection, update)))) this.restrictAutomation(foregroundFailure);
       if (this.blocked) throw new Error(this.blocked);
       if (terminal.stopReason === 'cancelled' || this.cancelled) {
@@ -485,8 +520,8 @@ export class AgyChatHost {
     } catch (error) {
       this.restrictAutomation('AGY native request failed; no durable checkpoint was recorded.'); throw error;
     } finally {
-      this.monitor.endForeground(); this.active = false; this.rejectWait = undefined; this.ordinaryCalls.clear();
-      if (this.timer) clearTimeout(this.timer); this.timer = undefined;
+      this.inputRejection = undefined;
+      this.monitor.endForeground(); this.endWait(); this.ordinaryCalls.clear();
     }
   }
   /** A failed transport cannot establish settlement of either prompt. Bound
@@ -498,6 +533,7 @@ export class AgyChatHost {
   cancelForeground(): boolean {
     if (!this.active || this.cancelled) return false;
     this.cancelled = true;
+    if (this.compaction && !this.nativePending) return true;
     this.timer ??= setTimeout(() => this.rejectWait?.(new AgyCancelTimeoutError()), 5000);
     this.client.sendCancel(this.sessionId);
     return true;

@@ -1,22 +1,4 @@
-/**
- * Shared "summarize-then-reset" compact for backends whose CLIs do not
- * expose compaction over their programmatic protocol.
- *
- * Verified live (agy 1.1.9 stream-json, codex-cli 0.153.4 exec): a '/compact'
- * message is NOT intercepted — it reaches the model as plain text (the model
- * may even role-play a fake compaction). Both CLIs only compact inside their
- * interactive TUI, plus internal auto-compaction when the window fills.
- *
- * So compactWhenFull() on these backends works as:
- *   1. Ask the current conversation for a dense handoff summary
- *      (COMPACT_HANDOFF_PROMPT).
- *   2. Reset the conversation (drop the stored conversation/thread id).
- *   3. Carry the summary into the next command by wrapping the user's prompt
- *      (seedPromptWithHandoff). If the summary turn itself fails (e.g. the
- *      context is already too full), fall back to a plain reset and say so.
- */
-
-/** Prompt sent as the final turn before resetting, asking for a handoff summary. */
+/** DSH requests a handoff summary before resetting. AGY and Codex compact in place. */
 export const COMPACT_HANDOFF_PROMPT = [
   'CONTEXT HANDOFF REQUEST — this conversation is about to be reset to free up the context window.',
   'Produce a dense handoff summary so work can continue seamlessly in a fresh session. Include:',

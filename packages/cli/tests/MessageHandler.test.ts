@@ -10,6 +10,7 @@ import { tmpdir } from 'os';
 import path from 'path';
 import { MessageHandler } from '../src/client/MessageHandler';
 import type { ExecuteOptions } from '../src/executor/IExecutor';
+import type { OutgoingMessage } from '../src/types';
 import { AutomaticUpdater } from '../src/update/AutomaticUpdater';
 import { WebSocketClient } from '../src/client/WebSocketClient';
 import { TaskRecovery } from '../src/client/TaskRecovery';
@@ -2600,6 +2601,33 @@ describe('MessageHandler', () => {
   });
 
   describe('compact command', () => {
+    it('does not send late AGY compaction success after /abort has completed the request', async () => {
+      vi.mocked(ctx.mockThreadPool.getBackendKey).mockReturnValue('agy');
+      let finish!: (result: { success: boolean; output: string }) => void;
+      ctx.mockExecutor.compactWhenFull = vi.fn(() => new Promise(resolve => { finish = resolve; }));
+      const pending = ctx.handler.handleMessage({ type: 'command', messageId: 'agy-in-flight', content: '/compact', timestamp: Date.now() });
+      await vi.waitFor(() => expect(ctx.mockExecutor.compactWhenFull).toHaveBeenCalledOnce());
+      ctx.mockExecutor.abort.mockImplementationOnce(async () => {
+        finish({ success: true, output: 'Late success' });
+        return true;
+      });
+      await ctx.handler.handleMessage({ type: 'command', messageId: 'agy-stop', content: '/abort', timestamp: Date.now() });
+      await pending;
+      const calls: [OutgoingMessage][] = ctx.mockWsClient.send.mock.calls;
+      const responses = calls.filter(([frame]) => frame.type === 'response' && frame.messageId === 'agy-in-flight');
+      expect(responses).toHaveLength(1);
+      expect(responses[0][0]).toMatchObject({ success: false, error: expect.stringContaining('cancelled') });
+    });
+    it.each([true, false])('shows the actual AGY outcome for success=%s', async success => {
+      vi.mocked(ctx.mockThreadPool.getBackendKey).mockReturnValue('agy');
+      const result = success ? { success, output: 'AGY compacted the context in the current conversation.' }
+        : { success, error: 'No active AGY conversation to compact.' };
+      ctx.mockExecutor.compactWhenFull = vi.fn().mockResolvedValue(result);
+      await ctx.handler.handleMessage({ type: 'command', messageId: 'agy-compact', content: '/compact', timestamp: Date.now() });
+      expect(ctx.mockExecutor.compactWhenFull).toHaveBeenCalledOnce();
+      expect(ctx.mockExecutor.execute).not.toHaveBeenCalled();
+      expect(ctx.mockWsClient.send).toHaveBeenCalledWith(expect.objectContaining({ type: 'response', messageId: 'agy-compact', ...result }));
+    });
     it('should handle /compact when executor supports it', async () => {
       ctx.mockExecutor.compactWhenFull = vi.fn().mockResolvedValue({ success: true });
 
@@ -2662,6 +2690,40 @@ describe('MessageHandler', () => {
   });
 
   describe('Prompt too long error handling', () => {
+    it.each(['success', 'second rejection', 'compact refused'] as const)('retries a proven AGY rejection at most once (%s)', async outcome => {
+      vi.mocked(ctx.mockThreadPool.getBackendKey).mockReturnValue('agy');
+      const overflow = { success: false, error: 'Native input limit', agyContextOverflow: 'retryable' };
+      ctx.mockExecutor.execute.mockResolvedValueOnce(overflow)
+        .mockResolvedValue(outcome === 'success' ? { success: true, output: 'Reply' } : overflow);
+      ctx.mockExecutor.compactWhenFull = vi.fn().mockResolvedValue(outcome === 'compact refused'
+        ? { success: false, error: 'No native receipt.' } : { success: true });
+      await ctx.handler.handleMessage({ type: 'command', messageId: 'agy-retry', content: 'task', timestamp: Date.now() });
+      expect(ctx.mockExecutor.compactWhenFull).toHaveBeenCalledOnce();
+      expect(ctx.mockExecutor.execute).toHaveBeenCalledTimes(outcome === 'compact refused' ? 1 : 2);
+      if (outcome !== 'compact refused') {
+        const [first, second] = ctx.mockExecutor.execute.mock.calls;
+        expect(second[0]).toBe(first[0]);
+        expect(second[1].onApprovalRequest).toBeTypeOf('function');
+      }
+      expect(ctx.mockWsClient.send).toHaveBeenCalledWith(expect.objectContaining({
+        type: 'response', messageId: 'agy-retry', success: outcome === 'success',
+        ...(outcome === 'compact refused' && { error: expect.stringContaining('No native receipt') }),
+        ...(outcome === 'second rejection' && { error: expect.stringContaining('Shorten') }),
+      }));
+      expect(ctx.mockExecutor.resetContext).not.toHaveBeenCalled();
+    });
+    it.each(['manual', undefined])('does not retry AGY from an error string or unsafe overflow (%s)', async agyContextOverflow => {
+      vi.mocked(ctx.mockThreadPool.getBackendKey).mockReturnValue('agy');
+      ctx.mockExecutor.execute.mockResolvedValue({ success: false, error: 'Prompt too long', agyContextOverflow });
+      ctx.mockExecutor.compactWhenFull = vi.fn();
+      await ctx.handler.handleMessage({ type: 'command', messageId: 'agy-no-replay', content: 'task', timestamp: Date.now() });
+      expect(ctx.mockExecutor.execute).toHaveBeenCalledOnce();
+      expect(ctx.mockExecutor.compactWhenFull).not.toHaveBeenCalled();
+      expect(ctx.mockWsClient.send).toHaveBeenCalledWith(expect.objectContaining({
+        type: 'response', messageId: 'agy-no-replay', success: false,
+        error: agyContextOverflow ? expect.stringContaining('/compact') : 'Prompt too long',
+      }));
+    });
     it('should return friendly message with /compact hint on Prompt too long error', async () => {
       ctx.mockExecutor.execute.mockResolvedValue({ success: false, error: 'Prompt too long: context exceeds model limit' });
 
@@ -3174,23 +3236,22 @@ describe('MessageHandler', () => {
       );
     });
 
-    it('should reject /compact on the AGY backend (model would fake a compaction)', async () => {
+    it.each([true, false])('rejects AGY /compact arguments before print mode or inference (slash flag %s)', async isSlashCommand => {
       useBackend({ type: 'agy' });
-      // Exact '/compact' is intercepted by the built-in handler; an argument
-      // makes it fall through to the passthrough path.
       await ctx.handler.handleMessage({
         type: 'command',
         messageId: 'msg-slash-compact',
         content: '/compact now',
-        isSlashCommand: true,
+        isSlashCommand,
         timestamp: Date.now(),
       } as any);
 
       expect(mockSpawn).not.toHaveBeenCalled();
+      expect(ctx.mockExecutor.execute).not.toHaveBeenCalled();
       expect(ctx.mockWsClient.send).toHaveBeenCalledWith(
         expect.objectContaining({
           success: false,
-          error: expect.stringContaining('/compact'),
+          error: expect.stringContaining('/compact without arguments'),
         })
       );
     });

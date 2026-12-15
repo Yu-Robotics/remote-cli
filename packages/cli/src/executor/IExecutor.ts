@@ -14,7 +14,7 @@ export interface AgyHumanConfirmation {
 }
 
 export interface ExecuteOptions {
-  /** Initial authenticated Feishu text, excluding retries and delegated result continuations. */
+  /** Authenticated Feishu text, including one retry after a proven input rejection. Excludes internal continuations. */
   agyHumanMessage?: boolean;
   /** Install read-only schedule queries after a recovered human prompt's native foreground admission. */
   onAgyHumanPromptAdmitted?(current: () => boolean): void;
@@ -59,6 +59,8 @@ export interface ExecuteResult {
   clearedEffort?: boolean;
   /** The pinned AGY turn returned a verified native failure terminal. */
   confirmedHostScheduleFailure?: true;
+  /** Only a verified first-invocation rejection can authorize an AGY prompt retry. */
+  agyContextOverflow?: 'retryable' | 'manual';
   /** Preference saved without starting a detached AGY conversation. */
   modelPendingConfirmation?: true;
   success: boolean;

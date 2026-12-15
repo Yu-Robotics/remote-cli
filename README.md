@@ -735,7 +735,16 @@ An outstanding native request, including one whose local cancellation wait timed
 out, must settle or undergo confirmed process retirement before another request.
 Automation, worker reuse, task mutation and durable checkpoints keep their separate
 ownership and history checks; ordinary continuation does not grant those rights.
-Explicit compaction remains summarize-then-reset, not native session compaction.
+From CLI 1.6.342, send `/compact` without arguments in an idle AGY main
+conversation to compact its context in place. This requires AGY 1.5.31 or
+later and a live ACP session that advertises `compact`. After a restart,
+send a normal message to resume the saved session first. Wait for pending
+commands and native notifications to finish. A new native checkpoint and
+a matching completion must be verified before success is reported.
+An unsupported, failed or cancelled request never resets the session.
+When AGY rejects a text request at the input limit before any tool or
+model response, the CLI can compact and retry it once. After a tool call
+or an in-flight addition, check completed work and continue manually.
 Informational commands remain bounded native CLI helpers, never slash text sent to
 inference. Images are forwarded as ACP content; model support remains native-dependent.
 
@@ -1326,7 +1335,7 @@ still require native validation.
 
 There is no orderly schedule handoff for Claude, AGY or DSH, including optional
 update optimization. Shutdown performs no schedule model/RPC/proof operation.
-The unrelated `/compact` summary handoff remains available.
+DSH retains its separate `/compact` summary handoff. AGY compacts in place.
 
 A cancelled, discarded or refused native occurrence is unsuccessful even when a
 separate result frame claims success. Unknown admitted work is disabled for manual
@@ -2460,7 +2469,7 @@ Cards remain bound to their original user, device, thread and settings revision,
 Slash commands that remote-cli does not handle itself are forwarded to the active AI backend, with per-backend support:
 
 - **Claude Code**: full passthrough via `claude <cmd> --print` — all commands/skills work, e.g. `/commit`, `/review`, `/test`
-- **AGY CLI (Antigravity)**: only the read-only informational commands that agy answers locally are forwarded (`agy -p "<cmd>"`): `/skills`, `/usage`, `/quota`, `/config`, `/changelog`, `/agents`, `/permissions`, `/hooks`, `/credits`. Other commands (including `/compact`, which agy does not intercept outside its TUI) are rejected with a clear message
+- **AGY CLI (Antigravity)**: only the read-only informational commands that agy answers locally are forwarded (`agy -p "<cmd>"`): `/skills`, `/usage`, `/quota`, `/config`, `/changelog`, `/agents`, `/permissions`, `/hooks`, `/credits`. Use the built-in `/compact` without arguments for native ACP compaction. Other passthrough commands are rejected.
 - **Codex CLI (OpenAI)**: no passthrough — remote-cli uses the app-server API rather than the interactive TUI slash-command layer, so backend-specific slash commands are rejected
 - **OpenCode CLI** and **Kimi Code CLI**: slash commands are sent through their persistent ACP sessions; remote-cli still handles shared commands such as `/model`, `/effort`, `/compact`, and `/abort` itself
 - **ZCode**: slash commands use the persistent official app-server session; remote-cli maps `/skills` to ZCode's `/skill` and handles `/model`, `/effort`, `/compact`, and `/abort` directly

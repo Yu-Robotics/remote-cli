@@ -418,7 +418,16 @@ such as `MAX_ITERATIONS` from runtime settlement on `end_turn`),
 corrupt session pointers are durably quarantined to `<pointer>.corrupt-*` while OS
 read errors propagate, failed `session/load` does not set `allocationUnconfirmed`,
 and model catalog failures log bounded redacted AGY-local diagnostics.
-Explicit compaction remains summarize-then-reset, not native session compaction.
+From CLI 1.6.342, send `/compact` without arguments in an idle AGY main
+conversation to compact its context in place. This requires AGY 1.5.31 or
+later and a live ACP session that advertises `compact`. After a restart,
+send a normal message to resume the saved session first. Wait for pending
+commands and native notifications to finish. A new native checkpoint and
+a matching completion must be verified before success is reported.
+An unsupported, failed or cancelled request never resets the session.
+When AGY rejects a text request at the input limit before any tool or
+model response, the CLI can compact and retry it once. After a tool call
+or an in-flight addition, check completed work and continue manually.
 Informational commands remain bounded native CLI helpers, never slash text sent to
 inference. Images are forwarded as ACP content; model support remains native-dependent.
 

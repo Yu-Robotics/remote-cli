@@ -48,6 +48,7 @@ export interface AcpEventCallbacks {
   onToolResult?: (toolCall: AcpToolCallUpdate) => void;
   onPlan?: (entries: Array<{ content: string; status?: string; priority?: string }>) => void;
   onConfigOptions?: (options: AcpConfigOption[]) => void;
+  onAvailableCommands?: (sessionId: string, names: string[]) => void;
   onUsage?: (update: Record<string, unknown>) => void;
   onPermissionRequest?: (title: string, options: AcpPermissionOption[]) => Promise<number>;
 }
@@ -432,6 +433,10 @@ export class AcpClient implements AcpTransport {
       this.callbacks.onPlan?.((update.entries ?? []) as Array<{ content: string; status?: string; priority?: string }>);
     } else if (type === 'config_options_update' || type === 'config_option_update') {
       this.callbacks.onConfigOptions?.((update.configOptions ?? []) as AcpConfigOption[]);
+    } else if (type === 'available_commands_update' && typeof params.sessionId === 'string') {
+      const commands = Array.isArray(update.availableCommands) ? update.availableCommands : [];
+      this.callbacks.onAvailableCommands?.(params.sessionId, commands.flatMap(command =>
+        typeof command?.name === 'string' ? [command.name] : []));
     } else if (type === 'usage_update') {
       this.callbacks.onUsage?.(update);
     }

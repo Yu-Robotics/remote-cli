@@ -734,7 +734,16 @@ An outstanding native request, including one whose local cancellation wait timed
 out, must settle or undergo confirmed process retirement before another request.
 Automation, worker reuse, task mutation and durable checkpoints keep their separate
 ownership and history checks; ordinary continuation does not grant those rights.
-Explicit compaction remains summarize-then-reset, not native session compaction.
+From CLI 1.6.342, send `/compact` without arguments in an idle AGY main
+conversation to compact its context in place. This requires AGY 1.5.31 or
+later and a live ACP session that advertises `compact`. After a restart,
+send a normal message to resume the saved session first. Wait for pending
+commands and native notifications to finish. A new native checkpoint and
+a matching completion must be verified before success is reported.
+An unsupported, failed or cancelled request never resets the session.
+When AGY rejects a text request at the input limit before any tool or
+model response, the CLI can compact and retry it once. After a tool call
+or an in-flight addition, check completed work and continue manually.
 Informational commands remain bounded native CLI helpers, never slash text sent to
 inference. Images are forwarded as ACP content; model support remains native-dependent.
 
@@ -1325,7 +1334,7 @@ still require native validation.
 
 There is no orderly schedule handoff for Claude, AGY or DSH, including optional
 update optimization. Shutdown performs no schedule model/RPC/proof operation.
-The unrelated `/compact` summary handoff remains available.
+DSH retains its separate `/compact` summary handoff. AGY compacts in place.
 
 A cancelled, discarded or refused native occurrence is unsuccessful even when a
 separate result frame claims success. Unknown admitted work is disabled for manual
@@ -2419,7 +2428,7 @@ Cards remain bound to their original user, device, thread and settings revision,
 remote-cli 自身不处理的斜杠命令会转发给当前 AI 后端，各后端支持程度不同：
 
 - **Claude Code**：完整透传（`claude <cmd> --print`）——所有 commands/skills 指令可用，例如 `/commit`、`/review`、`/test`
-- **AGY CLI (Antigravity)**：仅透传 agy 本地应答的只读信息类命令（`agy -p "<cmd>"`）：`/skills`、`/usage`、`/quota`、`/config`、`/changelog`、`/agents`、`/permissions`、`/hooks`、`/credits`。其他命令（包括 `/compact`——agy 在非交互模式下不会拦截它）会被拒绝并提示原因
+- **AGY CLI (Antigravity)**：仅透传 agy 本地应答的只读信息类命令（`agy -p "<cmd>"`）：`/skills`、`/usage`、`/quota`、`/config`、`/changelog`、`/agents`、`/permissions`、`/hooks`、`/credits`. Use the built-in `/compact` without arguments for native ACP compaction. Other passthrough commands are rejected.
 - **Codex CLI (OpenAI)**：不透传——remote-cli 使用 app-server API，而不是交互式 TUI 的斜杠命令层，因此后端专属斜杠命令会被拒绝
 - **OpenCode CLI** 和 **Kimi Code CLI**：斜杠命令通过各自的持久化 ACP 会话发送；`/model`、`/effort`、`/compact` 和 `/abort` 等通用命令仍由 remote-cli 自身处理
 - **ZCode**：斜杠命令使用持久化的官方 app-server 会话；remote-cli 会把 `/skills` 映射为 ZCode 的 `/skill`，并直接处理 `/model`、`/effort`、`/compact` 和 `/abort`

@@ -1825,6 +1825,13 @@ You can also use natural language commands to control Claude Code CLI.`,
       return true;
     }
 
+    if (trimmed !== '/compact' && /^\/compact(?:\s|$)/i.test(trimmed) && this.threadPool.getBackendKey(threadId) === 'agy') {
+      this.sendResponse(messageId, threadId, {
+        success: false,
+        error: 'Use /compact without arguments to compact the current AGY conversation.',
+      });
+      return true;
+    }
     if (trimmed === '/compact') {
       if (!('compactWhenFull' in executor && typeof executor.compactWhenFull === 'function')) {
         this.sendResponse(messageId, threadId, {
@@ -1838,9 +1845,12 @@ You can also use natural language commands to control Claude Code CLI.`,
       const result = await executor.compactWhenFull!((chunk: string) => {
         this.sendStreamChunk(messageId, threadId, chunk);
       });
+      if (this.cancelledOperations.has(operationToken) || this.activeThreadOperations.get(threadId)?.token !== operationToken) return true;
+      const backend = this.threadPool.getBackendKey(threadId);
+      const output = backend === 'dsh' ? result.output ?? 'DSH context summarized and reset.'
+        : backend === 'agy' ? result.output : '✅ Conversation history compressed';
       this.sendResponse(messageId, threadId, result.success
-        ? { success: true, output: this.threadPool.getBackendKey(threadId) === 'dsh'
-          ? result.output ?? 'DSH context summarized and reset.' : '✅ Conversation history compressed' }
+        ? { success: true, output }
         : { success: false, error: result.error || 'Compaction failed' }
       );
       return true;
@@ -2721,8 +2731,7 @@ You can also use natural language commands to control Claude Code CLI.`,
    * - Claude: `claude <cmd> --print` (full slash-command support).
    * - AGY: only the read-only informational commands agy answers locally in
    *   print mode (AGY_PASSTHROUGH_COMMANDS) are forwarded as `agy -p "<cmd>"`.
-   *   /compact is explicitly refused: outside the TUI it reaches the model as
-   *   plain text and the model only pretends to compact (verified live).
+   *   Exact /compact uses the live ACP session through the built-in handler.
    * - Codex: no interactive-TUI slash passthrough. Remote CLI built-ins are
    *   implemented through app-server methods instead.
    * - OpenCode/Kimi/ZCode/Pi: send native commands through the persistent
@@ -2771,13 +2780,6 @@ You can also use natural language commands to control Claude Code CLI.`,
 
     if (backend === 'agy') {
       const name = command.trim().split(/\s+/)[0].toLowerCase();
-      if (name === '/compact') {
-        this.sendResponse(messageId, threadId, {
-          success: false,
-          error: '❌ /compact cannot be forwarded to AGY CLI — in non-interactive mode it is not intercepted and the model would only pretend to compact (history stays intact). Use the built-in /compact (summarize-then-reset) instead.',
-        });
-        return;
-      }
       if (!MessageHandler.AGY_PASSTHROUGH_COMMANDS.has(name)) {
         this.sendResponse(messageId, threadId, {
           success: false,
@@ -3410,6 +3412,7 @@ You can also use natural language commands to control Claude Code CLI.`,
         return { stop: false, snapshot };
       };
       for (;;) {
+        const humanAttempt = agyHumanMessage;
         let result = await executeOnce(prompt, options);
         assertCoordinatorActive();
         if (recoverHumanTurn) return complete(result.success, result.error);
@@ -3427,7 +3430,13 @@ You can also use natural language commands to control Claude Code CLI.`,
           result = await executeOnce(prompt, options, !!delegationScope);
         }
 
-        if (mayRetry && !result.success && result.error?.includes('Prompt too long')) {
+        const agy = this.threadPool.getBackendKey(threadId) === 'agy';
+        // A model or a failed tool can quote an input-limit error after side effects.
+        // AGY must positively identify a rejected foreground input before replay.
+        if (agy && !result.success && result.agyContextOverflow && (!mayRetry || result.agyContextOverflow !== 'retryable')) {
+          return complete(false, 'AGY reached its context limit. The request was not replayed. Check any completed work, then use /compact and continue.');
+        }
+        if (mayRetry && !result.success && (agy ? result.agyContextOverflow === 'retryable' : result.error?.includes('Prompt too long'))) {
           if ('compactWhenFull' in executor && typeof executor.compactWhenFull === 'function') {
             this.sendStreamChunk(messageId, threadId, '🔄 Context window full. Compacting conversation history, please wait...\n');
             showState('Compacting context');
@@ -3439,11 +3448,17 @@ You can also use natural language commands to control Claude Code CLI.`,
             });
             assertCoordinatorActive();
             if (!compactResult.success) {
+              if (agy) return complete(false, `AGY could not compact the context. ${compactResult.error ?? 'No native confirmation.'} The request was not replayed.`);
               return complete(false, `❌ Auto-compact failed: ${compactResult.error}\n\nUse /compact to try again, or /clear to start fresh.`);
             }
             this.sendStreamChunk(messageId, threadId, '✅ Compaction done. Retrying your request...\n');
             const { onApprovalRequest, onApprovalResolved, ...ordinaryRetryOptions } = options;
-            result = await executeOnce(prompt, delegationScope ? options : ordinaryRetryOptions);
+            // The rejected human input keeps its original controls for this one retry only.
+            if (agy) agyHumanMessage = humanAttempt;
+            result = await executeOnce(prompt, agy || delegationScope ? options : ordinaryRetryOptions);
+            if (agy && !result.success && result.agyContextOverflow) {
+              return complete(false, 'AGY still reports a full context after compaction. Shorten the request and try again.');
+            }
           } else {
             return complete(false, '❌ Conversation history too long.\n\nUse /compact to compress it, or /clear to start fresh.');
           }

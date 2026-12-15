@@ -40,6 +40,12 @@ vi.mock('../../src/executor/agy/AgyAcpRuntime', () => ({ AgyAcpRuntime: class {
     await fixture.promptWait; this.busy = false;
     this.options.settledPrompt?.(true); return fixture.result;
   }
+  compact = vi.fn(async (_timeout: number, assertCurrent: () => void) => {
+    assertCurrent();
+    await fixture.promptWait;
+    assertCurrent();
+    return fixture.result;
+  });
   async close() { await fixture.wait; if (fixture.close) throw new Error('Synthetic group exit unconfirmed'); this.closed = true; this.running = false; if (this.sessionId) this.options.ownedSessionClosed(this.sessionId); }
   async waitForManagedProcessGroupExit() { if (!this.closed) throw new Error('Synthetic group still live'); }
   async abort() { return this.busy; }
@@ -101,7 +107,7 @@ describe('AGY ACP-only executor policies', () => {
     await expect(executor.execute('task')).rejects.toThrow('startup'); expect(spawn).not.toHaveBeenCalled();
     expect(fs.existsSync(pointer())).toBe(false);
   });
-  it('rejects malformed images before starting ACP or consuming handoff state', async () => {
+  it('rejects malformed images before starting ACP', async () => {
     for (const data of ['', '!!!!', Buffer.from('unknown').toString('base64')]) {
       await expect(executor.execute('do not submit', {
         attachments: [{ type: 'image', data, mimeType: 'image/png' }],
@@ -255,18 +261,42 @@ describe('AGY ACP-only executor policies', () => {
     await expect(executor.execute('no successor')).rejects.toThrow(); expect(fs.existsSync(pointer())).toBe(true);
     fixture.close = false; await executor.destroy(); expect(executor.hasUncertainShutdown()).toBe(false);
   });
-  it('summarizes then explicitly resets and consumes its handoff once', async () => {
-    await executor.execute('first'); const previous = executor.getSessionId();
-    await expect(executor.compactWhenFull()).resolves.toMatchObject({ success: true });
-    await executor.execute('next'); expect(executor.getSessionId()).not.toBe(previous);
-    expect(last().prompts[0]).toContain('Synthetic output'); expect(last().prompts[0]).toContain('next');
-    await executor.execute('plain'); expect(last().prompts[1]).toBe('plain');
+  it.each([true, false])('keeps the same session and unmodified next input after compaction success=%s', async success => {
+    await executor.execute('first');
+    const id = executor.getSessionId(), before = fs.readFileSync(pointer());
+    fixture.result = { success, output: 'Synthetic compaction result' };
+    await expect(executor.compactWhenFull()).resolves.toEqual(fixture.result);
+    expect(last().compact).toHaveBeenCalledOnce();
+    expect(fs.readFileSync(pointer())).toEqual(before);
+    fixture.result = { success: true, output: 'Synthetic result' };
+    await executor.execute('next');
+    expect(executor.getSessionId()).toBe(id);
+    expect(fixture.runtimes).toHaveLength(1);
+    expect(last().prompts).toEqual(['first', 'next']);
   });
-  it('reports summary failure honestly and clears a pending seed on explicit clear', async () => {
-    await executor.execute('first'); fixture.result = { success: false, output: '' };
-    expect((await executor.compactWhenFull()).output).toContain('without carryover');
-    fixture.result = { success: true, output: 'Synthetic output' }; await executor.execute('fresh'); await executor.compactWhenFull();
-    await executor.resetContext(); await executor.execute('plain'); expect(last().prompts).toEqual(['plain']);
+  it('never spawns a chat for empty, saved or worker compaction', async () => {
+    await expect(executor.compactWhenFull()).resolves.toMatchObject({ success: false, error: expect.stringContaining('No active') });
+    const worker = make({ delegationWorker: true });
+    await expect(worker.compactWhenFull()).rejects.toThrow('main conversation');
+    fs.writeFileSync(pointer(), JSON.stringify({ id: 'saved', transport: 'acp', retired: false }));
+    executor = make();
+    await expect(executor.compactWhenFull()).rejects.toThrow('normal message');
+    expect(fixture.runtimes).toHaveLength(0);
+  });
+  it('excludes overlapping prompts, settings, clear and a second compaction', async () => {
+    await executor.execute('first');
+    let release!: () => void;
+    fixture.promptWait = new Promise(resolve => { release = resolve; });
+    const compact = executor.compactWhenFull();
+    expect(executor.isBusy()).toBe(true);
+    expect(executor.getSteerTarget()).toBeUndefined();
+    await expect(executor.execute('overlap')).rejects.toThrow('busy');
+    await expect(executor.resetContext()).rejects.toThrow('Cannot clear');
+    await expect(executor.setModel('another')).rejects.toThrow('busy');
+    await expect(executor.compactWhenFull()).rejects.toThrow('idle');
+    release(); await compact;
+    expect(executor.isBusy()).toBe(false);
+    expect(last().compact).toHaveBeenCalledOnce();
   });
   it('validates working directory and resets context only for an actual directory change', async () => {
     await executor.execute('first'); await executor.setWorkingDirectory(cwd); expect(last().closed).toBe(false);

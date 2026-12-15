@@ -228,6 +228,225 @@ function initialRuntime(overrides: Partial<ConstructorParameters<typeof AgyAcpRu
   runtimes.add(runtime); return { runtime, pointer, saveSession, ownedSessionClosed };
 }
 
+describe('AGY native compaction', () => {
+  async function live(version = '1.5.31') {
+    native.agentVersion = version;
+    await executor.execute('Initial prompt', { agyHumanMessage: true });
+    const client = last();
+    client.callbacks.onAvailableCommands(client.session, ['compact']);
+    return client;
+  }
+  function begin(client: any, text = '/compact') {
+    client.row('USER_INPUT', '<USER_REQUEST>\n' + text + '\n</USER_REQUEST>', 'USER_EXPLICIT');
+    return client.hook('PreInvocation', { initialNumSteps: client.cursor });
+  }
+  function checkpoint(client: any) {
+    client.row('CHECKPOINT', 'Private synthetic summary', 'SYSTEM');
+    client.hook('Stop', { fullyIdle: true, continuationActive: false, error: '', terminationReason: 'TERMINAL_CUSTOM_HOOK' });
+  }
+  it('sends only /compact, verifies the transcript, and keeps the same live timer admission and history', async () => {
+    const client = await live();
+    const runtime = executor['acp']!, stream = vi.fn();
+    expect(runtime.hostScheduleAvailable).toBe(true);
+    const dispatch = vi.spyOn(client, 'prompt').mockImplementationOnce(async () => {
+      expect(executor.isBusy()).toBe(true);
+      expect(executor.getSteerTarget()).toBeUndefined();
+      expect(runtime.hostScheduleAvailable).toBe(false);
+      expect(begin(client)).toEqual({});
+      checkpoint(client);
+      return { stopReason: 'end_turn' };
+    });
+    const result = await executor.compactWhenFull(stream);
+    expect(result).toMatchObject({ success: true, output: expect.stringContaining('current conversation') });
+    expect(dispatch).toHaveBeenCalledWith(client.session, [{ type: 'text', text: '/compact' }], expect.any(Function));
+    expect(native.confirmTranscript).toHaveBeenCalledWith(client.rows);
+    expect(stream).not.toHaveBeenCalled();
+    expect(runtime.hostScheduleAvailable).toBe(true);
+    expect(executor.getSessionId()).toBe(client.session);
+    await expect(executor.execute('continue', { agyHumanMessage: true })).resolves.toMatchObject({ success: true });
+    expect(client.prompts).toEqual(['Initial prompt', 'continue']);
+    expect(native.clients).toHaveLength(1);
+    expect(runtime.hostScheduleAvailable).toBe(true);
+  });
+  it.each(['old', 'unadvertised', 'other session', 'pending command', 'changed selection', 'runtime mismatch', 'ended'])(
+    'does not send an unqualified compact command (%s)', async mode => {
+      const client = await live(mode === 'old' ? '1.5.30' : '1.5.31');
+      if (mode === 'unadvertised' || mode === 'other session') client.callbacks.onAvailableCommands(client.session, []);
+      if (mode === 'other session') client.callbacks.onAvailableCommands('other', ['compact']);
+      if (mode === 'pending command') vi.spyOn(executor['acp']!['commands']!, 'pending', 'get').mockReturnValue(true);
+      if (mode === 'changed selection') await fs.writeFile(executor['sessionFilePath'], '{}');
+      if (mode === 'runtime mismatch') vi.spyOn(executor['acp']!, 'sessionId', 'get').mockReturnValueOnce('other');
+      if (mode === 'ended') { client.onExit(); await Promise.resolve(); }
+      if (mode === 'ended') await expect(executor.compactWhenFull()).rejects.toThrow('resume');
+      else await expect(executor.compactWhenFull()).resolves.toMatchObject({ success: false });
+      expect(client.prompts).toEqual(['Initial prompt']);
+      expect(executor.getSessionId()).toBe(client.session);
+      expect(executor.isBusy()).toBe(false);
+    });
+  it.each(['no hooks', 'missing checkpoint', 'wrong session', 'tool', 'permission', 'stream', 'withdrawn', 'replaced',
+    'wrong terminal', 'rpc error', 'cancelled', 'exit'])('requires both matching native terminals (%s)', async mode => {
+    const client = await live();
+    const stream = vi.fn();
+    vi.spyOn(client, 'prompt').mockImplementationOnce(async () => {
+      if (mode === 'no hooks') return { stopReason: 'end_turn' };
+      if (mode === 'rpc error') throw new AcpResponseError(-32603, 'Private synthetic RPC error');
+      begin(client);
+      if (mode === 'wrong session') client.hook('Stop', { conversationId: 'foreign' });
+      if (mode === 'tool') expect(client.hook('PreToolUse', { stepIdx: client.cursor, toolCall: {
+        id: 'ask', name: 'ask_question', args: {} } })).toMatchObject({ decision: 'deny' });
+      if (mode === 'permission') expect(await client.callbacks.onPermissionRequest('unexpected', [{ kind: 'allow_once' }])).toBe(-1);
+      if (mode === 'stream') client.callbacks.onTextChunk({ type: 'text', text: 'Private synthetic output' });
+      if (mode === 'withdrawn') client.callbacks.onAvailableCommands(client.session, []);
+      if (mode === 'replaced') native.confirmTranscript.mockResolvedValueOnce(false);
+      if (mode === 'missing checkpoint') client.hook('Stop', { terminationReason: 'ERROR', error: 'Private error', fullyIdle: true, continuationActive: false });
+      else checkpoint(client);
+      if (mode === 'exit') client.onExit();
+      return { stopReason: mode === 'wrong terminal' ? 'max_tokens' : mode === 'cancelled' ? 'cancelled' : 'end_turn' };
+    });
+    const result = await executor.compactWhenFull(stream);
+    expect(result.success).toBe(false);
+    expect(result.error).toContain('not reset');
+    expect(result.error).not.toContain('Private');
+    expect(stream).not.toHaveBeenCalled();
+    expect(executor.getSessionId()).toBe(client.session);
+    expect(client.closed).toBe(false);
+    expect(executor['acp']!.hostScheduleAvailable).toBe(false);
+  });
+  it.each(['late result', 'late RPC error', 'retire'])('retains a timed-out native compaction until settlement (%s)', async mode => {
+    const client = await live();
+    vi.useFakeTimers();
+    try {
+      let finish!: (value: { stopReason: string }) => void;
+      let fail!: (error: Error) => void;
+      vi.spyOn(client, 'prompt').mockImplementationOnce(() => {
+        client.callbacks.onRequestDisposition(11, 'session/prompt', 'sent');
+        begin(client);
+        return new Promise((resolve, reject) => { finish = resolve; fail = reject; });
+      });
+      const compact = executor.compactWhenFull();
+      await expect(executor.abort()).resolves.toBe(true);
+      expect(client.cancelled).toBe(true);
+      await vi.advanceTimersByTimeAsync(5001);
+      await expect(compact).resolves.toMatchObject({ success: false, error: expect.stringContaining('/abort') });
+      expect(executor['acp']!.canRetireUnsettledRequest).toBe(true);
+      await expect(executor.execute('too early')).rejects.toThrow('busy');
+      if (mode === 'retire') {
+        vi.spyOn(client, 'destroy').mockImplementationOnce(() => {
+          fail(new Error('ACP client destroyed'));
+          client.onExit();
+        });
+        await expect(executor.abort()).resolves.toBe(true);
+        expect(executor['acp']).toBeUndefined();
+      } else {
+        client.callbacks.onRequestDisposition(11, 'session/prompt', 'response');
+        if (mode === 'late RPC error') fail(new AcpResponseError(-32603, 'Synthetic late error'));
+        else finish({ stopReason: 'cancelled' });
+      }
+      await vi.advanceTimersByTimeAsync(0);
+      expect(executor.isBusy()).toBe(false);
+      expect(executor.getSessionId()).toBe(client.session);
+    } finally { vi.useRealTimers(); }
+  });
+  it.each(['tool', 'abort', 'selection'])('guards the transcript read after native compaction (%s)', async mode => {
+    const client = await live();
+    vi.spyOn(client, 'prompt').mockImplementationOnce(async () => {
+      begin(client);
+      checkpoint(client);
+      return { stopReason: 'end_turn' };
+    });
+    let decision: unknown;
+    native.confirmTranscript.mockImplementationOnce(async () => {
+      if (mode === 'tool') decision = client.hook('PreToolUse', { stepIdx: client.cursor, toolCall: { id: 'late', name: 'read_file', args: {} } });
+      if (mode === 'abort') decision = await executor.abort();
+      if (mode === 'selection') await fs.writeFile(executor['sessionFilePath'], '{}');
+      return true;
+    });
+    await expect(executor.compactWhenFull()).resolves.toMatchObject({ success: false, error: expect.stringContaining('not reset') });
+    if (mode === 'tool') expect(decision).toMatchObject({ decision: 'deny' });
+    if (mode === 'abort') expect(decision).toBe(true);
+    expect(client.cancelled).toBe(false);
+    expect(executor.isBusy()).toBe(false);
+    expect(executor['acp']!.hostScheduleAvailable).toBe(false);
+  });
+  it('keeps authenticated foreground controls and timer eligibility across two input rejections on the same chat', async () => {
+    native.agentVersion = '1.5.31';
+    const openId = 'synthetic-owner', deviceId = 'synthetic-device', epoch = 'synthetic-binding', registrationId = 'registered';
+    const config = { type: 'agy' as const };
+    const threads = await ThreadManager.initialize(home);
+    const threadId = threads.getDefaultThread().id;
+    await threads.updateThread(threadId, { workingDirectory: cwd, delegation: false });
+    const guard = new DirectoryGuard([cwd]);
+    const pool = new ThreadExecutorPool(threads, guard, config);
+    const send = vi.fn();
+    const cli = new MessageHandler({ send, trackTask: vi.fn(), onTaskResultAck: () => () => {}, onClose: () => () => {}, isConnected: () => true } as any,
+      pool, threads, guard, { get: (key: string) => key === 'executor' ? config : key === 'deviceId' ? deviceId : undefined, getConfigDir: () => home } as any);
+    const message = async (messageId: string) => {
+      await cli.handleMessage({ type: 'command', messageId, threadId, content: 'Task ' + messageId, openId, timestamp: Date.now(),
+        humanSource: { threadId, deviceId, bindingEpoch: epoch, registrationId, createdAt: Date.now(), originalMessageId: messageId } });
+      const replies = send.mock.calls.filter(([frame]) => frame.type === 'response' && frame.messageId === messageId);
+      expect(replies.map(([frame]) => frame)).toEqual([expect.objectContaining({ success: true })]);
+    };
+    try {
+      await cli.handleMessage({ type: 'binding_confirm', data: { success: true, registrationId,
+        scheduleBinding: { openId, deviceId, epoch }, capabilities: { scheduleResultsV1: true, hostSchedulesV1: true } } } as any);
+      await message('seed');
+      const liveExecutor = pool.getExecutor(threadId) as AgyExecutor;
+      const client = last();
+      client.callbacks.onAvailableCommands(client.session, ['compact']);
+      const dispatch = vi.spyOn(client, 'prompt');
+      const execute = vi.spyOn(liveExecutor, 'execute');
+      for (const request of ['first', 'second']) {
+        dispatch.mockClear();
+        execute.mockClear();
+        dispatch.mockImplementationOnce(async (_id, blocks) => {
+          const text = (blocks as Array<{ text: string }>)[0].text;
+          begin(client, text + '/schedule');
+          // A rejected AGY input skips one step, emits no PostInvocation and ends with a warning.
+          client.cursor++;
+          client.hook('Stop', { terminationReason: 'ERROR', error: 'The input token count (1200) exceeds the maximum number of tokens allowed (1000).',
+            fullyIdle: true, continuationActive: false });
+          client.callbacks.onTextChunk({ type: 'text', text: '\n\u26a0 The input token count (1200) exceeds the maximum number of tokens allowed (1000).\n' });
+          return { stopReason: 'end_turn' };
+        }).mockImplementationOnce(async () => {
+          begin(client);
+          checkpoint(client);
+          return { stopReason: 'end_turn' };
+        });
+        await message(request);
+        expect(dispatch).toHaveBeenCalledTimes(3);
+        expect(dispatch.mock.calls[1][1]).toEqual([{ type: 'text', text: '/compact' }]);
+        expect(dispatch.mock.calls[2][1]).toEqual(dispatch.mock.calls[0][1]);
+        expect(send.mock.calls.some(([frame]) => frame.chunk?.includes('input token count'))).toBe(false);
+        expect(execute.mock.calls.map(([, options]) => options?.agyHumanMessage)).toEqual([true, true]);
+        expect(liveExecutor.getSessionId()).toBe(client.session);
+        expect(liveExecutor['acp']!.hostScheduleAvailable).toBe(true);
+      }
+      expect(native.clients).toHaveLength(1);
+    } finally { await cli.destroy(); }
+  });
+  it.each(['verified', 'model output', 'tool update', 'unmatched input', 'internal', 'permission', 'unrelated', 'output limit',
+    'late output', 'late tool', 'late permission'])(
+    'qualifies only side-effect-free native overflow for replay (%s)', async mode => {
+      const client = await live();
+      vi.spyOn(client, 'prompt').mockImplementationOnce(async () => {
+        begin(client, mode === 'unmatched input' ? 'wrong input' : 'next');
+        if (mode === 'model output') { client.row('PLANNER_RESPONSE', 'partial'); client.hook('PostInvocation'); }
+        if (mode === 'tool update') client.callbacks.onToolActivity(client.session);
+        if (mode === 'permission') await client.callbacks.onPermissionRequest('permission', [{ kind: 'allow_once' }]);
+        client.hook('Stop', { terminationReason: 'ERROR', error: mode === 'unrelated' ? 'rate limit exceeded' : 'Prompt too long',
+          fullyIdle: true, continuationActive: false });
+        if (mode === 'late output') client.callbacks.onTextChunk({ type: 'text', text: 'Unexpected model output' });
+        if (mode === 'late tool') client.callbacks.onToolActivity(client.session);
+        if (mode === 'late permission') await client.callbacks.onPermissionRequest('permission', [{ kind: 'allow_once' }]);
+        return { stopReason: mode === 'output limit' ? 'max_tokens' : 'end_turn' };
+      });
+      const result = await executor.execute('next', { agyHumanMessage: mode !== 'internal' });
+      expect(result.success).toBe(false);
+      expect(result.agyContextOverflow).toBe(mode === 'unrelated' ? undefined : mode === 'verified' ? 'retryable' : 'manual');
+      if (mode.startsWith('late')) expect(executor['acp']!.hostScheduleAvailable).toBe(false);
+    });
+});
+
 describe('AGY foreground additions', () => {
   async function heldTurn(version: string | undefined = '1.5.31', written = true) {
     native.agentVersion = version;

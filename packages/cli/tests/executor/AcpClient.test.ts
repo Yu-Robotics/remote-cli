@@ -421,6 +421,16 @@ describe('AcpClient', () => {
     } finally { vi.useRealTimers(); }
   });
 
+  it('scopes advertised commands and their replacement to the reporting session', async () => {
+    callbacks.onAvailableCommands = vi.fn();
+    for (const availableCommands of [[{ name: 'compact' }, null, { name: 7 }], [], 'compact']) {
+      fake.process.push({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 'ses-1',
+        update: { sessionUpdate: 'available_commands_update', availableCommands } } });
+    }
+    await new Promise(resolve => setImmediate(resolve));
+    expect(vi.mocked(callbacks.onAvailableCommands).mock.calls).toEqual([['ses-1', ['compact']], ['ses-1', []], ['ses-1', []]]);
+  });
+
   it('reports progress without fabricating another tool dispatch or completion', async () => {
     for (const toolCallId of ['tool-1', '', undefined]) {
       fake.process.push({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 'ses-1',
