@@ -354,9 +354,11 @@ describe('unified device and thread manager', () => {
 
   async function inventory(id: string, count = 2) {
     const request = catalog.begin('owner', id, hub.getRegisteredConnection(id)!, () => true)!;
-    await catalog.accept(request, Array.from({ length: count }, (_, i) => ({
-      id: `${id}-thread-${i}`, name: i ? `${id} Project ${i}` : 'default', status: 'idle',
-    })));
+    const items = Array.from({ length: count }, (_, i) => ({
+      id: `${id}-thread-${i}`, name: i ? `${id} Project ${i}` : 'default', status: 'idle' as const,
+    }));
+    await catalog.accept(request, items);
+    return items;
   }
   function responseOffer(token: string, op: string, device?: string) {
     const card = (manager as any).responses.get(token);
@@ -394,8 +396,29 @@ describe('unified device and thread manager', () => {
     expect(JSON.stringify(patch.mock.calls.at(-1)[1])).toContain('Manage');
   });
 
+  it.each([10, 11, 20])('switches directly to the last of %i threads from the overview', async count => {
+    connect('a', false); await inventory('a', 20);
+    const socket = connect('b', false), items = await inventory('b', count);
+    await manager.open('owner');
+    const elements = create.mock.calls.at(-1)[1];
+    const buttons = elements.flatMap((row: any) => row.columns?.flatMap((column: any) => column.elements) ?? []);
+    const last = items.at(-1)!;
+    const target = buttons.find((button: any) => button.text.content === last.name);
+    expect(target).toBeDefined();
+    expect(buttons.filter((button: any) => button.text.content.startsWith('b Project '))).toHaveLength(count - 1);
+    expect(buttons.filter((button: any) => button.text.content === '+ New (max)' && button.disabled)).toHaveLength(count === 20 ? 2 : 1);
+    expect(JSON.stringify(elements)).not.toContain('More threads');
+    expect(cardNodes(elements)).toBeLessThanOrEqual(174);
+
+    const selecting = manager.action('owner', 'card-1', target.behaviors[0].value);
+    await manager.response('b', socket, { messageId: JSON.parse(socket.send.mock.calls.at(-1)[0]).messageId, status: { threads: items } });
+    await selecting;
+    expect(bindings.getThreadSelection('owner', 'b')).toMatchObject({ status: 'valid', threadId: last.id });
+    expect(JSON.stringify(patch.mock.calls.at(-1)[1])).toContain(`✓ ${last.name}`);
+  });
+
   it('keeps response overflow linked to the exact device with refresh and thread pagination in its manager', async () => {
-    connect('a', false); connect('b', false); await inventory('b', 20); await sourceCard();
+    connect('a', false); connect('b', false); const items = await inventory('b', 20); await sourceCard();
     const controls = manager.responseControls('owner', 'a', sourceElements)!;
     const response = (manager as any).responses.get(controls.token);
     expect([...response.offers.values()].filter((offer: any) => offer.op === 'select')).toHaveLength(20);
@@ -422,7 +445,7 @@ describe('unified device and thread manager', () => {
     const selecting = click('select');
     const socket = sockets.get('b');
     await manager.response('b', socket, { messageId: JSON.parse(socket.send.mock.calls.at(-1)[0]).messageId,
-      status: { threads: Array.from({ length: 20 }, (_, i) => ({ id: `b-thread-${i}`, name: i ? `b Project ${i}` : 'default', status: 'idle' })) } });
+      status: { threads: items } });
     await selecting;
     expect(bindings.getThreadSelection('owner', 'b')).toMatchObject({ status: 'valid', threadId: 'b-thread-19' });
     const restored = new JsonStore(path.join(root, 'bindings.json'), 0); await restored.initialize();
@@ -453,7 +476,7 @@ describe('unified device and thread manager', () => {
   it('keeps every device entry within the overview budget after five explicit expansions', async () => {
     for (const id of ['a', 'b', 'c', 'd', 'e']) {
       if (!['a', 'b'].includes(id)) await bindings.bindUser('owner', id, `Computer ${id}`);
-      connect(id, false); await inventory(id, 10);
+      connect(id, false); await inventory(id, 20);
     }
     await manager.open('owner');
     const card = [...(manager as any).cards.values()][0] as any;

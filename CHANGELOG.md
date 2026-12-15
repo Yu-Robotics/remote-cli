@@ -13,6 +13,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 - Corrected deployment, protocol, security, backend-switching, and release instructions; marked superseded plans and test reports as historical.
 
+## [1.6.338] - 2026-12-15
+
+### Fixed
+- Show up to twenty thread buttons per expanded device in the `/thread` overview. Share the quick-switch list with reply cards and keep device management actions paginated at ten threads per page.
+
 ## [1.6.337] - 2026-12-14
 
 ### Changed

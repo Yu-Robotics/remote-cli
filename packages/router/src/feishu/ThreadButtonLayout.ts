@@ -3,7 +3,6 @@ import { MAX_THREADS, type ThreadSummary } from '../types';
 export const THREAD_BUTTONS_PER_ROW = 3;
 /** The manager detail page remains independently paginated. */
 export const THREADS_PER_PAGE = 10;
-export const THREADS_PER_REPLY = MAX_THREADS;
 
 /** Pack whole Card 2.0 rows without inspecting or changing callback authority. */
 export function buttonRows(buttons: any[]): any[] {
@@ -51,6 +50,10 @@ export function orderThreadsForDisplay(threads: ThreadSummary[]): ThreadSummary[
     .sort((a, b) => Number(a.name.slice(7)) - Number(b.name.slice(7)));
   let index = 0;
   return threads.map(thread => /^thread-\d+$/.test(thread.name) ? numbered[index++] : thread);
+}
+
+export function threadsForQuickSwitch(threads: ThreadSummary[]): ThreadSummary[] {
+  return orderThreadsForDisplay(threads).slice(0, MAX_THREADS);
 }
 
 export function newThreadPresentation(count: number, offline = false, stale = false) {

@@ -3050,7 +3050,7 @@ Typed `/device <index|id>` and `/device switch <index|id>` remain compatibility 
 
 ## Unified devices and threads
 
-Use `/thread`, `/thread list`, or **Manage threads** to open the Router manager, including when the selected device is offline. Browse five devices or ten threads per page. Devices with 11–20 threads use a second manager detail page. Reply cards show up to twenty thread buttons for the current device, including the default thread; when an expanded device does not fit alongside them, the same card shows that device and Collapse restores the original buttons. Unknown, stale and unavailable inventories never mean an empty device. Refresh only queries status; it does not start a model task.
+Use `/thread`, `/thread list`, or **Manage threads** to open the Router manager, including when the selected device is offline. The overview lists five devices per page. Each expanded device shows up to twenty thread buttons, including the default thread. For individual thread actions, open **Threads & device** and use **Next** to see threads 11–20. Reply cards also show up to twenty thread buttons for the current device. If an expanded device cannot fit alongside them, the card shows that device and **Collapse** restores the original buttons. Unknown, stale and unavailable inventories never mean an empty device. Refresh only queries status; it does not start a model task.
 
 From Router 1.6.321, ordinary reply cards keep thread-selection buttons and **+ New**, with one **Manage threads** entry at the bottom. Per-device refresh and management controls remain in `/thread`; collapsed, offline and overflow navigation stay available.
 

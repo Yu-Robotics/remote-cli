@@ -1,4 +1,4 @@
-import { THREADS_PER_PAGE, THREADS_PER_REPLY, buttonRows, packButtonRuns, threadButtonLabel, orderThreadsForDisplay, newThreadPresentation } from '../feishu/ThreadButtonLayout';
+import { THREADS_PER_PAGE, buttonRows, packButtonRuns, threadButtonLabel, orderThreadsForDisplay, threadsForQuickSwitch, newThreadPresentation } from '../feishu/ThreadButtonLayout';
 import { adaptiveDeviceLayout, withinCardBudget } from './AdaptiveDeviceLayout';
 import { randomUUID } from 'crypto';
 import type { WebSocket } from 'ws';
@@ -253,16 +253,16 @@ export class UnifiedThreadManager {
     if (!expanded) return [...elements, ...buttonRows([this.offer(card, online ? 'Expand' : card.response ? 'View threads' : 'Threads & device', { op: online ? 'expand' : 'detail', binding })])];
     const active = this.deps.store.getUserBinding(card.owner)?.activeDeviceId;
     const selected = this.deps.bindings.getThreadSelection(card.owner, device);
-    const threads: any[] = [];
-    for (const thread of orderThreadsForDisplay(view.threads ?? []).slice(0, card.response ? THREADS_PER_REPLY : THREADS_PER_PAGE)) {
+    const inventory = view.threads ?? [];
+    const buttons = threadsForQuickSwitch(inventory).map(thread => {
       const chosen = active === device && (selected.status === 'valid' ? selected.threadId === thread.id : selected.status === 'none' && thread.name === 'default');
-      threads.push({ ...this.offer(card, threadButtonLabel(thread, chosen), { op: 'select', binding, threadId: thread.id }, !online), type: chosen ? 'primary' : 'default' });
-    }
-    const next = newThreadPresentation(view.threads?.length ?? 0, !online, view.stale);
-    elements.push(...buttonRows([...threads, this.offer(card, next.label, { op: 'new', binding }, next.disabled)]));
-    const overflow = (view.threads?.length ?? 0) > (card.response ? THREADS_PER_REPLY : THREADS_PER_PAGE);
+      return { ...this.offer(card, threadButtonLabel(thread, chosen), { op: 'select', binding, threadId: thread.id }, !online), type: chosen ? 'primary' : 'default' };
+    });
+    const next = newThreadPresentation(inventory.length, !online, view.stale);
+    elements.push(...buttonRows([...buttons, this.offer(card, next.label, { op: 'new', binding }, next.disabled)]));
+    const overflow = inventory.length > buttons.length;
     if (!card.response) elements.push(this.offer(card, 'Refresh threads', { op: 'refresh', binding }));
-    if (!card.response || (view.threads?.length ?? 0) > THREADS_PER_PAGE) {
+    if (!card.response || inventory.length > THREADS_PER_PAGE) {
       elements.push(this.offer(card, overflow ? 'More threads' : 'Threads & device', { op: 'detail', binding }));
     }
     if (card.expanded.has(device)) elements.push(this.offer(card, 'Collapse', { op: 'collapse', binding }));
