@@ -26,6 +26,18 @@ describe('native turn identity and evidence ledger', () => {
     const value = ledger(); value.version = '2.1.318';
     value.capabilities.delete(missing); expect(value.supported(17)).toBe(false);
   });
+  it.each(['discarded', 'refused', 'cancelled', 'completed'])('only waives a result for a rejected unstarted addition (%s)', state => {
+    for (const started of [false, true]) {
+      const value = ledger();
+      value.dispatched('original');
+      value.dispatched('extra', true, true);
+      if (started) value.observe({ type: 'command_lifecycle', command_uuid: 'extra', state: 'started' });
+      for (const command_uuid of ['original', 'extra']) value.observe({ type: 'command_lifecycle', command_uuid, state });
+      expect(value.settled('original')).toBe(false);
+      expect(value.settled('extra')).toBe(!started && state !== 'completed');
+    }
+  });
+
   it('requires matching pid, session and valid ownership', () => {
     const value = ledger(); expect(value.supported(17)).toBe(true);
     expect(value.supported(18)).toBe(false); expect(value.supported(undefined)).toBe(false);

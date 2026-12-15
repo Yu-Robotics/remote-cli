@@ -5,9 +5,11 @@ export class TurnLedger {
   session?: string;
   capabilities = new Set<string>();
   foreground?: string;
+  additionId?: string;
+  get steered(): boolean { return this.additionId !== undefined; }
   readonly inputs = new Set<string>();
   active?: string;
-  readonly turns = new Map<string, { result: boolean; terminal: boolean; started: boolean }>();
+  readonly turns = new Map<string, { result: boolean; terminal: boolean; started: boolean; rejectedBeforeStart?: boolean }>();
   readonly tools = new Map<string, string>();
   readonly tasks = new Map<string, { owner?: string; terminal: boolean }>();
   inventory?: Set<string>;
@@ -24,8 +26,9 @@ export class TurnLedger {
       && !!this.session && !this.invalid
       && ['interrupt_receipt_v1', 'msg_lifecycle_v1', 'lifecycle_wakeup_source_v1'].every(x => this.capabilities.has(x));
   }
-  dispatched(id: string, continuation = false): void {
-    if (!continuation) this.inputs.clear();
+  dispatched(id: string, continuation = false, steering = false): void {
+    if (!continuation) { this.inputs.clear(); this.additionId = undefined; }
+    if (steering) this.additionId = id;
     this.inputs.add(id);
     this.foreground = id;
     this.turns.set(id, { result: false, terminal: false, started: false });
@@ -40,15 +43,20 @@ export class TurnLedger {
     if (frame.type === 'system' && frame.subtype === 'init' && Array.isArray(frame.capabilities)) {
       this.capabilities = new Set(frame.capabilities.filter((x: unknown) => typeof x === 'string'));
     }
-    if (frame.type === 'command_lifecycle') {
+    if (frame.type === 'command_lifecycle' && !frame.parent_tool_use_id) {
       const turn = this.turns.get(frame.command_uuid);
       if (frame.state === 'started') { this.active = frame.command_uuid; if (turn) turn.started = true; }
       if (['completed', 'cancelled', 'discarded', 'refused'].includes(frame.state)) {
-        if (turn) turn.terminal = true;
+        if (turn) {
+          turn.terminal = true;
+          // Only a queued addition can be retired without ever producing a model result.
+          if (this.steered && frame.command_uuid === this.additionId && !turn.started
+            && ['discarded', 'refused', 'cancelled'].includes(frame.state)) turn.rejectedBeforeStart = true;
+        }
         if (this.active === frame.command_uuid) this.active = undefined;
       }
     }
-    if (frame.type === 'result' && !frame.parent_tool_use_id) {
+    if (frame.type === 'result' && !frame.parent_tool_use_id && (!this.steered || this.ownsLineage(frame))) {
       const ids = [frame.user_message_uuid, ...(Array.isArray(frame.user_message_uuids) ? frame.user_message_uuids : [])];
       for (const id of ids) { const turn = this.turns.get(id); if (turn) turn.result = true; }
     }
@@ -75,7 +83,17 @@ export class TurnLedger {
     }
     this.changed();
   }
-  settled(id: string): boolean { const turn = this.turns.get(id); return !!turn?.result && turn.terminal; }
+  settled(id: string): boolean {
+    const turn = this.turns.get(id);
+    return !!turn?.terminal && (turn.result || !!turn.rejectedBeforeStart && !turn.started);
+  }
+  /** One native result can cover several user inputs. Never credit a mixed batch. */
+  ownsLineage(frame: Record<string, any>): boolean {
+    const ids = frame.user_message_uuids ?? [];
+    if (!Array.isArray(ids) || (frame.user_message_uuid == null && !ids.length)) return false;
+    return (frame.user_message_uuid == null || this.inputs.has(frame.user_message_uuid))
+      && ids.every(id => typeof id === 'string' && this.inputs.has(id));
+  }
   canInterruptSchedule(ids: readonly string[], pid: number | undefined): boolean {
     // Claude treats oversized lists and malformed UUIDs as an unscoped interrupt.
     return this.supported(pid) && ids.length > 0 && ids.length <= 8

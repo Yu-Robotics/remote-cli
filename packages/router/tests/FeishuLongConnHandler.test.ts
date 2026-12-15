@@ -1810,6 +1810,29 @@ describe('FeishuLongConnHandler', () => {
   });
 
   describe('queue confirmation cards', () => {
+    it.each([
+      ['codex', true, true],
+      ['codex', false, false],
+      ['codex', undefined, false],
+      ['codex', 'true', false],
+      ['agy', true, true],
+      ['claude', true, true],
+      ['claude', undefined, false],
+      ['agy', false, false],
+      ['pi', true, false],
+    ])('offers current-turn instructions only for eligible cards (%s, %s)', (backend, canSteer, eligible) => {
+      const elements = (handler as any).createQueueConfirmationElements({
+        id: 'q-1', threadId: 't1', threadName: 'Thread', backend, canSteer,
+        preview: 'Change the scope', cwd: os.tmpdir(), pendingCount: 0, expiresAt: Date.now() + 60_000,
+      });
+      const buttons = elements.at(-1).columns.map((column: any) => column.elements[0]);
+      expect(buttons.map((button: any) => button.text.content)).toEqual(eligible
+        ? ['Add to queue', 'Add to current turn', 'Cancel'] : ['Add to queue', 'Cancel']);
+      if (eligible) expect(buttons[1].behaviors).toEqual([
+        { type: 'callback', value: { action: 'queue_steer', queueId: 'q-1', threadId: 't1' } },
+      ]);
+    });
+
     it('should use Card 2.0 column_set buttons instead of the unsupported action container', () => {
       const elements = (handler as any).createQueueConfirmationElements({
         id: 'queue-1',
@@ -4251,6 +4274,67 @@ describe('FeishuLongConnHandler', () => {
       expect(onQueueAction).toHaveBeenCalledTimes(2);
       expect(firstResult).toEqual({ toast: expect.objectContaining({ content: 'Queue confirmation sent' }) });
       expect(secondResult).toEqual({ toast: expect.objectContaining({ content: 'This queue request was already processed' }) });
+    });
+
+    it('steers once on the original device without a placeholder or queued execution', async () => {
+      const route = (handler as any).store.getCardThread('card-1');
+      route.canSteer = true;
+      handler.onQueueAction = handler.sendQueueActionFromCardAction.bind(handler);
+      const start = vi.fn();
+      handler.setOnStartStreaming(start);
+      mockBindingManager.getActiveDevice.mockResolvedValue({ deviceId: 'other-device' });
+      mockBindingManager.getUserDevices.mockResolvedValue([{ deviceId: 'device-1' }, { deviceId: 'other-device' }]);
+      mockConnectionHub.isDeviceOnline.mockReturnValue(true);
+      mockConnectionHub.sendToDevice.mockResolvedValue(true);
+      mockClient.im.message.patch.mockResolvedValue({ code: 0 });
+      const click = {
+        operator: { open_id: 'ou_123' }, context: { open_message_id: 'card-1' },
+        action: { value: { action: 'queue_steer', queueId: 'q-1', threadId: 't1' } },
+      };
+      expect(await handler.handleCardAction(click)).toEqual({
+        toast: { type: 'info', content: 'Current turn update requested' },
+      });
+      for (const action of ['steer', 'confirm', 'cancel'] as const) {
+        await expect(handler.sendQueueActionFromCardAction('ou_123', action, 'q-1', 't1', 'card-1'))
+          .resolves.toBe('already_processed');
+      }
+      expect(mockConnectionHub.sendToDevice).toHaveBeenCalledOnce();
+      expect(mockConnectionHub.sendToDevice).toHaveBeenCalledWith('device-1', expect.objectContaining({
+        type: 'command', messageId: expect.stringMatching(/^queue-steer-/),
+        content: '/queue steer q-1', openId: 'ou_123', threadId: 't1',
+      }));
+      expect(start).not.toHaveBeenCalled();
+      expect(mockClient.im.message.create).not.toHaveBeenCalled();
+      const patch = mockClient.im.message.patch.mock.calls[0][0];
+      expect(patch.path.message_id).toBe('card-1');
+      expect(patch.data.content).toContain('Current turn update requested');
+      expect(patch.data.content).not.toMatch(/queue_steer|Added to|Running/);
+      const { messageId } = mockConnectionHub.sendToDevice.mock.calls[0][1];
+      expect(handler.isSteerResponseCurrent(messageId, 'ou_123', 'device-1', 't1')).toBe(true);
+      expect(handler.isSteerResponseCurrent(messageId, 'ou_123', 'device-1')).toBe(false);
+      expect(handler.isSteerResponseCurrent(messageId, 'other', 'device-1', 't1')).toBe(false);
+      expect(handler.isSteerResponseCurrent(messageId, 'ou_123', 'other-device', 't1')).toBe(false);
+      expect(handler.isSteerResponseCurrent(messageId, 'ou_123', 'device-1', 'other')).toBe(false);
+      mockBindingManager.getCardThreadEpoch.mockReturnValue('rebound');
+      expect(handler.isSteerResponseCurrent(messageId, 'ou_123', 'device-1', 't1')).toBe(false);
+    });
+
+    it('rejects forged steering eligibility and a binding changed during dispatch', async () => {
+      handler.onQueueAction = handler.sendQueueActionFromCardAction.bind(handler);
+      mockConnectionHub.isDeviceOnline.mockReturnValue(true);
+      mockBindingManager.getUserDevices.mockResolvedValue([{ deviceId: 'device-1' }]);
+      const click = {
+        operator: { open_id: 'ou_123' }, context: { open_message_id: 'card-1' },
+        action: { value: { action: 'queue_steer', queueId: 'q-1', threadId: 't1', canSteer: true } },
+      };
+      expect(await handler.handleCardAction(click)).toMatchObject({ toast: { type: 'error' } });
+      (handler as any).store.getCardThread('card-1').canSteer = true;
+      mockBindingManager.getUserDevices.mockImplementationOnce(async () => {
+        mockBindingManager.getCardThreadEpoch.mockReturnValue('rebound');
+        return [{ deviceId: 'device-1' }];
+      });
+      expect(await handler.handleCardAction(click)).toMatchObject({ toast: { type: 'error' } });
+      expect(mockConnectionHub.sendToDevice).not.toHaveBeenCalled();
     });
 
     it('should send a queue action once and update the original card', async () => {

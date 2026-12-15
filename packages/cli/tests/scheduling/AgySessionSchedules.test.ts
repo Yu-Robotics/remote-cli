@@ -62,6 +62,33 @@ function harness(timeoutMs = 20) {
     create: (id = 'job-a', prompt = 'Equal work', admit?: () => boolean) => bridge.create(input(id, prompt), event => events.push(event), admit) };
 }
 
+it('joins one extra foreground Stop after an ordinary tool and resets at the RPC boundary', () => {
+  const h = harness();
+  expect(h.bridge.beginForegroundAddition()).toBe(false);
+  h.bridge.beginForeground();
+  h.begin();
+  h.tool({ tool: 'read_file', input: {} });
+  expect(h.bridge.beginForegroundAddition()).toBe(true);
+  expect(h.bridge.beginForegroundAddition()).toBe(false);
+  h.stop('One');
+  h.begin();
+  h.stop('Two');
+  expect(h.bridge.endForeground()).toEqual({ success: true, output: 'One\n\nTwo' });
+  h.bridge.beginForeground();
+  h.begin();
+  h.stop('Three');
+  expect(h.bridge.endForeground()).toEqual({ success: true, output: 'Three' });
+});
+
+it('does not extend foreground ownership on a qualified scheduling host', async () => {
+  const h = harness();
+  h.hook('SessionStart');
+  await h.bridge.qualify();
+  h.bridge.beginForeground();
+  expect(h.bridge.beginForegroundAddition()).toBe(false);
+  h.bridge.endForeground();
+});
+
 it('keeps full managed schedule reads out of unknown background-work tracking', () => {
   const h = harness(); h.hook('SessionStart'); h.begin();
   expect(h.tool({ tool: 'mcp_remote-cli-delegation_remote_cli_schedule_get', input: { scheduleId: 'synthetic-task' } }).decision).toEqual({ decision: 'allow' });

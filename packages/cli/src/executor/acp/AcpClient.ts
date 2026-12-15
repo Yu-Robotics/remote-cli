@@ -76,6 +76,8 @@ export interface AcpTransport {
   newSessionWithSetup?(cwd: string, mcpServers: AcpMcpServer[] | undefined, setup: AcpSessionSetup): Promise<AcpSessionResult>;
   loadSessionWithSetup?(sessionId: string, cwd: string, mcpServers: AcpMcpServer[] | undefined, setup: AcpSessionSetup): Promise<AcpSessionResult>;
   prompt(sessionId: string, blocks: AcpContentBlock[], assertCurrent?: () => void): Promise<{ stopReason: string }>;
+  /** Opt-in local write receipt for a concurrent foreground update. */
+  promptWithWriteReceipt?(sessionId: string, blocks: AcpContentBlock[], onWritten: () => void): Promise<{ stopReason: string }>;
   setConfigOption(sessionId: string, configId: string, value: string): Promise<AcpSessionResult>;
   compactSession?(sessionId: string): Promise<{ stopReason: string }>;
   deleteSession(sessionId: string): Promise<void>;
@@ -222,7 +224,15 @@ export class AcpClient implements AcpTransport {
     }
   }
 
-  async prompt(sessionId: string, blocks: AcpContentBlock[], assertCurrent?: () => void): Promise<{ stopReason: string }> {
+  prompt(sessionId: string, blocks: AcpContentBlock[], assertCurrent?: () => void): Promise<{ stopReason: string }> {
+    return this.requestPrompt(sessionId, blocks, assertCurrent);
+  }
+
+  promptWithWriteReceipt(sessionId: string, blocks: AcpContentBlock[], onWritten: () => void): Promise<{ stopReason: string }> {
+    return this.requestPrompt(sessionId, blocks, undefined, onWritten);
+  }
+
+  private async requestPrompt(sessionId: string, blocks: AcpContentBlock[], assertCurrent?: () => void, onWritten?: () => void): Promise<{ stopReason: string }> {
     if (this.sessionSetups.size) {
       this.sessionEpoch = {};
       throw new Error('ACP initial session setup is still pending.');
@@ -230,7 +240,9 @@ export class AcpClient implements AcpTransport {
     assertCurrent?.();
     if (assertCurrent) this.pinnedPromptSession = sessionId;
     try {
-      return await this.sendRequest('session/prompt', { sessionId, prompt: blocks }) as { stopReason: string };
+      const params = { sessionId, prompt: blocks };
+      return await (onWritten ? this.sendRequest('session/prompt', params, onWritten)
+        : this.sendRequest('session/prompt', params)) as { stopReason: string };
     } finally { if (assertCurrent) this.pinnedPromptSession = undefined; }
   }
 
@@ -294,7 +306,7 @@ export class AcpClient implements AcpTransport {
     this.child.kill(signal);
   }
 
-  protected sendRequest(method: string, params: unknown): Promise<unknown> {
+  protected sendRequest(method: string, params: unknown, onWritten?: () => void): Promise<unknown> {
     return new Promise((resolve, reject) => {
       const id = this.nextId++;
       // Inference may wait for tools or human input. Only control RPCs have
@@ -310,10 +322,26 @@ export class AcpClient implements AcpTransport {
           this.observedRequests.set(id, method);
           this.callbacks.onRequestDisposition(id, method, 'sent');
         }
-        this.writeLine({ jsonrpc: '2.0', id, method, params } satisfies AcpJsonRpcRequest);
+        const frame = { jsonrpc: '2.0', id, method, params } satisfies AcpJsonRpcRequest;
+        if (!onWritten) return this.writeLine(frame);
+        // A second foreground prompt needs a local write receipt independent of its RPC result.
+        // Never synthesize a native response on a failed or uncertain write.
+        const pipe = this.child.stdin;
+        if (this.destroyed || !pipe?.writable) throw new Error('ACP input is unavailable.');
+        const pending = this.pendingRequests.get(id)!;
+        const fail = () => {
+          if (!this.pendingRequests.delete(id)) return;
+          reject(new Error('ACP prompt write could not be confirmed.'));
+        };
+        pending.timer = setTimeout(fail, 5_000);
+        pipe.write(JSON.stringify(frame) + '\n', error => {
+          clearTimeout(pending.timer);
+          if (error) fail();
+          else onWritten();
+        });
       }
       catch (error) {
-        if (timer) clearTimeout(timer);
+        clearTimeout(this.pendingRequests.get(id)?.timer);
         this.pendingRequests.delete(id);
         reject(error);
       }

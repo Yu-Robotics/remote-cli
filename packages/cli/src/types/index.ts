@@ -121,6 +121,8 @@ export type Attachment = ImageBlock;
 /** Confirmation payload for a message waiting to be added to a busy thread queue. */
 export interface QueueConfirmationInfo {
   id: string;
+  /** The CLI has pinned this text to the current foreground execution. */
+  canSteer?: boolean;
   threadId: string;
   threadName: string;
   backend: string;

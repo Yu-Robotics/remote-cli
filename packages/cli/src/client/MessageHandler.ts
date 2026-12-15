@@ -27,7 +27,7 @@ import { ThreadExecutorPool } from '../thread/ThreadExecutorPool';
 import { ThreadManager } from '../thread/ThreadManager';
 import { DEFAULT_THREAD_NAME } from '../thread/types';
 import { isDelegationEnabled } from '../thread/DelegationSettings';
-import type { AgyHumanConfirmation, ExecuteOptions, ExecuteResult, ExecutorContextUsage, ExecutorGoalRunRequest, IExecutor } from '../executor/IExecutor';
+import type { AgyHumanConfirmation, ExecuteOptions, ExecuteResult, ExecutorContextUsage, ExecutorGoalRunRequest, IExecutor, SteerResult } from '../executor/IExecutor';
 import type { ManagedToolConnection } from '../managed/contract';
 import { formatGoal, GOAL_USAGE, parseGoalCommand } from './GoalCommand';
 import { createExecutor } from '../executor';
@@ -149,9 +149,15 @@ interface QueuedCommand {
   humanSource?: IncomingMessage['humanSource'];
 }
 
+// Each native execution attempt has a distinct identity, even within one command.
+interface SteeringAttempt {
+  attempted: boolean;
+}
+
 interface PendingQueueConfirmation {
   info: QueueConfirmationInfo;
   command: QueuedCommand;
+  steer?: { attempt: SteeringAttempt; target: string };
 }
 
 interface HostOccurrence {
@@ -174,7 +180,9 @@ interface WaitingHostOccurrence {
 }
 
 interface ActiveThreadOperation {
+  steering?: SteeringAttempt;
   messageId?: string;
+  binding?: DeviceBinding;
   recoverable?: boolean;
   responseSent?: boolean;
   token: symbol;
@@ -1141,11 +1149,14 @@ export class MessageHandler {
           messageId,
           executor,
           message.humanSource,
+          !workingDirectory && !message.fileIds?.length,
         );
         const scheduled = this.hostWaiters.get(resolvedThreadId)?.length ?? 0;
         this.sendResponse(messageId, resolvedThreadId, {
           success: false,
-          output: (queuePaused
+          output: (queueConfirmation.canSteer
+            ? `${backendDisplayName(queueConfirmation.backend)} is working in "${thread.name}". Choose how to handle your message below.`
+            : queuePaused
             ? `⏸️ Queue paused after a failed task. Confirm whether to add this message to the queue for "${thread.name}". Use /queue continue to resume, or /queue clear to discard pending messages.`
             : `⏳ Thread "${thread.name}" ${threadBusy ? 'is busy' : 'has pending queued messages'}. Confirm whether to add this message to its queue.`)
             + (scheduled ? `\nScheduled occurrences waiting: ${scheduled}.` : ''),
@@ -1964,6 +1975,21 @@ You can also use natural language commands to control Claude Code CLI.`,
     return false;
   }
 
+  private currentSteerTarget(command: QueuedCommand, executor: IExecutor): PendingQueueConfirmation['steer'] {
+    const { threadId, openId } = command;
+    const active = this.activeThreadOperations.get(threadId);
+    if (!openId || !active?.recoverable || !active.messageId || active.responseSent || active.cancellation.signal.aborted
+      || this.messageOpenIds.get(active.messageId) !== openId || !this.queueBindingMatches({ binding: active.binding, openId })
+      || !active.steering || !['codex', 'agy', 'claude'].includes(this.threadPool.getBackendKey(threadId)) || !executor.steerTurn
+      || executor.hasPendingCancellation?.() || executor.hasUncertainShutdown?.() || executor.isGoalRunning?.()
+      || executor.hasPendingScheduleMutation?.() || executor.hasActiveNativeScheduledOccurrence?.()
+      || this.hostOccurrences.has(threadId) || this.abortOperations.has(threadId) || this.pausedQueues.has(threadId)
+      || this.delegation.hasAmbiguousInput(threadId) || this.delegation.waitingExecutor(threadId) || executor.isWaitingInput?.()
+      || command.attachments?.length || !command.content.trim() || this.fileInbox?.hasClaim(command.messageId)) return;
+    const target = executor.getSteerTarget?.();
+    if (target) return { attempt: active.steering, target };
+  }
+
   private createQueueConfirmation(
     threadId: string,
     threadName: string,
@@ -1973,11 +1999,15 @@ You can also use natural language commands to control Claude Code CLI.`,
     messageId: string,
     executor: IExecutor,
     humanSource?: IncomingMessage['humanSource'],
+    plainText = false,
   ): QueueConfirmationInfo {
     this.removeExpiredQueueConfirmations();
     const id = uuidv4();
+    const command = { messageId, threadId, content, attachments, openId, binding: this.scheduleBinding, humanSource };
+    const steer = plainText ? this.currentSteerTarget(command, executor) : undefined;
     const info: QueueConfirmationInfo = {
       id,
+      ...(steer && { canSteer: true }),
       threadId,
       threadName,
       backend: this.threadPool.getBackendKey(threadId),
@@ -1986,10 +2016,7 @@ You can also use natural language commands to control Claude Code CLI.`,
       pendingCount: this.threadQueues.get(threadId)?.length ?? 0,
       expiresAt: Date.now() + QUEUE_CONFIRMATION_TTL_MS,
     };
-    this.pendingQueueConfirmations.set(id, {
-      info,
-      command: { messageId, threadId, content, attachments, openId, binding: this.scheduleBinding, humanSource },
-    });
+    this.pendingQueueConfirmations.set(id, { info, command, steer });
     setTimeout(() => {
       const pending = this.pendingQueueConfirmations.get(id);
       if (pending && pending.info.expiresAt <= Date.now()) {
@@ -2011,7 +2038,7 @@ You can also use natural language commands to control Claude Code CLI.`,
     }
   }
 
-  private queueBindingMatches(command: QueuedCommand): boolean {
+  private queueBindingMatches(command: Pick<QueuedCommand, 'binding' | 'openId'>): boolean {
     const binding = this.scheduleBinding;
     if (!binding) return !command.binding;
     return command.binding?.deviceId === binding.deviceId && command.binding.epoch === binding.epoch
@@ -2077,21 +2104,44 @@ You can also use natural language commands to control Claude Code CLI.`,
     const action = parts[1]?.toLowerCase();
     const id = parts[2];
 
-    if (action === 'confirm' && id) {
+    if ((action === 'confirm' || action === 'steer') && id) {
       const pending = this.pendingQueueConfirmations.get(id);
-      const currentCwd = this.threadPool.getExecutor(threadId).getCurrentWorkingDirectory();
       if (!pending || pending.info.threadId !== threadId || !this.queueBindingMatches(pending.command)
-        || (pending.command.openId && pending.command.openId !== this.getMessageOpenId(messageId))) {
+        || (pending.command.openId && pending.command.openId !== this.messageOpenIds.get(messageId))
+        || (action === 'steer' && (!pending.steer || parts.length !== 3))) {
         this.sendResponse(messageId, threadId, { success: false, error: 'Queue confirmation is no longer valid. The message was not queued.' });
         return;
       }
+      const executor = this.threadPool.getExecutor(threadId);
+      const currentCwd = executor.getCurrentWorkingDirectory();
       if (pending.info.expiresAt <= Date.now() || pending.info.backend !== this.threadPool.getBackendKey(threadId) || pending.info.cwd !== currentCwd) {
-        if (pending) this.fileInbox?.release(pending.command.messageId);
+        this.fileInbox?.release(pending.command.messageId);
         this.pendingQueueConfirmations.delete(id);
         this.sendResponse(messageId, threadId, { success: false, error: 'Queue confirmation is no longer valid. The message was not queued.' });
         return;
       }
       this.pendingQueueConfirmations.delete(id);
+      if (action === 'steer') {
+        const current = this.currentSteerTarget(pending.command, executor);
+        this.fileInbox?.release(pending.command.messageId);
+        const name = backendDisplayName(pending.info.backend);
+        let result: SteerResult = 'unavailable';
+        if (current && current.attempt === pending.steer?.attempt && current.target === pending.steer.target && executor.steerTurn) {
+          // Consume the choice before dispatch. A lost reply must never lead to a second submission.
+          current.attempt.attempted = true;
+          try { result = await executor.steerTurn(current.target, pending.command.content); }
+          catch { result = 'unknown'; }
+        }
+        if (this.queueAwaitingRegistration || !this.queueBindingMatches(pending.command) || this.isDestroyed) return;
+        this.sendResponse(messageId, threadId, result === 'accepted'
+          ? { success: true, output: `${name} accepted your instruction for the original turn. Follow progress on its execution card.` }
+          : result === 'submitted'
+          ? { success: true, output: `Instruction sent to ${name}. It may take effect after the current reply. Follow the original execution card.` }
+          : { success: false, error: result === 'unknown'
+            ? `${name} delivery could not be confirmed. Check the original task before resending. No retry or queue entry was created.`
+            : `The original ${name} turn is no longer available for instructions. Nothing was sent or queued.` }, true);
+        return;
+      }
       const queue = this.threadQueues.get(threadId) ?? [];
       if (queue.length >= MAX_THREAD_QUEUE_LENGTH) {
         this.fileInbox?.release(pending.command.messageId);
@@ -2347,7 +2397,7 @@ You can also use natural language commands to control Claude Code CLI.`,
     const token = Symbol(threadId);
     let resolveDone!: () => void;
     const done = new Promise<void>((resolve) => { resolveDone = resolve; });
-    this.activeThreadOperations.set(threadId, { token, done, resolveDone, messageId, recoverable, cancellation: new AbortController() });
+    this.activeThreadOperations.set(threadId, { token, done, resolveDone, messageId, recoverable, binding: this.scheduleBinding, cancellation: new AbortController() });
     if (modelCommand) this.threadPool.setThreadBusy(threadId, true, token);
     else this.threadPool.setThreadBusy(threadId, true);
     return token;
@@ -3186,6 +3236,7 @@ You can also use natural language commands to control Claude Code CLI.`,
         showState('Working');
         scope?.beginExecution(continuationResults.map(task => task.taskId));
         const launchRevision = scope?.getLaunchRevision();
+        const steering = { attempted: false };
         if (!recoverHumanTurn && (scope || scheduleScope)) retireActivation = delegationBridge?.activate((name, args, callId) => {
           if (!active || !isCurrent()) return Promise.reject(new Error('The coordinator execution has ended'));
           if (name.startsWith('remote_cli_schedule_') && scheduleScope) return scheduleScope.invoke(name, args);
@@ -3256,9 +3307,11 @@ You can also use natural language commands to control Claude Code CLI.`,
             guardedOptions.agyHumanMessage = true;
             agyHumanMessage = false;
           }
+          if (operation && !guidedGoal && !recoverHumanTurn) operation.steering = steering;
           const result = guidedGoal
             ? await executor.executeGoal!(guidedGoal, guardedOptions)
             : recoverHumanTurn ? await recoverHumanTurn(prompt, guardedOptions) : await executor.execute(guidedPrompt, guardedOptions);
+          if (operation?.steering === steering) delete operation.steering;
           if (goalRequest && !streamedAny && result.output) guardedOptions.onStream?.(result.output);
           executionMetadata = mergeReportedExecutionMetadata(launchMetadata, captureExecutionMetadata(executor, backend));
           capturedMetadata = true;
@@ -3302,9 +3355,10 @@ You can also use natural language commands to control Claude Code CLI.`,
           activity.clear();
           retireActivation?.();
           if (!finished) scope?.finishExecution(false);
-          // Both goal activation and AGY recovery require a fresh user request to retry.
+          if (operation?.steering === steering) delete operation.steering;
+          // Replaying only the original prompt would silently drop a submitted correction.
           await scheduleScope?.drain();
-          mayRetry = !recoverHumanTurn && !goalRequest && !scheduleScope?.hasSideEffects && (!scope || scope.getLaunchRevision() === launchRevision);
+          mayRetry = !steering.attempted && !recoverHumanTurn && !goalRequest && !scheduleScope?.hasSideEffects && (!scope || scope.getLaunchRevision() === launchRevision);
         }
       };
 

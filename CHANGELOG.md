@@ -13,6 +13,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 - Corrected deployment, protocol, security, backend-switching, and release instructions; marked superseded plans and test reports as historical.
 
+## [1.6.341] - 2026-12-15
+
+### Fixed
+- Recover missing AGY foreground reply text after a current-turn addition when verified native replies match the visible stream. Preserve Markdown and avoid replaying text already sent to the execution card.
+
+## [1.6.340] - 2026-12-15
+
+### Added
+- Extend the Feishu current-turn action to eligible Claude Code and AGY foreground chats. Keep native follow-up responses on the original execution card and distinguish dispatch from confirmed acceptance.
+- Pin each choice to its execution attempt and suppress automatic prompt replay after a steering attempt.
+
+## [1.6.339] - 2026-12-15
+
+### Added
+- Let the Feishu queue card send a plain-text follow-up to the original running Codex turn via `turn/steer`. Each choice is single-use. Stale or unconfirmed requests never start a new turn or silently enter the queue.
+
 ## [1.6.338] - 2026-12-15
 
 ### Fixed

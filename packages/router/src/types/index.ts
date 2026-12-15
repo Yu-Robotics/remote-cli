@@ -234,6 +234,7 @@ export interface QueueStartedInfo {
 /** Confirmation payload for a message waiting to be added to a busy thread queue. */
 export interface QueueConfirmationInfo {
   id: string;
+  canSteer?: boolean;
   threadId: string;
   threadName: string;
   backend: string;
@@ -242,6 +243,12 @@ export interface QueueConfirmationInfo {
   pendingCount: number;
   expiresAt: number;
 }
+
+export function canSteerQueue(info: QueueConfirmationInfo): boolean {
+  return info.canSteer === true && ['codex', 'claude', 'agy'].includes(info.backend);
+}
+
+export const QUEUE_STEER_ID_PREFIX = 'queue-steer-';
 
 // Tool use information
 export interface ToolUseInfo {

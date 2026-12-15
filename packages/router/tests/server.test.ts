@@ -1095,11 +1095,18 @@ describe('RouterServer', () => {
       expect(mockFeishuHandler.markQueueCardStarted).not.toHaveBeenCalled();
     });
 
-    it('associates only the actual button page with the queue request on the original thread', async () => {
+    it.each([
+      { backend: 'codex', canSteer: true, expected: true },
+      { backend: 'codex', canSteer: undefined, expected: undefined },
+      { backend: 'claude', canSteer: true, expected: true },
+      { backend: 'agy', canSteer: true, expected: true },
+      { backend: 'agy', canSteer: undefined, expected: undefined },
+      { backend: 'kimi', canSteer: true, expected: undefined },
+    ])('associates only the actual button page with the queue request on the original thread ($backend, $canSteer)', async ({ backend, canSteer, expected }) => {
       const send = await connect();
       await mockFeishuHandler.setOnStartStreaming.mock.calls[0][0]('request', 'user-1', 'root', 'device-1', 'thread-1');
       const response = { type: 'response', messageId: 'request', openId: 'user-1', success: false,
-        queueConfirmation: { id: 'queued', threadId: 'thread-1' } };
+        queueConfirmation: { id: 'queued', threadId: 'thread-1', backend, canSteer } };
       await send({ ...response, threadId: 'other-thread' });
       expect(mockFeishuHandler.finalizeStreamingMessage).not.toHaveBeenCalled();
       mockFeishuHandler.finalizeStreamingMessage.mockImplementationOnce(async (...args: any[]) => {
@@ -1110,6 +1117,30 @@ describe('RouterServer', () => {
       expect(store.getCardThread('buttons')).toMatchObject({ deviceId: 'device-1', openId: 'user-1', threadId: 'thread-1',
         epoch: store.getCardThreadEpoch('user-1', 'device-1'), queueId: 'queued' });
       expect(store.getCardThread('root')?.queueId).toBeUndefined();
+      expect(store.getCardThread('root')?.canSteer).toBeUndefined();
+      expect(store.getCardThread('buttons')?.canSteer).toBe(expected);
+    });
+
+    it('delivers only authorized steering results as plain text to the original owner', async () => {
+      const send = await connect();
+      mockBindingManager.getActiveDevice.mockResolvedValue({ deviceId: 'other-device' });
+      mockFeishuHandler.isSteerResponseCurrent = vi.fn((id: string, owner: string, device: string, thread: string) =>
+        ['queue-steer-ok', 'queue-steer-error'].includes(id)
+        && owner === 'user-1' && device === 'device-1' && thread === 'thread-1');
+      const reply = { type: 'response', messageId: 'queue-steer-ok', openId: 'user-1',
+        threadId: 'thread-1', success: true, output: 'Instruction accepted' };
+      await send({ ...reply, openId: 'other-user' });
+      await send({ ...reply, threadId: 'other-thread' });
+      await send({ ...reply, messageId: 'queue-steer-expired' });
+      await send({ ...started, messageId: reply.messageId });
+      expect(mockFeishuHandler.sendMessage).not.toHaveBeenCalled();
+      await send(reply);
+      await send({ ...reply, messageId: 'queue-steer-error', success: false, output: undefined, error: 'Turn already ended' });
+      expect(mockFeishuHandler.sendMessage).toHaveBeenCalledTimes(2);
+      expect(mockFeishuHandler.sendMessage).toHaveBeenNthCalledWith(1, 'user-1', expect.stringContaining('Instruction accepted'));
+      expect(mockFeishuHandler.sendMessage).toHaveBeenNthCalledWith(2, 'user-1', expect.stringContaining('Turn already ended'));
+      expect(mockFeishuHandler.sendStreamingStart).not.toHaveBeenCalled();
+      expect(mockFeishuHandler.finalizeStreamingMessage).not.toHaveBeenCalled();
     });
 
     it('holds early output and completion until card creation finishes without blocking another thread', async () => {

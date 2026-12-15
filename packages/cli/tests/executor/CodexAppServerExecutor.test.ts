@@ -186,6 +186,115 @@ describe('CodexAppServerExecutor', () => {
 
   const sessionPointer = () => path.join(tempHome, '.remote-cli', 'codex-sessions', 'remote-thread.json');
 
+  describe('native turn steering', () => {
+    const finish = (status = 'completed') => transport.emit({ method: 'turn/completed',
+      params: { threadId: transport.nextThreadId, turn: { id: transport.nextTurnId, status } } });
+
+    async function begin() {
+      const done = executor.execute('Original task');
+      await vi.waitFor(() => expect(executor.getSteerTarget()).toBeTruthy());
+      return { done, target: executor.getSteerTarget()! };
+    }
+
+    it('sends one text input synchronously on the existing turn and never exposes the handle', async () => {
+      const { done, target } = await begin();
+      expect(target).not.toBe(transport.nextTurnId);
+      transport.emit({ method: 'turn/started', params: { threadId: transport.nextThreadId, turn: { id: transport.nextTurnId } } });
+      expect(executor.getSteerTarget()).toBe(target);
+      const start = vi.spyOn(transport, 'start');
+      const request = vi.spyOn(transport, 'request').mockResolvedValueOnce({ turnId: transport.nextTurnId });
+      const text = '  Keep the original format.\nUse two lines.  ';
+      const delivery = executor.steerTurn(target, text);
+      expect(request).toHaveBeenCalledWith('turn/steer', {
+        threadId: transport.nextThreadId, expectedTurnId: transport.nextTurnId,
+        input: [{ type: 'text', text, text_elements: [] }],
+      }, 5_000, true);
+      await expect(delivery).resolves.toBe('accepted');
+      expect(executor.getSteerTarget()).toBe(target);
+      expect(executor.isBusy()).toBe(true);
+      expect(start).not.toHaveBeenCalled();
+      expect(request).toHaveBeenCalledOnce();
+      finish();
+      await expect(done).resolves.toMatchObject({ success: true });
+      expect(executor.getSteerTarget()).toBeUndefined();
+    });
+
+    it('requires the start reply and retires handles even when native IDs repeat', async () => {
+      const gate = deferred<void>();
+      const original = transport.request.bind(transport);
+      vi.spyOn(transport, 'request').mockImplementation(async (method, params) => {
+        const reply = await original(method, params);
+        if (method === 'turn/start') await gate.promise;
+        return reply;
+      });
+      const done = executor.execute('First task');
+      await vi.waitFor(() => expect(transport.requests.some(r => r.method === 'turn/start')).toBe(true));
+      transport.emit({ method: 'turn/started', params: { threadId: transport.nextThreadId, turn: { id: transport.nextTurnId } } });
+      expect(executor.getSteerTarget()).toBeUndefined();
+      gate.resolve();
+      await vi.waitFor(() => expect(executor.getSteerTarget()).toBeTruthy());
+      const first = executor.getSteerTarget()!;
+      finish();
+      await done;
+      const next = await begin();
+      expect(next.target).not.toBe(first);
+      await expect(executor.steerTurn(first, 'Stale')).resolves.toBe('unavailable');
+      await expect(executor.steerTurn(next.target, '  ')).resolves.toBe('unavailable');
+      transport.emit({ method: 'turn/started', params: { threadId: transport.nextThreadId, turn: { id: 'different' } } });
+      transport.emit({ method: 'turn/started', params: { threadId: transport.nextThreadId, turn: { id: transport.nextTurnId } } });
+      await expect(executor.steerTurn(next.target, 'Changed')).resolves.toBe('unavailable');
+      expect(transport.requests.some(r => r.method === 'turn/steer')).toBe(false);
+      finish();
+      await next.done;
+    });
+
+    it.each(['item/tool/requestUserInput', 'item/permissions/requestApproval'])('withholds steering during %s', async method => {
+      const { done, target } = await begin();
+      transport.emit({ id: 71, method, params: { threadId: transport.nextThreadId, turnId: transport.nextTurnId } });
+      expect(executor.isWaitingInput()).toBe(true);
+      expect(executor.getSteerTarget()).toBeUndefined();
+      await expect(executor.steerTurn(target, 'Not an answer')).resolves.toBe('unavailable');
+      expect(transport.requests.some(r => r.method === 'turn/steer')).toBe(false);
+      transport.emit({ method: 'serverRequest/resolved', params: { requestId: 71 } });
+      expect(executor.getSteerTarget()).toBe(target);
+      finish();
+      await done;
+    });
+
+    it('refuses a stopped transport and remains unavailable from abort until the terminal', async () => {
+      const { done, target } = await begin();
+      transport.running = false;
+      await expect(executor.steerTurn(target, 'Offline')).resolves.toBe('unavailable');
+      expect(transport.running).toBe(false);
+      transport.running = true;
+      const abort = executor.abort();
+      expect(executor.getSteerTarget()).toBeUndefined();
+      await abort;
+      await expect(executor.steerTurn(target, 'Too late')).resolves.toBe('unavailable');
+      expect(transport.requests.some(r => r.method === 'turn/steer')).toBe(false);
+      finish('interrupted');
+      await expect(done).resolves.toMatchObject({ success: false });
+    });
+
+    it.each(['missing ID', 'wrong ID', 'lost reply', 'timeout'])('never retries ambiguous delivery: %s', async scenario => {
+      const { done, target } = await begin();
+      const request = vi.spyOn(transport, 'request');
+      if (scenario === 'timeout') request.mockReturnValueOnce(deferred<void>().promise);
+      else if (scenario === 'lost reply') request.mockRejectedValueOnce(new Error('Synthetic disconnect'));
+      else request.mockResolvedValueOnce(scenario === 'missing ID' ? {} : { turnId: 'other' });
+      vi.useFakeTimers();
+      try {
+        const delivery = executor.steerTurn(target, 'One instruction');
+        await vi.advanceTimersByTimeAsync(5_000);
+        await expect(delivery).resolves.toBe('unknown');
+        expect(request).toHaveBeenCalledOnce();
+        expect(request.mock.calls[0][0]).toBe('turn/steer');
+      } finally { vi.useRealTimers(); }
+      finish();
+      await expect(done).resolves.toMatchObject({ success: true });
+    });
+  });
+
   async function establishSession() {
     const first = executor.execute('Establish the original conversation');
     await vi.waitFor(() => expect(transport.requests.some(request => request.method === 'turn/start')).toBe(true));
@@ -205,6 +314,8 @@ describe('CodexAppServerExecutor', () => {
     const saved = await fs.readFile(sessionPointer());
     const turn = executor.execute('Scheduled check', { hostScheduleSessionId: sessionId });
     await vi.waitFor(() => expect(transport.requests.map(r => r.method)).toEqual(['thread/resume', 'turn/start']));
+    expect(executor.getSteerTarget()).toBeUndefined();
+    await expect(executor.steerTurn(transport.nextTurnId, 'Scheduled')).resolves.toBe('unavailable');
     const [resume, start] = transport.requests;
     expect(resume.params).toMatchObject({ threadId: sessionId, sandbox: 'read-only', approvalPolicy: 'on-request' });
     const mcp = resume.params.config['mcp_servers.remote_cli_delegation'];

@@ -1010,6 +1010,16 @@ export class AgyExecutor implements IExecutor {
 
   isProcessRunning(): boolean { return !!this.acp?.running; }
   isBusy(): boolean { return this.isProcessing || this.transitioning || this.shutdownUncertain || !!this.acp?.busy; }
+  getSteerTarget(): string | undefined {
+    if (!this.isProcessing || this.isDestroyed || this.transitioning || this.shutdownUncertain || this.retiringSelection
+      || this.delegationWorker || this.settingsBlocked || this.scheduleOwner || !this.conversationId
+      || this.acp?.sessionId !== this.conversationId) return;
+    return this.acp.getSteerTarget();
+  }
+  async steerTurn(target: string, text: string): Promise<'submitted' | 'unavailable' | 'unknown'> {
+    if (!target || target !== this.getSteerTarget()) return 'unavailable';
+    return this.acp!.steerTurn(target, text);
+  }
   hasUncertainShutdown(): boolean { return this.shutdownUncertain; }
   isWaitingInput(): boolean { return this.acp?.isWaitingInput() ?? false; }
   requiresAuthenticatedInput(): boolean { return this.acp?.requiresAuthenticatedInput ?? false; }

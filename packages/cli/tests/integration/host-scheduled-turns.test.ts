@@ -115,12 +115,14 @@ async function fixture(root: string, backend: Backend, executorFactory?: Executo
       throw new Error('Host-timed creation called the native schedule provider');
     });
     const nativeManagement = vi.fn();
+    const steerTurn = vi.fn(async (_target: string, _text: string) => backend === 'codex' ? 'accepted' as const : 'submitted' as const);
     const managedCreates: { status: string; scheduleId?: string; error?: string }[] = [];
     const factory: ExecutorFactory = (_guard, effective, cwd, id) => {
       if (!cwd || !id) throw new Error('Missing executor thread');
       const selected = () => readFileSync(selection(id), 'utf8');
       let connection: ManagedToolConnection | undefined;
       return {
+        getSteerTarget: () => 'fixture-turn', steerTurn,
         configureManagedTools: async value => { connection = value; },
         getSessionId: () => selected(),
         getCurrentWorkingDirectory: () => cwd,
@@ -326,7 +328,7 @@ async function fixture(root: string, backend: Backend, executorFactory?: Executo
     return { create, command, request, catalog, receipt, settleDelivery, expectTurn, turns, acks, checked, sessionId, thread, feishu, close, sendFollowUp, sendText,
       cardRoute: (cardId: string) => store.getCardThread(cardId),
       selectThread: () => store.setDeviceThreadSelection(openId, deviceId, thread.id),
-      nativeCreate, nativeManagement, managedCreates,
+      nativeCreate, nativeManagement, managedCreates, steerTurn,
       get bindingEpoch() { return store.getCardThreadEpoch(openId, deviceId, 'schedule'); },
       switchDevices: async () => {
         const binding = store.getUserBinding(openId)!;
@@ -534,6 +536,53 @@ describe('Host-timed scheduled turns over the local Router', () => {
     ]);
     expect(JSON.parse(await readFile(pointer, 'utf8')).id).toBe(h.sessionId);
   }, 15_000);
+
+  it.each(['codex', 'agy', 'claude'] as const)('steers foreground %s chat through the queue card while preserving a pending timer', async backend => {
+    const h = f = await fixture(root, backend);
+    expect(await h.selectThread()).toBe(true);
+    await h.create('cron "1 8 * * *" --tz UTC');
+    const reply = h.holdReply();
+    try {
+      await h.sendText('Hold the thread');
+      await vi.waitFor(() => expect(h.turns).toHaveLength(1), wait);
+      await advanceTo(hour + minute);
+      const { receiver, messageId } = await h.sendText(followUp);
+      const card = 'card-' + messageId;
+      await vi.waitFor(() => expect(h.cardRoute(card)?.canSteer).toBe(true), wait);
+      const id = h.cardRoute(card)!.queueId!;
+      vi.spyOn(receiver['client'].im.message, 'patch').mockResolvedValue({ code: 0 });
+      h.feishu.isSteerResponseCurrent.mockImplementation(receiver.isSteerResponseCurrent.bind(receiver));
+      expect(await receiver.sendQueueActionFromCardAction(openId, 'steer', id, h.thread.id, card)).toBe('sent');
+      await vi.waitFor(() => expect(h.feishu.sendMessage).toHaveBeenCalledWith(openId,
+        expect.stringContaining(backend === 'codex' ? 'accepted your instruction' : 'Instruction sent to')), wait);
+      expect(h.steerTurn).toHaveBeenCalledWith('fixture-turn', followUp);
+      expect(h.steerTurn).toHaveBeenCalledOnce();
+      expect(h.turns).toHaveLength(1);
+    } finally {
+      reply.release();
+    }
+    await vi.waitFor(() => expect(h.resultAttempts).toHaveLength(1), wait);
+    expect(h.turns.map(turn => turn.prompt)).toEqual([expect.stringContaining('Hold the thread'), task]);
+  });
+
+  it.each(['codex', 'agy', 'claude'] as const)('never offers instructions during an active %s timer', async backend => {
+    const h = f = await fixture(root, backend);
+    expect(await h.selectThread()).toBe(true);
+    await h.create('cron "1 8 * * *" --tz UTC');
+    const reply = h.holdReply();
+    try {
+      await advanceTo(hour + minute);
+      await vi.waitFor(() => expect(h.turns).toHaveLength(1), wait);
+      const { messageId } = await h.sendText(followUp);
+      const card = 'card-' + messageId;
+      await vi.waitFor(() => expect(h.cardRoute(card)?.queueId).toBeTruthy(), wait);
+      expect(h.cardRoute(card)?.canSteer).toBeUndefined();
+      expect(h.steerTurn).not.toHaveBeenCalled();
+    } finally {
+      reply.release();
+    }
+    await vi.waitFor(() => expect(h.resultAttempts).toHaveLength(1), wait);
+  });
 
   it('runs each due schedule once in FIFO order around a confirmed chat after a long wait', async () => {
     const h = f = await fixture(root, 'codex');

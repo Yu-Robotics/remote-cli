@@ -13,7 +13,7 @@ import * as lark from '@larksuiteoapi/node-sdk';
 import { v4 as uuidv4 } from 'uuid';
 import { BindingManager, type DeviceEnrollmentBoundary } from '../binding/BindingManager';
 import { ConnectionHub } from '../websocket/ConnectionHub';
-import { MAX_THREADS, MessageType, ThreadSummary, Attachment, QueueConfirmationInfo } from '../types';
+import { MAX_THREADS, MessageType, ThreadSummary, Attachment, QueueConfirmationInfo, canSteerQueue, QUEUE_STEER_ID_PREFIX } from '../types';
 import type { ExecutionMetadata, ActivityProgressInfo } from '../types';
 import { ACTIVITY_ELEMENT_ID, createActivityElement, parseActivityProgress } from '../utils/ActivityProgress';
 import { TOOL_CALL_ELEMENT_PREFIX } from '../utils/ToolFormatter';
@@ -32,6 +32,8 @@ import { CommandMenu, commandMenuHeader } from './CommandMenu';
 import { DevicePicker, devicePickerHeader } from './DevicePicker';
 import { isRetiredMachineCommand, RETIRED_MACHINE_COMMAND_MESSAGE } from './RetiredCommands';
 import { CARD_TABLE_LIMIT, countCardTables, isCardMarkdownParseError, isCardTableLimitError, limitCardTables, plainTextCard, prepareTableElements } from '../utils/CardTables';
+
+type QueueAction = 'confirm' | 'steer' | 'cancel';
 
 /**
  * Feishu Long Connection Handler configuration
@@ -163,7 +165,11 @@ export class FeishuLongConnHandler {
   private messageLocks: Map<string, Promise<any>> = new Map();
   private queueCardDecisions = new Map<string, Promise<void>>();
   // Prevent repeated clicks on the same queue confirmation card from sending duplicate commands.
-  private queueActionStates = new Map<string, { sent: Promise<void>; processedAt: number }>();
+  private queueActionStates = new Map<string, {
+    sent: Promise<void>;
+    processedAt: number;
+    steer?: { messageId: string; openId: string; deviceId: string; threadId: string; epoch: string };
+  }>();
   private readonly QUEUE_ACTION_STATE_TTL_MS = 24 * 60 * 60 * 1000;
   // Pattern to match tool use separator lines
   private readonly TOOL_USE_PATTERN = /─+ TOOL USE ─+/;
@@ -273,7 +279,7 @@ export class FeishuLongConnHandler {
   onAutomaticFileEnrollment?: (openId: string, cardId: string, payload: unknown) => Promise<string>;
   onTipsAction?: (openId: string, cardId: string, payload: unknown) => Promise<string>;
   onUserActivity?: (openId: string) => Promise<void>;
-  onQueueAction?: (openId: string, action: 'confirm' | 'cancel', queueId: string, threadId: string, cardMessageId?: string) => Promise<'sent' | 'already_processed'>;
+  onQueueAction?: (openId: string, action: QueueAction, queueId: string, threadId: string, cardMessageId?: string) => Promise<'sent' | 'already_processed'>;
 
   /**
    * Callback invoked after a user switches to a different device.
@@ -2370,6 +2376,13 @@ Examples:
   }
 
   private createQueueConfirmationElements(info: QueueConfirmationInfo): any[] {
+    const button = (action: QueueAction, content: string) => ({
+      tag: 'column', width: 'auto',
+      elements: [{
+        tag: 'button', text: { tag: 'plain_text', content }, type: action === 'confirm' ? 'primary' : 'default',
+        behaviors: [{ type: 'callback', value: { action: `queue_${action}`, queueId: info.id, threadId: info.threadId } }],
+      }],
+    });
     const preview = escapeCardText(info.preview).trim() || 'Message preview unavailable';
     const context = `<text_tag color='orange'>Awaiting confirmation</text_tag> · ${escapeCardText(info.threadName)} · ${escapeCardText(info.backend)}\n`
       + `Queued: ${Number.isSafeInteger(info.pendingCount) && info.pendingCount >= 0 ? info.pendingCount : 'Unknown'} · Directory: \`${escapeCardText(info.cwd)}\`\n`
@@ -2382,30 +2395,9 @@ Examples:
         tag: 'column_set',
         flex_mode: 'stretch',
         columns: [
-          {
-            tag: 'column',
-            width: 'auto',
-            elements: [
-              {
-                tag: 'button',
-                text: { tag: 'plain_text', content: 'Add to queue' },
-                type: 'primary',
-                behaviors: [{ type: 'callback', value: { action: 'queue_confirm', queueId: info.id, threadId: info.threadId } }],
-              },
-            ],
-          },
-          {
-            tag: 'column',
-            width: 'auto',
-            elements: [
-              {
-                tag: 'button',
-                text: { tag: 'plain_text', content: 'Cancel' },
-                type: 'default',
-                behaviors: [{ type: 'callback', value: { action: 'queue_cancel', queueId: info.id, threadId: info.threadId } }],
-              },
-            ],
-          },
+          button('confirm', 'Add to queue'),
+          ...(canSteerQueue(info) ? [button('steer', 'Add to current turn')] : []),
+          button('cancel', 'Cancel'),
         ],
       },
     ];
@@ -2647,11 +2639,12 @@ Examples:
       }
     }
 
-    if ((parsed.action === 'queue_confirm' || parsed.action === 'queue_cancel') && parsed.queueId && parsed.threadId) {
+    if ((parsed.action === 'queue_confirm' || parsed.action === 'queue_steer' || parsed.action === 'queue_cancel') && parsed.queueId && parsed.threadId) {
       try {
+        const action = parsed.action === 'queue_confirm' ? 'confirm' : parsed.action === 'queue_steer' ? 'steer' : 'cancel';
         const queueActionResult = await this.onQueueAction?.(
           openId,
-          parsed.action === 'queue_confirm' ? 'confirm' : 'cancel',
+          action,
           parsed.queueId,
           parsed.threadId,
           data?.context?.open_message_id,
@@ -2660,7 +2653,9 @@ Examples:
           return { toast: { type: 'info', content: 'This queue request was already processed' } };
         }
         if (queueActionResult !== 'sent') throw new Error('Queue action unavailable.');
-        return { toast: { type: 'info', content: parsed.action === 'queue_confirm' ? 'Queue confirmation sent' : 'Queue cancellation sent' } };
+        const content = action === 'steer' ? 'Current turn update requested'
+          : action === 'confirm' ? 'Queue confirmation sent' : 'Queue cancellation sent';
+        return { toast: { type: 'info', content } };
       } catch (error) {
         deliveryEvent('card_queue_action_failed', safeCardError(error));
         return { toast: { type: 'error', content: 'Queue action failed. Check /queue on the original device.' } };
@@ -2680,17 +2675,18 @@ Examples:
       undefined, sourceDeviceId, false, selectionIntent);
   }
 
-  /** Register confirmed work; capable clients request a card when execution starts. */
-  async sendQueueActionFromCardAction(openId: string, action: 'confirm' | 'cancel', queueId: string, threadId: string, cardMessageId?: string): Promise<'sent' | 'already_processed'> {
+  /** Only queue confirmation registers a separate execution. */
+  async sendQueueActionFromCardAction(openId: string, action: QueueAction, queueId: string, threadId: string, cardMessageId?: string): Promise<'sent' | 'already_processed'> {
     const route = cardMessageId && this.store.getCardThread(cardMessageId);
-    if (!cardMessageId || !route || route.queueId !== queueId || route.openId !== openId || route.threadId !== threadId) {
+    if (!cardMessageId || !route || route.queueId !== queueId || route.openId !== openId || route.threadId !== threadId
+      || (action === 'steer' && route.canSteer !== true)) {
       throw new Error('This queue card has expired. Use /queue on the original device.');
     }
     const { deviceId, epoch } = route;
     const fence = this.onCaptureSelection?.(openId, deviceId);
     const originCurrent = this.dispatchCurrent('origin', openId, deviceId, fence);
     const current = () => !!this.store.getCardThread(cardMessageId)
-      && ['openId', 'deviceId', 'threadId', 'epoch', 'expiresAt', 'queueId'].every(key =>
+      && ['openId', 'deviceId', 'threadId', 'epoch', 'expiresAt', 'queueId', 'canSteer'].every(key =>
         (this.store.getCardThread(cardMessageId) as any)?.[key] === (route as any)[key]) && originCurrent()
       && this.bindingManager.getCardThreadEpoch(openId, deviceId) === epoch;
     const device = (await this.bindingManager.getUserDevices(openId)).find(item => item.deviceId === deviceId);
@@ -2707,6 +2703,8 @@ Examples:
       return 'already_processed';
     }
 
+    const steer = action === 'steer'
+      ? { messageId: QUEUE_STEER_ID_PREFIX + uuidv4(), openId, deviceId, threadId, epoch } : undefined;
     const send = async () => {
       let executionId: string | undefined;
       if (action === 'confirm') {
@@ -2718,14 +2716,14 @@ Examples:
       if (!current()) throw new Error('The device changed before the queue action could be sent.');
       const suffix = executionId ? ` ${executionId}` : '';
       const sent = await hub.sendToDevice(deviceId, {
-        type: MessageType.COMMAND, messageId: uuidv4(), timestamp: Date.now(),
+        type: MessageType.COMMAND, messageId: steer?.messageId ?? uuidv4(), timestamp: Date.now(),
         content: `/queue ${action} ${queueId}${suffix}`, openId, threadId,
       });
       if (!sent) throw new Error('Failed to send queue action to device');
       await this.updateQueueConfirmationCard(cardMessageId, action, current);
     };
     const sent = Promise.resolve().then(send);
-    this.queueActionStates.set(key, { sent, processedAt: Date.now() });
+    this.queueActionStates.set(key, { sent, processedAt: Date.now(), steer });
     // An idle thread can start before the send promise settles.
     this.queueCardDecisions.set(cardMessageId, sent);
     try {
@@ -2766,10 +2764,25 @@ Examples:
     }
   }
 
-  private async updateQueueConfirmationCard(cardMessageId: string, action: 'confirm' | 'cancel', current: () => boolean): Promise<void> {
-    const content = action === 'confirm'
-      ? "Queue confirmation sent. See the CLI response or use /queue to check its status. If the queue is paused, use /queue continue to resume."
-      : "Queue cancellation sent. See the CLI response or use /queue to check its status.";
+  // Steering has no execution card. Keep its plain CLI response bound to the original request.
+  isSteerResponseCurrent(messageId: string, openId: string, deviceId: string, threadId?: string): boolean {
+    this.removeExpiredQueueActionStates();
+    for (const { steer } of this.queueActionStates.values()) {
+      if (steer?.messageId === messageId) {
+        return steer.openId === openId && steer.deviceId === deviceId
+          && steer.threadId === threadId
+          && this.bindingManager.getCardThreadEpoch(openId, deviceId) === steer.epoch;
+      }
+    }
+    return false;
+  }
+
+  private async updateQueueConfirmationCard(cardMessageId: string, action: QueueAction, current: () => boolean): Promise<void> {
+    const content = action === 'steer'
+      ? 'Current turn update requested. Check the CLI response for delivery status.'
+      : action === 'confirm'
+        ? "Queue confirmation sent. See the CLI response or use /queue to check its status. If the queue is paused, use /queue continue to resume."
+        : "Queue cancellation sent. See the CLI response or use /queue to check its status.";
 
     try {
       await this.withMessageLock(cardMessageId, async () => {

@@ -514,6 +514,7 @@ async function retainedFixture() {
       const response = (value: object) => frame({ type: 'control_response', response: { subtype: 'success', request_id: row.request_id, response: value } });
       if (row.request.subtype === 'initialize') response({ models: [], claude_code_version: '2.1.311', pid: child.pid });
       if (row.request.subtype === 'get_settings') response({ effective: { env: { TZ: 'UTC' } } });
+      if (row.request.subtype === 'cancel_async_message') response({ cancelled: false });
       if (row.request.subtype === 'interrupt' && !holdInterrupt) { response({ turn: 'stopped', still_queued: [] }); for (const id of row.request.for_user_message_uuids) terminal(id, true); }
       if (row.request.subtype === 'stop_task') { response({}); frame({ type: 'system', subtype: 'background_tasks_changed', tasks: [] }); }
     });
@@ -536,6 +537,271 @@ async function retainedFixture() {
   return { main, raw, child, frames, frame, terminal, hook, inventory,
     holdInterrupt: (value: boolean) => { holdInterrupt = value; }, holdManagement: (value: boolean) => { holdManagement = value; } };
 }
+
+describe('Claude foreground text additions', () => {
+  const session_id = 'synthetic-native-session';
+  async function begin() {
+    const f = await retainedFixture();
+    const display = vi.fn(), resolved = vi.fn();
+    const done = f.main.execute('Original task', { onDisplayText: display, onApprovalRequest: () => true,
+      onApprovalResolved: resolved });
+    const users = () => f.frames.filter(row => row.type === 'user');
+    expect(f.main.getSteerTarget()).toBeUndefined();
+    await Promise.resolve();
+    const original = users()[0].uuid;
+    const token = f.main.getSteerTarget()!;
+    expect(token).toBeTruthy();
+    expect(token).not.toBe(original);
+    const result = (id: string, extra = {}) => f.frame({ type: 'result', session_id, user_message_uuid: id, is_error: false, ...extra });
+    const end = (id: string, state = 'completed') => f.frame({ type: 'command_lifecycle', session_id, command_uuid: id, state });
+    return { ...f, users, original, token, done, result, end, display, resolved };
+  }
+
+  it.each(['merged', 'separate', 'reversed'])('waits for all lifecycle and result evidence: %s', async mode => {
+    const f = await begin();
+    const text = 'Use the same format.\nKeep this line.';
+    const delivery = f.main.steerTurn(f.token, text);
+    expect(f.users()).toHaveLength(2);
+    const added = f.users()[1].uuid;
+    expect(added).not.toBe(f.original);
+    expect(f.users()[1]).toEqual({ type: 'user', uuid: added, message: { role: 'user', content: text } });
+    expect(f.main.getSteerTarget()).toBeUndefined();
+    expect(await f.main.steerTurn(f.token, 'Duplicate')).toBe('unavailable');
+    expect(await delivery).toBe('submitted');
+    const next = f.main.execute('Next task');
+    const completed = vi.fn();
+    void f.done.then(completed);
+    const [first, second] = mode === 'reversed' ? [added, f.original] : [f.original, added];
+    const say = (id: string, text: string) => f.frame({ type: 'assistant', session_id, user_message_uuid: id,
+      message: { role: 'assistant', content: [{ type: 'text', text }] } });
+    say(first, 'First ');
+    f.result(first, mode === 'merged' ? { user_message_uuids: [first, second] } : {});
+    f.end(first);
+    await Promise.resolve();
+    expect(completed).not.toHaveBeenCalled();
+    expect(f.users()).toHaveLength(2);
+    expect(f.main.isBusy()).toBe(true);
+    expect(() => f.main.checkHostScheduleSession(session_id)).toThrow();
+    say(second, 'second');
+    if (mode !== 'merged') f.result(second);
+    expect(f.users()).toHaveLength(2);
+    f.end(second);
+    const suffix = mode === 'merged' ? 'second' : '\n\nsecond';
+    await expect(f.done).resolves.toMatchObject({ success: true, output: 'First ' + suffix });
+    expect(f.display.mock.calls).toEqual([['First '], [suffix]]);
+    expect(completed).toHaveBeenCalledOnce();
+    expect(f.users()).toHaveLength(3);
+    expect(await f.main.steerTurn(f.token, 'Stale')).toBe('unavailable');
+    f.terminal(added);
+    expect(f.main.isBusy()).toBe(true);
+    f.terminal(f.users()[2].uuid);
+    await expect(next).resolves.toMatchObject({ success: true });
+  });
+
+  it.each(['start later', 'abort queued'])('tracks a separate queued native continuation: %s', async mode => {
+    vi.useFakeTimers();
+    const f = await begin();
+    f.child.stdin.write.mockImplementationOnce((line: string, callback: () => void) => {
+      const frame = JSON.parse(line);
+      f.frames.push(frame);
+      f.end(frame.uuid, 'queued');
+      callback();
+      return true;
+    });
+    expect(await f.main.steerTurn(f.token, 'Follow the same task')).toBe('submitted');
+    const added = f.users()[1].uuid;
+    if (mode === 'abort queued') {
+      const failed = expect(f.done).rejects.toThrow('aborted');
+      expect(await f.main.abort()).toBe(true);
+      await failed;
+      expect(f.frames.find(row => row.request?.subtype === 'interrupt').request.for_user_message_uuids)
+        .toEqual([f.original, added]);
+      return;
+    }
+    f.terminal(f.original);
+    f.end(added, 'started');
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(f.main.isBusy()).toBe(true);
+    expect(f.main.hasUncertainShutdown()).toBe(false);
+    f.terminal(added);
+    await expect(f.done).resolves.toMatchObject({ success: true });
+  });
+
+  it.each(['discarded', 'refused', 'cancelled', 'abort'])('retires a never-started addition without a result: %s', async mode => {
+    vi.useFakeTimers();
+    const f = await begin();
+    f.child.stdin.write.mockImplementationOnce((line: string, callback: () => void) => {
+      f.frames.push(JSON.parse(line));
+      callback();
+      return true;
+    });
+    await f.main.steerTurn(f.token, 'Update');
+    const added = f.users()[1].uuid;
+    const failed = expect(f.done).rejects.toThrow(mode === 'abort' ? 'aborted' : 'did not complete');
+    if (mode === 'abort') {
+      f.holdInterrupt(true);
+      const abort = f.main.abort();
+      await vi.advanceTimersByTimeAsync(0);
+      const request = f.frames.find(row => row.request?.subtype === 'interrupt');
+      const withdrawal = f.frames.find(row => row.request?.subtype === 'cancel_async_message');
+      expect(withdrawal.request).toEqual({ subtype: 'cancel_async_message', message_uuid: added });
+      expect(f.frames.indexOf(withdrawal)).toBeLessThan(f.frames.indexOf(request));
+      expect(request.request.cancel_queued).toBeUndefined();
+      f.end(added, 'cancelled');
+      f.terminal(f.original, true);
+      f.frame({ type: 'control_response', response: { subtype: 'success', request_id: request.request_id,
+        response: { turn: 'stopped', still_queued: [] } } });
+      await expect(abort).resolves.toBe(true);
+    } else {
+      f.end(added, mode);
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(f.main.isBusy()).toBe(true);
+      f.terminal(f.original);
+    }
+    await failed;
+    expect(f.main.hasUncertainShutdown()).toBe(false);
+    expect(f.main.hasPendingCancellation()).toBe(false);
+    const next = f.main.execute('New work');
+    await vi.advanceTimersByTimeAsync(0);
+    f.terminal(f.users()[2].uuid);
+    await expect(next).resolves.toMatchObject({ success: true });
+  });
+
+  it('separates result-only replies', async () => {
+    vi.useFakeTimers();
+    const f = await begin();
+    await f.main.steerTurn(f.token, 'Continue');
+    const added = f.users()[1].uuid;
+    f.result(f.original, { result: 'First' });
+    f.end(f.original);
+    f.result(added, { result: 'Second' });
+    f.end(added);
+    await expect(f.done).resolves.toMatchObject({ success: true, output: 'First\n\nSecond' });
+  });
+
+  it('does not time out a running second request after the first failed', async () => {
+    vi.useFakeTimers();
+    const f = await begin();
+    await f.main.steerTurn(f.token, 'Continue');
+    const added = f.users()[1].uuid;
+    const failed = expect(f.done).rejects.toThrow('First failed');
+    f.result(f.original, { is_error: true, result: 'First failed' });
+    f.end(f.original);
+    f.end(added, 'started');
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(f.main.hasUncertainShutdown()).toBe(false);
+    expect(f.main.isBusy()).toBe(true);
+    f.terminal(added);
+    await failed;
+  });
+
+  it('does not use a child or mixed result and retains the first failure', async () => {
+    const f = await begin();
+    await f.main.steerTurn(f.token, 'More text');
+    const added = f.users()[1].uuid;
+    const failure = expect(f.done).rejects.toThrow('First failed');
+    f.result(f.original, { is_error: true, result: 'First failed' });
+    f.end(f.original);
+    f.result(added, { parent_tool_use_id: 'child' });
+    f.result(added, { user_message_uuids: [added, 'foreign'] });
+    f.end(added);
+    expect(f.main.isBusy()).toBe(true);
+    f.result(added);
+    await failure;
+    expect(f.main.isBusy()).toBe(false);
+  });
+
+  it('keeps approval ownership across the first result and aborts both inputs', async () => {
+    const f = await begin();
+    const approval = (id: string) => {
+      const socket = Object.assign(new EventEmitter(), { writable: true, end: vi.fn() });
+      f.raw.handleApprovalSocketRequest({ id, tool_name: 'Bash', input: { command: 'synthetic' } }, socket, f.raw.approvalGeneration);
+    };
+    approval('before');
+    expect(await f.main.steerTurn(f.token, 'Not approval')).toBe('unavailable');
+    expect(f.main.respondToApproval('before', 'deny')).toBe(true);
+    expect(await f.main.steerTurn(f.token, 'Additional instructions')).toBe('submitted');
+    approval('during');
+    f.terminal(f.original);
+    expect(f.main.isWaitingInput()).toBe(true);
+    const aborted = expect(f.done).rejects.toThrow('aborted');
+    const stop = f.main.abort();
+    expect(f.main.getSteerTarget()).toBeUndefined();
+    expect(await stop).toBe(true);
+    await aborted;
+    expect(f.resolved).toHaveBeenCalledWith('during', 'expired');
+    expect(f.frames.find(row => row.request?.subtype === 'interrupt').request.for_user_message_uuids)
+      .toEqual(f.users().map(row => row.uuid));
+    expect(f.main.hasPendingCancellation()).toBe(false);
+  });
+
+  it('checks lifecycle evidence, schedule and input exclusions at submission', async () => {
+    const f = await begin();
+    expect(await f.main.steerTurn(f.token, '  ')).toBe('unavailable');
+    expect(await f.main.steerTurn(f.token, '/compact')).toBe('unavailable');
+    f.raw.turnLedger.capabilities.delete('msg_lifecycle_v1');
+    expect(await f.main.steerTurn(f.token, 'Unsupported')).toBe('unavailable');
+    f.raw.turnLedger.capabilities.add('msg_lifecycle_v1');
+    f.raw.isWaitingForInput = true;
+    expect(await f.main.steerTurn(f.token, 'Not an answer')).toBe('unavailable');
+    f.raw.isWaitingForInput = false;
+    f.raw.sessionSchedules.jobs.set('fixture', { retired: false });
+    expect(await f.main.steerTurn(f.token, 'Retained')).toBe('unavailable');
+    f.raw.sessionSchedules.jobs.set('fixture', { retired: true });
+    expect(await f.main.steerTurn(f.token, 'Retired job')).toBe('unavailable');
+    f.raw.sessionSchedules.jobs.clear();
+    f.raw.sessionSchedules.guardResumedPrompts();
+    expect(await f.main.steerTurn(f.token, 'Resumed')).toBe('unavailable');
+    f.raw.sessionSchedules.resumedPrompts = false;
+    f.raw.reviewedCleanupActive = true;
+    expect(await f.main.steerTurn(f.token, 'Cleanup')).toBe('unavailable');
+    f.raw.reviewedCleanupActive = false;
+    expect(f.users()).toHaveLength(1);
+    f.result(f.original);
+    expect(f.main.getSteerTarget()).toBeUndefined();
+    f.end(f.original);
+    await f.done;
+    const compact = f.main.compact();
+    await Promise.resolve();
+    expect(f.main.getSteerTarget()).toBeUndefined();
+    f.terminal(f.users()[1].uuid);
+    await compact;
+  });
+
+  it.each(['management', 'scheduled', 'goal'])('never offers an addition on a %s request', async mode => {
+    const f = await retainedFixture();
+    f.raw.scheduleGuardRequired = true;
+    const done = f.main.execute(mode === 'goal' ? '/goal synthetic' : 'Synthetic operation',
+      mode === 'management' ? { nativeScheduleManagement: true }
+        : mode === 'scheduled' ? { hostScheduleSessionId: session_id } : {});
+    await Promise.resolve();
+    const id = f.frames.find(row => row.type === 'user').uuid;
+    expect(f.raw.turnLedger.active).toBe(id);
+    expect(f.main.getSteerTarget()).toBeUndefined();
+    f.terminal(id);
+    await done;
+  });
+
+  it.each(['write error', 'lost callback', 'missing lifecycle'])('bounds uncertain addition and prevents queue release: %s', async scenario => {
+    vi.useFakeTimers();
+    const f = await begin();
+    const queued = f.main.execute('Do not dispatch');
+    const failed = expect(f.done).rejects.toThrow('unconfirmed');
+    if (scenario === 'write error') f.child.stdin.write.mockImplementationOnce(() => { throw new Error('Synthetic failure'); });
+    if (scenario === 'lost callback') f.child.stdin.write.mockReturnValueOnce(false);
+    const delivery = f.main.steerTurn(f.token, 'One addition');
+    if (scenario === 'missing lifecycle') {
+      f.result(f.original, { user_message_uuids: f.users().map(row => row.uuid) });
+      f.end(f.original);
+    }
+    await vi.advanceTimersByTimeAsync(15_001);
+    expect(await delivery).toBe(scenario === 'missing lifecycle' ? 'submitted' : 'unknown');
+    await failed;
+    expect((await queued).success).toBe(false);
+    expect(f.main.hasUncertainShutdown()).toBe(true);
+    expect(f.users().some(row => row.message.content === 'Do not dispatch')).toBe(false);
+  });
+});
 
 async function wakeFixture() {
   const f = await retainedFixture();

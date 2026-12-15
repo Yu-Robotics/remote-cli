@@ -130,6 +130,8 @@ export interface ExecutorContextUsage {
   contextPercent?: number | null;
 }
 
+export type SteerResult = 'accepted' | 'submitted' | 'unavailable' | 'unknown';
+
 /**
  * Shared executor interface for all AI CLI backends (Claude, AGY, etc.)
  * Uses structural typing — existing Claude executors satisfy this without modification.
@@ -137,6 +139,10 @@ export interface ExecutorContextUsage {
 export interface IExecutor {
   // Required — all executors must implement
   execute(prompt: string, options: ExecuteOptions): Promise<ExecuteResult>;
+  /** Process-local handle for the current steerable turn. Never send it over the wire. */
+  getSteerTarget?(): string | undefined;
+  /** Submitted means dispatched without a consumption receipt. Only unavailable guarantees no submission. */
+  steerTurn?(target: string, text: string): Promise<SteerResult>;
   /** Reject duplicate recovery input and identify a saved main chat requiring gated load. */
   needsAgyHumanRecovery?(originalMessageId: string): boolean;
   resumeAgyChat?(message: string, options: ExecuteOptions, confirmation: AgyHumanConfirmation): Promise<ExecuteResult>;

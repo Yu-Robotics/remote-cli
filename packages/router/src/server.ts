@@ -41,7 +41,7 @@ import { FeishuLongConnHandler } from './feishu/FeishuLongConnHandler';
 import { ConnectionHub, type RegisteredConnection } from './websocket/ConnectionHub';
 import { BindingManager } from './binding/BindingManager';
 import { ThreadSelectionManager, isCompleteThreadCatalog, type SelectionFence } from './binding/ThreadSelectionManager';
-import { MessageType, ToolUseInfo, ToolResultInfo, DelegationProgressInfo, PROTOCOL_VERSION, MIN_SUPPORTED_CLI_VERSION, ROUTER_VERSION, ThreadSummary, QueueConfirmationInfo, QueueStartedInfo, TaskResumeInfo, ImageBlock } from './types';
+import { MessageType, ToolUseInfo, ToolResultInfo, DelegationProgressInfo, PROTOCOL_VERSION, MIN_SUPPORTED_CLI_VERSION, ROUTER_VERSION, ThreadSummary, QueueConfirmationInfo, QueueStartedInfo, TaskResumeInfo, ImageBlock, canSteerQueue, QUEUE_STEER_ID_PREFIX } from './types';
 import { DELEGATION_PROGRESS_ELEMENT_COUNT, DELEGATION_RESULT_SUMMARY_LIMIT, DelegationProgressCardState, FeishuCardElement, type ToolCallCardState, createToolCallSummary, createToolCallElement, createDelegationProgressElements, createDividerElement, createToolUseElement, createToolResultElement, createMarkdownElement, createRedactedThinkingElement, createPlanModeElement, createImageElement } from './utils/ToolFormatter';
 
 interface ToolCallProgressState extends ToolCallCardState {
@@ -610,7 +610,7 @@ export class RouterServer {
 
   private cardOriginCurrent(cardId: string, expected: Readonly<CardThreadAssociation> | undefined): boolean {
     const actual = this.store.getCardThread(cardId);
-    return !!expected && !!actual && ['openId', 'deviceId', 'threadId', 'epoch', 'expiresAt', 'queueId']
+    return !!expected && !!actual && ['openId', 'deviceId', 'threadId', 'epoch', 'expiresAt', 'queueId', 'canSteer']
       .every(key => actual[key as keyof CardThreadAssociation] === expected[key as keyof CardThreadAssociation]);
   }
 
@@ -972,6 +972,9 @@ export class RouterServer {
           const imageDevice = deviceId;
           const imageCurrent = () => !socketClosed && ws.readyState === WebSocket.OPEN
             && !!imageDevice && this.connectionHub.isCurrentConnection(imageDevice, ws);
+          const steerReply = typeof message.messageId === 'string' && message.messageId.startsWith(QUEUE_STEER_ID_PREFIX);
+          if (steerReply && (message.type !== MessageType.RESPONSE || message.queueStarted
+            || typeof (message.success ?? message.data?.success) !== 'boolean')) return;
           if ([MessageType.RESPONSE,
             'task_resume', 'stream', 'stream_context', 'queue_started'].includes(message.type)
             && !await this.authorizeRecipientOutput(message, imageDevice, imageCurrent)) return;
@@ -1314,6 +1317,9 @@ export class RouterServer {
               break;
 
             case MessageType.RESPONSE:
+              // Recheck the original request after binding lookup and any earlier output.
+              if (steerReply && (!imageCurrent() || !this.feishuLongConnHandler.isSteerResponseCurrent(
+                message.messageId, message.openId || message.data?.openId, deviceId!, message.threadId ?? message.data?.threadId))) break;
               deliveryEvent('task_result_received', { task: taskCorrelation(message.messageId), connectionEpoch });
               const scheduledSession = this.streamingMessages.get(executionKey(deviceId!, message.messageId));
               const completed = deviceId && this.isCompletedTask(message.messageId, deviceId);
@@ -2875,7 +2881,7 @@ Directory: \`${escape(info.cwd)}\` · Remaining: ${info.remainingCount}</font>`;
   }
 
   private async registerDeliveredThreadCards(messageId: string, streamData: StreamingMessageState, cardIds: string[],
-    queueCardId?: string, queueId?: string): Promise<void> {
+    queueCardId?: string, queue?: QueueConfirmationInfo): Promise<void> {
     if (streamData.managementReceipt || !streamData.threadId || this.streamingMessages.get(executionKey(streamData.deviceId, messageId)) !== streamData) return;
     const fence = streamData.selectionFence;
     if (streamData.currentConnection && !streamData.currentConnection()) return;
@@ -2889,7 +2895,8 @@ Directory: \`${escape(info.cwd)}\` · Remaining: ${info.remainingCount}</font>`;
     for (const cardId of delivered) {
       await this.registerCardThread(cardId, { threadId: streamData.threadId, deviceId: streamData.deviceId,
         openId: streamData.openId, epoch, expiresAt: Date.now() + this.CARD_THREAD_MAP_TTL_MS,
-        ...(cardId === queueCardId && queueId ? { queueId } : {}) },
+        ...(cardId === queueCardId && queue?.id
+          ? { queueId: queue.id, ...(canSteerQueue(queue) ? { canSteer: true } : {}) } : {}) },
         () => this.streamingMessages.get(executionKey(streamData.deviceId, messageId)) === streamData && (!streamData.currentConnection || streamData.currentConnection()));
     }
   }
@@ -3011,7 +3018,7 @@ Directory: \`${escape(info.cwd)}\` · Remaining: ${info.remainingCount}</font>`;
             executionMetadata,
             true,
             { current: deliveryCurrent, onDelivered: (ids, queueCard) =>
-              this.registerDeliveredThreadCards(messageId, streamData, ids, queueCard, queueConfirmation?.id) }
+              this.registerDeliveredThreadCards(messageId, streamData, ids, queueCard, queueConfirmation) }
           );
           if (finalized === false) throw new Error('Failed to finalize task card');
         } else {
@@ -3035,7 +3042,7 @@ Directory: \`${escape(info.cwd)}\` · Remaining: ${info.remainingCount}</font>`;
             false,
             { current: deliveryCurrent, ...(skippedBeforeAdmission && { skippedBeforeAdmission: true }),
               onDelivered: (ids, queueCard) =>
-              this.registerDeliveredThreadCards(messageId, streamData, ids, queueCard, queueConfirmation?.id) }
+              this.registerDeliveredThreadCards(messageId, streamData, ids, queueCard, queueConfirmation) }
           );
           if (finalized === false) throw new Error('Failed to finalize task card');
         }

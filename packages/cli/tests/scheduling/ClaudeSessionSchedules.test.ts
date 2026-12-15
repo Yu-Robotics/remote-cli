@@ -47,6 +47,14 @@ function harness() {
 afterEach(() => vi.useRealTimers());
 
 describe('Claude foreground native schedule protocol', () => {
+  it('reserves single-input attribution on a resumed host even without live jobs', () => {
+    const { adapter } = harness();
+    expect(adapter.requiresSingleForegroundInput).toBe(false);
+    adapter.guardResumedPrompts();
+    expect(adapter.hasJobs).toBe(false);
+    expect(adapter.requiresSingleForegroundInput).toBe(true);
+  });
+
   it('requires a current foreground lifecycle for unclassified prompts on a managed resume', () => {
     const h = harness();
     h.adapter.guardResumedPrompts();

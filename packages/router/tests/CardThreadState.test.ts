@@ -36,6 +36,15 @@ describe('durable card associations', () => {
       epoch: store.getCardThreadEpoch('user-a', 'device-a'), expiresAt };
   }
 
+  it('preserves the steering option only on its original queue card across reload', async () => {
+    const routed = { ...entry(), queueId: 'confirmation', canSteer: true };
+    await store.setCardThread('buttons', routed);
+    await store.setCardThread('original', entry());
+    const loaded = await reload(filename);
+    expect(loaded.getCardThread('buttons')).toEqual(routed);
+    expect(loaded.getCardThread('original')?.canSteer).toBeUndefined();
+  });
+
   it('preserves expiration through updates and reload, then removes expired records', async () => {
     const first = entry(Date.now() + 1000);
     await store.setCardThread('card-a', first);

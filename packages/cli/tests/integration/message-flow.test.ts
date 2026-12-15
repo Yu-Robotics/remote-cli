@@ -37,6 +37,7 @@ describe('Integration: Message Flow', () => {
     vi.stubEnv('PI_CODING_AGENT_SESSION_DIR', undefined);
 
     wsClient = {
+      trackTask: vi.fn(),
       send: vi.fn(),
       on: vi.fn(),
       isConnected: vi.fn(() => true),
@@ -341,6 +342,126 @@ describe('Integration: Message Flow', () => {
   });
 
   describe('Concurrent command handling (per-thread)', () => {
+    const send = (messageId: string, content: string, extra: Partial<IncomingMessage> = {}) =>
+      handler.handleMessage({ type: 'command', messageId, content, openId: 'owner', timestamp: Date.now(), ...extra });
+    const response = (id: string) => wsClient.send.mock.calls.map(([frame]: any[]) => frame)
+      .find(frame => frame.type === 'response' && frame.messageId === id);
+
+    async function duringForegroundTurn(check: () => Promise<void>, backend = 'codex', fail = false) {
+      mockThreadPool.getBackendKey.mockReturnValue(backend);
+      executor.getSteerTarget = vi.fn(() => 'private-target');
+      executor.steerTurn = vi.fn().mockResolvedValue('accepted');
+      let finish!: () => void;
+      executor.execute.mockReturnValueOnce(new Promise(resolve => {
+        finish = () => resolve(fail ? { success: false, error: 'Prompt too long' } : { success: true, output: 'Original result' });
+      }));
+      const running = send('active', 'Review the project');
+      try {
+        await vi.waitFor(() => expect(executor.execute).toHaveBeenCalledOnce());
+        await check();
+      } finally {
+        finish();
+        await running;
+      }
+      expect(response('active').success).toBe(!fail);
+      expect(executor.execute).toHaveBeenCalledOnce();
+    }
+
+    it.each(['codex', 'agy', 'claude'])('adds the full text once to the running %s task and keeps it active', async backend => {
+      await duringForegroundTurn(async () => {
+        const text = 'Review only.\n' + 'More context. '.repeat(30);
+        await send('note', text);
+        const info = response('note').queueConfirmation;
+        expect(info.canSteer).toBe(true);
+        expect(JSON.stringify(info)).not.toContain('private-target');
+        const command = '/queue steer ' + info.id;
+        await send('foreign', command, { openId: 'another-owner' });
+        expect(executor.steerTurn).not.toHaveBeenCalled();
+        await Promise.all([send('first', command), send('duplicate', command)]);
+        expect(executor.steerTurn).toHaveBeenCalledOnce();
+        expect(executor.steerTurn).toHaveBeenCalledWith('private-target', text);
+        expect([response('first').success, response('duplicate').success].sort()).toEqual([false, true]);
+        await send('late', '/queue confirm ' + info.id);
+        expect(response('late').success).toBe(false);
+        expect(mockThreadPool.isThreadBusy('default-id')).toBe(true);
+      }, backend);
+    });
+
+    it.each(['agy', 'claude'])('distinguishes dispatch from acceptance and never replays the original %s prompt alone', async backend => {
+      executor.compactWhenFull = vi.fn().mockResolvedValue({ success: true });
+      await duringForegroundTurn(async () => {
+        executor.steerTurn.mockResolvedValueOnce('submitted');
+        await send('update', 'Only inspect the project');
+        await send('dispatch', '/queue steer ' + response('update').queueConfirmation.id);
+        expect(response('dispatch').output).toContain('Instruction sent to ' + (backend === 'agy' ? 'AGY CLI' : 'Claude Code'));
+        expect(response('dispatch').output).not.toContain('accepted');
+      }, backend, true);
+      expect(executor.compactWhenFull).not.toHaveBeenCalled();
+    });
+
+    it('does not offer steering for attachments, unavailable turns or other backends', async () => {
+      await duringForegroundTurn(async () => {
+        await send('image', 'Check this', { attachments: [{ type: 'image', data: 'YQ==', mimeType: 'image/png' }] });
+        executor.getSteerTarget.mockReturnValueOnce(undefined);
+        await send('starting', 'Still loading');
+        mockThreadPool.getBackendKey.mockReturnValue('kimi');
+        await send('other', 'Next task');
+        for (const id of ['image', 'starting', 'other']) {
+          const info = response(id).queueConfirmation;
+          expect(info.canSteer).toBeUndefined();
+          await send('invalid-' + id, '/queue steer ' + info.id);
+          expect(response('invalid-' + id).success).toBe(false);
+          await send('cancel-' + id, '/queue cancel ' + info.id);
+          expect(response('cancel-' + id).success).toBe(true);
+        }
+        expect(executor.steerTurn).not.toHaveBeenCalled();
+      });
+    });
+
+    it.each(['isWaitingInput', 'hasActiveNativeScheduledOccurrence', 'hasPendingCancellation',
+      'hasUncertainShutdown', 'hasPendingScheduleMutation', 'isGoalRunning'])('rechecks %s when a card is clicked', async state => {
+      await duringForegroundTurn(async () => {
+        await send('before', 'Reduce the scope');
+        const info = response('before').queueConfirmation;
+        expect(info.canSteer).toBe(true);
+        executor[state] = () => true;
+        await send('stale', '/queue steer ' + info.id);
+        expect(response('stale').success).toBe(false);
+        expect(executor.steerTurn).not.toHaveBeenCalled();
+        executor[state] = () => false;
+      }, 'claude');
+    });
+
+    it('rejects an old AGY card even if the executor reuses its target string', async () => {
+      await duringForegroundTurn(async () => {
+        await send('before', 'Reduce the scope');
+        expect(response('before').queueConfirmation.canSteer).toBe(true);
+      }, 'agy');
+      executor.execute.mockClear();
+      await duringForegroundTurn(async () => {
+        await send('stale', '/queue steer ' + response('before').queueConfirmation.id);
+        expect(response('stale').success).toBe(false);
+        expect(executor.steerTurn).not.toHaveBeenCalled();
+      }, 'agy');
+    });
+
+    it('never retries uncertain delivery or attaches stale instructions to a later turn', async () => {
+      await duringForegroundTurn(async () => {
+        await send('note', 'Do not edit');
+        const id = response('note').queueConfirmation.id;
+        executor.steerTurn.mockRejectedValueOnce(new Error('private transport detail'));
+        await send('lost', '/queue steer ' + id);
+        expect(response('lost').error).toContain('could not be confirmed');
+        expect(response('lost').error).not.toContain('private');
+        await send('retry', '/queue steer ' + id);
+        await send('second', 'Stop after review');
+        executor.getSteerTarget.mockReturnValue('next-turn');
+        await send('stale', '/queue steer ' + response('second').queueConfirmation.id);
+        expect(response('stale').error).toContain('no longer available');
+        expect(executor.steerTurn).toHaveBeenCalledOnce();
+      });
+    });
+
     it('should reject concurrent commands on same thread (one at a time)', async () => {
       let finish!: () => void;
       const execution = new Promise<{ success: boolean; output: string }>(resolve => {

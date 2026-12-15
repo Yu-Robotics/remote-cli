@@ -74,6 +74,32 @@ interface RecoveryQuestionAuthority {
   check(answer: AgyHumanConfirmation): void;
 }
 
+type PromptTerminal = { stopReason: string };
+interface ForegroundPrompt {
+  token?: string;
+  addition?: Promise<PromiseSettledResult<PromptTerminal>>;
+  deferred?: string;
+  repairDisabled?: boolean;
+}
+
+// ACP separates replies with a blank line. A single Stop may join them with
+// just one newline. Match only at verified reply boundaries, never inside Markdown.
+function additionSuffix(replies: string[], displayed: string, deferred: string): string {
+  const [first, second] = replies;
+  const observed = displayed + deferred;
+  const full = replies.join('\n\n');
+  if (full.startsWith(observed)) return full.slice(displayed.length);
+  if (second) {
+    const compact = replies.join('\n');
+    if (compact.startsWith(observed)) return compact.slice(displayed.length);
+    if (first.startsWith(displayed)) {
+      if (second.startsWith(deferred) || ('\n\n' + second).startsWith(deferred)) return full.slice(displayed.length);
+      if (('\n' + second).startsWith(deferred)) return compact.slice(displayed.length);
+    }
+  }
+  return deferred;
+}
+
 /** ACP host for fresh main chat and qualified worker continuity. Loading never grants schedule admission. */
 export class AgyAcpRuntime {
   private client?: AcpTransport;
@@ -141,6 +167,7 @@ export class AgyAcpRuntime {
   private prompted = false;
   private allocatedSessionId?: string;
   private active?: ExecuteOptions;
+  private foregroundPrompt?: ForegroundPrompt;
   private retained = false;
   private hostId = randomUUID();
   private tools = new Map<number, string>();
@@ -164,6 +191,7 @@ export class AgyAcpRuntime {
         if (!['session/prompt', 'session/set_config_option'].includes(method)) return;
         if (disposition === 'sent') this.nativeRequests.add(id);
         else {
+          if (method === 'session/prompt' && this.foregroundPrompt) this.foregroundPrompt.token = undefined;
           if (this.nativeRequests.delete(id) && method === 'session/set_config_option') this.controlUnsettled = false;
         }
       },
@@ -172,7 +200,15 @@ export class AgyAcpRuntime {
       onTextChunk: block => {
         this.activity?.();
         if (!this.retained && this.active && block.type === 'text' && typeof block.text === 'string') {
-          this.streamed += block.text; this.active.onStream?.(block.text); this.active.onDisplayText?.(block.text); this.tracker.emitPublicText(block.text);
+          const prompt = this.foregroundPrompt;
+          const prefix = this.chat?.additionPrefix;
+          // Cards are append-only. Hold later chunks only if a completed
+          // earlier reply is missing from the stream, until Stop confirms it.
+          if (prompt?.addition && !prompt.repairDisabled && (prompt.deferred !== undefined
+            || prefix && prefix.length > this.streamed.length && prefix.startsWith(this.streamed))) {
+            prompt.deferred = (prompt.deferred ?? '') + block.text;
+            if (prompt.deferred.length > 512 * 1024) this.disableAdditionRepair();
+          } else this.emitText(block.text);
         }
       },
       onToolActivity: sessionId => {
@@ -181,6 +217,10 @@ export class AgyAcpRuntime {
       onToolCall: (call: AcpToolCallUpdate & { name?: string }) => {
         if (this.workerAbort) this.workerFault = true;
         this.chat?.observeDispatch(call);
+        if (call.name === 'ask_question' && this.foregroundPrompt) {
+          this.foregroundPrompt.token = undefined;
+          this.disableAdditionRepair();
+        }
         if (this.question?.args && call.name === 'ask_question' && call.status === 'pending'
           && isDeepStrictEqual(this.question.args, call.rawInput)) this.question.pendingCall = call.toolCallId;
       },
@@ -190,6 +230,7 @@ export class AgyAcpRuntime {
         if (question && question.pendingCall === call.toolCallId) question.pendingCall = undefined;
       },
       onPermissionRequest: async (title, choices) => {
+        this.disableAdditionRepair();
         if (this.workerAbort) { this.workerFault = true; return -1; }
         const turn = this.active;
         const index = await this.permissions.request(title, choices, turn, this.options.autoApprove, this.unattendedInput);
@@ -272,7 +313,8 @@ export class AgyAcpRuntime {
       && !this.settingsBusy;
   }
   get hostScheduleAvailable(): boolean {
-    return !this.manualTurnPending && this.hostScheduleSafe && !this.commands?.pending && (this.active !== undefined || this.hostScheduleSettled && this.foregroundReusable);
+    return !this.foregroundPrompt?.addition && !this.manualTurnPending && this.hostScheduleSafe && !this.commands?.pending
+      && (this.active !== undefined || this.hostScheduleSettled && this.foregroundReusable);
   }
   get canScheduleAfterManualResume(): boolean {
     return !!this.options.beforeManualLoad && this.hostScheduleAvailable;
@@ -324,6 +366,7 @@ export class AgyAcpRuntime {
       // After a local cancellation deadline, late receipts still belong to the
       // original native request. They are not autonomous notification turns.
       const foregroundEvidence = !!this.active || !!this.chat?.ordinaryRequestPending;
+      if (event === 'Stop' && this.foregroundPrompt) this.foregroundPrompt.token = undefined;
       if (this.manualTurnPending) this.idleStop = event === 'Stop' && payload.fullyIdle === true && payload.continuationActive === false;
       let controls = rows;
       const aborted = this.workerAbort;
@@ -476,6 +519,7 @@ export class AgyAcpRuntime {
                 !!this.sessionId && this.active.hostScheduleSessionId === this.sessionId && this.hostScheduleSafe);
             }
             if (call.name === 'ask_question' && this.question) {
+              this.disableAdditionRepair();
               this.question.args = call.args;
               this.question.pendingCall = undefined;
             }
@@ -749,7 +793,12 @@ export class AgyAcpRuntime {
           };
           this.humanQueryAdmission = grant;
         }
-        return this.promptWithQuestions(input);
+        const version = /^v?(\d+)\.(\d+)\.\d+(?:\+[\w.-]+)?$/.exec(this.nativeVersion ?? '');
+        const steerable = ordinaryMain && !!options.agyHumanMessage && !!this.chat && !this.manualTurnPending
+          && !confirmHuman && !questionAuth && !options.beforeHostScheduleDispatch && !options.onUnattendedInputRequired
+          && !/^\s*\/(?:goal|compact)(?:\s|$)/i.test(prompt)
+          && !!version && (+version[1] > 1 || +version[1] === 1 && +version[2] >= 5);
+        return this.promptWithQuestions(input, steerable);
       };
       this.ordinaryMain = ordinaryMain;
       const work = this.chat ? this.chat.prompt(blocks, dispatch) : this.host!.prompt(blocks, dispatch);
@@ -793,17 +842,29 @@ export class AgyAcpRuntime {
       // Confirmed foreground command management keeps ordinary chat live. continuityUnsafe already
       // disqualifies this host from scheduling, reconnect and durable checkpoints.
       if (!this.hostScheduleSettled && !(completed && this.chat?.liveManagement && this.chat.reusable)) this.hostScheduleUnsafe = true;
+      const promptState = this.foregroundPrompt;
+      if (promptState?.addition) {
+        const deferred = promptState.deferred ?? '';
+        promptState.deferred = undefined;
+        const replies = result.success && 'additionReplies' in result && !promptState.repairDisabled
+          && !this.controlRecords.some(row => foreignMessage(row) || creationReceipt(row, this.chat!.sessionId, row.step_index))
+          ? result.additionReplies : undefined;
+        const suffix = Array.isArray(replies) ? additionSuffix(replies, this.streamed, deferred) : deferred;
+        if (suffix) this.emitText(suffix);
+      }
       // Current native Stop gives the final text without replaying buffered ACP
       // output. With timers, this is a batch projection, not token streaming.
       if (result.output && (this.retained || !this.streamed)) {
         options.onStream?.(result.output); options.onDisplayText?.(result.output);
       }
       const fallbackOutput = this.retained ? undefined : this.streamed || undefined;
-      return { success: result.success, output: result.output || fallbackOutput, sessionAbbr: this.sessionId?.slice(0, 8),
+      const output = this.foregroundPrompt?.addition && this.streamed ? this.streamed : result.output || fallbackOutput;
+      return { success: result.success, output, sessionAbbr: this.sessionId?.slice(0, 8),
         ...(nativeFailureError && { confirmedHostScheduleFailure: true as const }),
         ...(!result.success && { error: nativeError || result.output || 'AGY native turn failed.' }) };
     } catch (error) {
       this.hostScheduleUnsafe = true;
+      this.disableAdditionRepair();
       throw error;
     } finally {
       if (timer) clearTimeout(timer);
@@ -811,6 +872,7 @@ export class AgyAcpRuntime {
       this.permissions.cancel(); this.answerQuestion?.(undefined); this.question = undefined; this.questionAuth = undefined; this.unattendedInput = undefined;
       this.tracker.reset(); this.tracker.setCallback(undefined); this.activity = undefined; this.active = undefined; this.tools.clear();
       this.humanQueryAdmission = undefined;
+      this.foregroundPrompt = undefined;
       this.ordinaryMain = false;
       this.commands?.endForeground();
     }
@@ -828,7 +890,57 @@ export class AgyAcpRuntime {
     } catch { return false; }
     return true;
   }
-  private async promptWithQuestions(blocks: AcpContentBlock[]): Promise<{ stopReason: string }> {
+  private emitText(text: string): void {
+    this.streamed += text;
+    this.active?.onStream?.(text);
+    this.active?.onDisplayText?.(text);
+    this.tracker.emitPublicText(text);
+  }
+
+  private disableAdditionRepair(): void {
+    const prompt = this.foregroundPrompt;
+    if (!prompt?.addition) return;
+    prompt.repairDisabled = true;
+    const pending = prompt.deferred;
+    prompt.deferred = undefined;
+    if (pending) this.emitText(pending);
+  }
+
+  getSteerTarget(): string | undefined {
+    if (!this.ordinaryMain || !this.active || !this.chat?.canAddForegroundInput || !this.client?.promptWithWriteReceipt
+      || this.nativeRequests.size !== 1 || this.closing || this.closed || this.processExited || this.blocked || this.relayFault
+      || this.retained || this.host || this.scheduleOperations || this.settingsBusy || this.permissionDeclined
+      || this.isWaitingInput() || this.question?.args || this.question?.pendingCall
+      || this.controlRecords.some(row => nativeWake(row) || creationReceipt(row, this.chat!.sessionId, row.step_index))) return;
+    return this.foregroundPrompt?.token;
+  }
+
+  async steerTurn(target: string, text: string): Promise<'submitted' | 'unavailable' | 'unknown'> {
+    const prompt = this.foregroundPrompt;
+    if (!prompt || !target || typeof text !== 'string' || !text.trim() || this.getSteerTarget() !== target) return 'unavailable';
+    if (!this.chat?.beginForegroundAddition()) return 'unavailable';
+    // Consume this operation's handle before dispatch. Never replay a lost reply.
+    prompt.token = undefined;
+    const client = this.client!;
+    let written!: () => void;
+    const receipt = new Promise<'submitted'>(resolve => { written = () => resolve('submitted'); });
+    try {
+      const addition = client.promptWithWriteReceipt!(this.chat!.sessionId, [{ type: 'text', text }], written);
+      // Attach rejection handling immediately, even when the original request is still running.
+      prompt.addition = Promise.allSettled([addition]).then(([result]) => {
+        if (result.status === 'rejected' && !(result.reason instanceof AcpResponseError)) this.chat?.boundTransportFailure();
+        return result;
+      });
+    } catch (reason) {
+      prompt.addition = Promise.resolve({ status: 'rejected', reason });
+      this.chat!.boundTransportFailure();
+      return 'unknown';
+    }
+    this.activity?.();
+    return Promise.race([receipt, prompt.addition.then(() => 'unknown' as const)]);
+  }
+
+  private async promptWithQuestions(blocks: AcpContentBlock[], steerable: boolean): Promise<PromptTerminal> {
     for (;;) {
       const question: NonNullable<AgyAcpRuntime['question']> = this.question = {};
       this.workerInFlight = !!this.options.worker;
@@ -836,10 +948,29 @@ export class AgyAcpRuntime {
       try {
         const sessionId = this.sessionId!;
         if (this.active?.hostScheduleSessionId !== undefined) this.active.beforeHostScheduleDispatch?.();
-        terminal = await this.client!.prompt(sessionId, blocks);
+        if (steerable) {
+          steerable = false;
+          const prompt: ForegroundPrompt = { token: randomUUID() };
+          this.foregroundPrompt = prompt;
+          // AGY may answer the first request immediately on receipt of the addition.
+          // Keep the original question handler, hook observer and callbacks alive for both.
+          const [first] = await Promise.allSettled([this.client!.prompt(sessionId, blocks)]);
+          prompt.token = undefined;
+          if (prompt.addition && first.status === 'rejected' && !(first.reason instanceof AcpResponseError)) {
+            this.chat!.boundTransportFailure();
+          }
+          const second = await prompt.addition;
+          if (second?.status === 'rejected' && !(second.reason instanceof AcpResponseError)) {
+            throw new Error('AGY additional prompt delivery is unconfirmed.');
+          }
+          if (first.status === 'rejected') throw first.reason;
+          if (second?.status === 'rejected') throw new AcpResponseError(second.reason.code, 'AGY rejected the additional prompt.');
+          terminal = first.value.stopReason === 'end_turn' && second ? second.value : first.value;
+        } else terminal = await this.client!.prompt(sessionId, blocks);
         if (this.workerAbort) this.workerAbort.confirmed = terminal.stopReason === 'cancelled';
       } finally { this.workerInFlight = false; }
       if (terminal.stopReason !== 'end_turn' || !question.pendingCall || !question.args || this.blocked || this.closing
+        || !this.active || this.chat?.cancellationRequested
         || !(this.chat ?? this.host!.schedules).suspendForeground()) return terminal;
       if (this.questionAuth && !this.questionAuth.routeCurrent()) {
         this.continuityUnsafe = true;
@@ -904,6 +1035,7 @@ export class AgyAcpRuntime {
   }
   private cancelForeground(): boolean {
     this.humanQueryAdmission = undefined;
+    if (this.foregroundPrompt) this.foregroundPrompt.token = undefined;
     if (this.answerQuestion) {
       this.continuityUnsafe = true;
       if (this.ordinaryMain) this.chat?.restrictAutomation('AGY question was cancelled.');
@@ -913,6 +1045,7 @@ export class AgyAcpRuntime {
     return (this.chat ?? this.host)?.cancelForeground() ?? false;
   }
   async withOperation<T>(id: string, current: () => boolean, run: () => Promise<T>, inTurn: boolean): Promise<T> {
+    if (this.foregroundPrompt?.addition) throw new Error('AGY is completing a foreground addition.');
     if (this.answerQuestion) throw new Error('AGY is waiting for the answer to a question.');
     if (this.settingsBusy) throw new Error('AGY settings are changing; native scheduling is unavailable.');
     this.scheduleOperations++;

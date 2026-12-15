@@ -147,6 +147,7 @@ vi.mock('../../src/executor/acp/AcpClient', async importOriginal => ({ ...await 
     this.row('PLANNER_RESPONSE', text); this.hook('PostInvocation');
     this.hook('Stop', { terminationReason: 'NO_TOOL_CALL', error: '', fullyIdle: true, continuationActive: false });
   }
+  promptWithWriteReceipt = vi.fn();
   async prompt(_id: string, blocks: any[]) {
     const text = blocks[0].text; this.prompts.push(text);
     if (this.questionStep !== undefined) {
@@ -226,6 +227,302 @@ function initialRuntime(overrides: Partial<ConstructorParameters<typeof AgyAcpRu
     retainScheduleOwner: vi.fn(), mapTool: (name, input) => ({ name, input }), ...overrides });
   runtimes.add(runtime); return { runtime, pointer, saveSession, ownedSessionClosed };
 }
+
+describe('AGY foreground additions', () => {
+  async function heldTurn(version: string | undefined = '1.5.31', written = true) {
+    native.agentVersion = version;
+    const stream = vi.fn();
+    const display = vi.fn();
+    const turn = executor.execute('hold', { agyHumanMessage: true, onStream: stream, onDisplayText: display });
+    await vi.waitFor(() => expect(last()?.release).toBeDefined());
+    const client = last();
+    const disposition = (id: number, phase: 'sent' | 'response') =>
+      client.callbacks.onRequestDisposition(id, 'session/prompt', phase);
+    disposition(1, 'sent');
+    let resolveAddition!: (result: { stopReason: string }) => void;
+    let rejectAddition!: (error: Error) => void;
+    const send = vi.fn((_session: string, _blocks: Array<{ text: string }>, onWritten?: () => void) => {
+      disposition(2, 'sent');
+      if (written) onWritten?.();
+      return new Promise<{ stopReason: string }>((resolve, reject) => {
+        resolveAddition = resolve; rejectAddition = reject;
+      });
+    });
+    client.promptWithWriteReceipt.mockImplementationOnce(send);
+    const reply = (id: 1 | 2, result: string | Error = 'end_turn') => {
+      disposition(id, 'response');
+      if (result instanceof Error) (id === 1 ? client.rejectPrompt : rejectAddition)(result);
+      else (id === 1 ? client.release : resolveAddition)({ stopReason: result });
+    };
+    return { client, stream, display, turn, reply, send, target: executor.getSteerTarget()!, runtime: executor['acp']! };
+  }
+
+  it.each([1, 2] as const)('joins both requests on the original card when request %i replies first', async first => {
+    const { client, stream, turn, reply, send, target, runtime } = await heldTurn();
+    expect(target).toBeTruthy();
+    expect(target).not.toBe(client.session);
+    await expect(executor.steerTurn(target, '  ')).resolves.toBe('unavailable');
+    await expect(executor.steerTurn('stale', 'ignored')).resolves.toBe('unavailable');
+    const sent = executor.steerTurn(target, 'extra text');
+    expect(executor.getSteerTarget()).toBeUndefined();
+    await expect(executor.steerTurn(target, 'duplicate')).resolves.toBe('unavailable');
+    await expect(sent).resolves.toBe('submitted');
+    expect(send.mock.calls).toEqual([[client.session, [{ type: 'text', text: 'extra text' }], expect.any(Function)]]);
+    reply(first);
+    await new Promise<void>(resolve => setImmediate(resolve));
+    expect(runtime.busy).toBe(true);
+    expect(runtime.hostScheduleAvailable).toBe(false);
+    await expect(executor.execute('overlap')).rejects.toThrow('busy');
+    await expect(runtime.withOperation('other', () => true, async () => {}, false)).rejects.toThrow('foreground addition');
+    client.callbacks.onTextChunk({ type: 'text', text: 'one ' });
+    client.callbacks.onTextChunk({ type: 'text', text: 'two' });
+    client.finish('two');
+    reply(first === 1 ? 2 : 1);
+    await expect(turn).resolves.toMatchObject({ success: true, output: 'one two' });
+    expect(stream.mock.calls).toEqual([['one '], ['two']]);
+    expect(client.cancelled).toBe(false);
+    expect(executor.isBusy()).toBe(false);
+    const oldRelease = client.release;
+    const next = executor.execute('hold', { agyHumanMessage: true });
+    await vi.waitFor(() => expect(client.release).not.toBe(oldRelease));
+    client.callbacks.onRequestDisposition(3, 'session/prompt', 'sent');
+    expect(executor.getSteerTarget()).toBeTruthy();
+    expect(executor.getSteerTarget()).not.toBe(target);
+    await expect(executor.steerTurn(target, 'late')).resolves.toBe('unavailable');
+    client.finish();
+    expect(executor.getSteerTarget()).toBeUndefined();
+    client.callbacks.onRequestDisposition(3, 'session/prompt', 'response');
+    client.release({ stopReason: 'end_turn' });
+    await next;
+  });
+
+  it.each(['two replies', 'empty handoff', 'partial stream', 'second failed', 'first failed'] as const)(
+    'joins two separate native Stops for one chat addition: %s', async mode => {
+      const { client, turn, target, reply, stream } = await heldTurn();
+      await expect(executor.steerTurn(target, 'extra')).resolves.toBe('submitted');
+      const stop = (failed: boolean) => {
+        client.hook('PostInvocation');
+        client.hook('Stop', { terminationReason: failed ? 'MAX_ITERATIONS' : 'NO_TOOL_CALL',
+          error: '', fullyIdle: true, continuationActive: false });
+      };
+      if (mode === 'partial stream') client.callbacks.onTextChunk({ type: 'text', text: 'one' });
+      if (mode !== 'empty handoff') client.row('PLANNER_RESPONSE', 'one');
+      stop(mode === 'first failed');
+      reply(1);
+      await new Promise<void>(resolve => setImmediate(resolve));
+      expect(executor.isBusy()).toBe(true);
+      client.hook('PreInvocation', { initialNumSteps: client.cursor });
+      client.row('PLANNER_RESPONSE', 'two');
+      stop(mode === 'second failed');
+      reply(2);
+      const output = mode === 'empty handoff' ? 'two' : 'one\n\ntwo';
+      await expect(turn).resolves.toMatchObject({ success: !mode.endsWith('failed'), output });
+      expect(stream.mock.calls.flat().join('')).toBe(output);
+    });
+
+  it.each([
+    { split: false, first: 'one', next: '\n\nt', expected: 'one\n\ntwo' },
+    { split: true, first: 'one', next: '\n', expected: 'one\n\ntwo' },
+    { split: false, first: '', next: '\n\ntwo', expected: 'one\n\ntwo' },
+    { split: true, first: '', next: 'two', expected: 'one\n\ntwo' },
+    { split: false, first: '', next: '\ntwo', expected: 'one\ntwo' },
+    { split: false, first: 'on', next: '\n\nt', expected: 'one\n\ntwo' },
+    { split: false, first: 'one', next: '\n\ntwo', expected: 'one\n\ntwo' },
+    { split: false, first: '', next: '', expected: 'one\n\ntwo' },
+    { split: false, first: 'one', next: '\n\ndifferent', expected: 'one\n\ndifferent' },
+    { split: true, first: 'on', next: 'different', expected: 'ondifferent' },
+    { split: false, first: 'one', next: '\nt', expected: 'one\ntwo' },
+  ])('reconciles the card and display text for split=$split, "$first" then "$next"', async ({ split, first, next, expected }) => {
+    const { client, turn, target, reply, stream, display } = await heldTurn();
+    await executor.steerTurn(target, 'extra');
+    if (first) client.callbacks.onTextChunk({ type: 'text', text: first });
+    expect(stream.mock.calls.flat().join('')).toBe(first);
+    client.row('PLANNER_RESPONSE', 'one');
+    client.hook('PostInvocation');
+    if (split) client.hook('Stop', { terminationReason: 'NO_TOOL_CALL', error: '', fullyIdle: true, continuationActive: false });
+    reply(1);
+    client.hook('PreInvocation', { initialNumSteps: client.cursor });
+    if (next) client.callbacks.onTextChunk({ type: 'text', text: next });
+    if (first === 'one') expect(stream.mock.calls.flat().join('')).toBe(first + next);
+    client.finish('two');
+    reply(2);
+    await expect(turn).resolves.toMatchObject({ success: true, output: expected });
+    expect(stream.mock.calls.flat().join('')).toBe(expected);
+    expect(display.mock.calls).toEqual(stream.mock.calls);
+  });
+
+  it.each(['before', 'after'])('preserves repeated paragraphs and whitespace when added %s PostInvocation', async timing => {
+    const { client, turn, target, reply, stream, display } = await heldTurn();
+    const text = '  first\nsecond  \n\n    code\n';
+    client.callbacks.onTextChunk({ type: 'text', text });
+    if (timing === 'before') await executor.steerTurn(target, 'repeat');
+    client.row('PLANNER_RESPONSE', text);
+    client.hook('PostInvocation');
+    if (timing === 'after') await executor.steerTurn(target, 'repeat');
+    reply(1);
+    client.hook('PreInvocation', { initialNumSteps: client.cursor });
+    client.callbacks.onTextChunk({ type: 'text', text: '\n\n  first\nsecond' });
+    client.finish(text);
+    reply(2);
+    await expect(turn).resolves.toMatchObject({ success: true, output: text + '\n\n' + text });
+    expect(stream.mock.calls).toEqual([[text], ['\n\n  first\nsecond'], ['  \n\n    code\n']]);
+    expect(display.mock.calls).toEqual(stream.mock.calls);
+  });
+
+  it.each(['cancelled', 'rejected', 'failed', 'rewritten', 'split rewrite', 'unfinished', 'oversized', 'question'] as const)(
+    'keeps only received chunks when a gap cannot be safely repaired: %s', async mode => {
+      const { client, turn, target, reply, stream, display } = await heldTurn();
+      await executor.steerTurn(target, 'extra');
+      client.row('PLANNER_RESPONSE', 'one');
+      client.hook('PostInvocation');
+      if (mode === 'split rewrite') client.hook('Stop', { terminationReason: 'NO_TOOL_CALL', error: '', fullyIdle: true, continuationActive: false });
+      reply(1);
+      client.hook('PreInvocation', { initialNumSteps: client.cursor });
+      client.callbacks.onTextChunk({ type: 'text', text: '\n\nt' });
+      expect(stream).not.toHaveBeenCalled();
+      if (mode === 'question') {
+        client.callbacks.onToolCall({ name: 'ask_question', toolCallId: 'ask', status: 'pending' });
+        expect(stream).toHaveBeenCalledWith('\n\nt');
+      }
+      if (mode === 'rewritten' || mode === 'split rewrite') client.rows[0].content = 'changed';
+      client.row('PLANNER_RESPONSE', mode === 'oversized' ? 't'.repeat(256 * 1024) : 'two');
+      client.hook('PostInvocation');
+      if (mode !== 'unfinished') client.hook('Stop', {
+        terminationReason: mode === 'failed' ? 'MAX_ITERATIONS' : 'NO_TOOL_CALL',
+        error: '', fullyIdle: true, continuationActive: false,
+      });
+      if (mode === 'rejected') {
+        reply(2, new AcpResponseError(-32602, 'Synthetic rejection'));
+        await expect(turn).rejects.toThrow('rejected the additional prompt');
+      } else {
+        reply(2, mode === 'cancelled' ? 'cancelled' : 'end_turn');
+        await expect(turn).resolves.toMatchObject({ success: mode !== 'failed' && mode !== 'cancelled', output: '\n\nt' });
+      }
+      expect(stream.mock.calls).toEqual([['\n\nt']]);
+      expect(display.mock.calls).toEqual(stream.mock.calls);
+    });
+
+  it('does not retry or report a write when only the pre-write callback ran', async () => {
+    const { turn, reply, send, target } = await heldTurn('1.5.0', false);
+    const delivery = executor.steerTurn(target, 'extra');
+    reply(2, new AcpResponseError(-32602, 'Synthetic rejection'));
+    await expect(delivery).resolves.toBe('unknown');
+    await new Promise<void>(resolve => setImmediate(resolve));
+    expect(executor.isBusy()).toBe(true);
+    await expect(executor.steerTurn(target, 'extra')).resolves.toBe('unavailable');
+    reply(1);
+    await expect(turn).rejects.toThrow('rejected the additional prompt');
+    expect(send).toHaveBeenCalledOnce();
+    expect(executor.isBusy()).toBe(false);
+  });
+
+  it('keeps transport uncertainty fenced even when the other request receives a native error', async () => {
+    const { turn, reply, target, runtime } = await heldTurn();
+    await executor.steerTurn(target, 'extra');
+    reply(1, new AcpResponseError(-32603, 'Synthetic rejection'));
+    reply(2, new Error('Synthetic transport failure'));
+    await expect(turn).rejects.toThrow('delivery is unconfirmed');
+    expect(runtime.canRetireUnsettledRequest).toBe(true);
+    expect(runtime.hostScheduleAvailable).toBe(false);
+    await expect(executor.execute('overlap')).rejects.toThrow('busy');
+  });
+
+  it.each([1, 2] as const)('bounds a lost transport on request %i without releasing or cancelling its peer', async failed => {
+    const { turn, reply, target, runtime, client } = await heldTurn();
+    const rejected = expect(turn).rejects.toThrow('transport failed');
+    await executor.steerTurn(target, 'extra');
+    vi.useFakeTimers();
+    try {
+      reply(failed, new Error('Synthetic transport failure'));
+      await vi.advanceTimersByTimeAsync(5001);
+      await rejected;
+      expect(client.cancelled).toBe(false);
+      expect(runtime.canRetireUnsettledRequest).toBe(true);
+      reply(failed === 1 ? 2 : 1);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(executor.isBusy()).toBe(true);
+      expect(runtime.hostScheduleAvailable).toBe(false);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it('preserves a non-success terminal when the other request finishes normally', async () => {
+    const { turn, reply, target } = await heldTurn();
+    await executor.steerTurn(target, 'extra');
+    reply(1, 'max_tokens');
+    reply(2);
+    await expect(turn).resolves.toMatchObject({ success: false });
+    expect(executor.isBusy()).toBe(false);
+  });
+
+  it('rejects a stale click after the original response, even before promise continuations', async () => {
+    const { target, turn, reply, send } = await heldTurn();
+    reply(1);
+    await expect(executor.steerTurn(target, 'late')).resolves.toBe('unavailable');
+    await turn;
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it('keeps late replies attached after the single foreground cancellation deadline', async () => {
+    const { client, turn, reply, target, runtime } = await heldTurn();
+    const rejected = expect(turn).rejects.toThrow('cancellation terminal');
+    await executor.steerTurn(target, 'extra');
+    const cancel = vi.spyOn(client, 'sendCancel').mockImplementation(() => {});
+    vi.useFakeTimers();
+    try {
+      expect(await executor.abort()).toBe(true);
+      reply(1, 'cancelled');
+      await vi.advanceTimersByTimeAsync(5001);
+      await rejected;
+      expect(cancel).toHaveBeenCalledOnce();
+      expect(executor.isBusy()).toBe(true);
+      expect(runtime.canRetireUnsettledRequest).toBe(true);
+      reply(2);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(executor.isBusy()).toBe(false);
+      expect(runtime.hostScheduleAvailable).toBe(false);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it.each(['1.4.99', 'unknown', '1.5.0-beta.1'])('withholds additions for version %s', async version => {
+    const { target, reply, turn } = await heldTurn(version);
+    expect(target).toBeUndefined();
+    reply(1);
+    await turn;
+  });
+
+  it('revalidates permission, question, cancellation and hook state at dispatch', async () => {
+    const { client, turn, reply, send, target } = await heldTurn();
+    const permission = client.callbacks.onPermissionRequest('Choose', [{ optionId: 'q0_yes', kind: 'allow_once' }]);
+    await expect(executor.steerTurn(target, 'ignored')).resolves.toBe('unavailable');
+    expect(executor.sendInput('1')).toBe(true);
+    expect(await permission).toBe(0);
+    expect(executor.getSteerTarget()).toBe(target);
+    client.hook('PreToolUse', { stepIdx: 1, toolCall: { id: 'ask', name: 'ask_question', args: {} } });
+    await expect(executor.steerTurn(target, 'ignored')).resolves.toBe('unavailable');
+    vi.spyOn(client, 'sendCancel').mockImplementation(() => {});
+    await executor.abort();
+    expect(executor.getSteerTarget()).toBeUndefined();
+    reply(1, 'cancelled');
+    await expect(turn).resolves.toMatchObject({ success: false });
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it.each(['worker', 'scheduled', 'internal', 'goal', 'compact', 'native host'])('excludes %s prompts', async kind => {
+    native.agentVersion = '1.5.31';
+    const { runtime } = initialRuntime({ worker: kind === 'worker', hostScheduleChat: kind !== 'native host' });
+    const prompt = kind === 'goal' || kind === 'compact' ? '/' + kind + '\nhold' : 'hold';
+    const turn = runtime.execute(prompt, { agyHumanMessage: kind !== 'internal',
+      ...(kind === 'scheduled' && { hostScheduleSessionId: native.sessionId }) });
+    await vi.waitFor(() => expect(last()?.release).toBeDefined());
+    const client = last();
+    client.callbacks.onRequestDisposition(1, 'session/prompt', 'sent');
+    expect(runtime.getSteerTarget()).toBeUndefined();
+    client.finish();
+    client.callbacks.onRequestDisposition(1, 'session/prompt', 'response');
+    client.release({ stopReason: 'end_turn' });
+    await turn;
+  });
+});
 
 it('interrupts an unanswered saved load on abort and joins its group before returning', async () => {
   const { runtime, saveSession } = initialRuntime({ sessionId: native.sessionId });

@@ -12,6 +12,7 @@ export interface CardThreadAssociation {
   epoch: string;
   expiresAt: number;
   queueId?: string;
+  canSteer?: boolean;
 }
 
 export interface CardThreadState {
@@ -29,7 +30,8 @@ export function validCardThread(cardId: string, value: unknown, now = Date.now()
   return identifier(cardId) && record(value) && identifier(value.threadId) && identifier(value.deviceId)
     && identifier(value.openId) && epoch(value.epoch) && Number.isSafeInteger(value.expiresAt)
     && value.expiresAt > now && value.expiresAt <= now + CARD_THREAD_TTL_MS
-    && (value.queueId === undefined || (identifier(value.queueId) && !/\s/.test(value.queueId)));
+    && (value.queueId === undefined || (identifier(value.queueId) && !/\s/.test(value.queueId)))
+    && (value.canSteer === undefined || (value.queueId !== undefined && typeof value.canSteer === 'boolean'));
 }
 
 /** Optional routing metadata is disposable; malformed authority is never reconstructed from cards. */

@@ -123,6 +123,8 @@ export class ClaudeSessionSchedules {
     return !!this.pending && this.pending.action.tool !== 'CronList'
       || [...this.authorized.values()].some(receipt => receipt.action.tool !== 'CronList');
   }
+  // Historical jobs still filter results by a single foreground UUID, even after retirement.
+  get requiresSingleForegroundInput(): boolean { return this.resumedPrompts || this.jobs.size > 0 || !!this.batch; }
   get hasJobs(): boolean { return [...this.jobs.values()].some(job => !job.retired); }
   assertCreationCapability(): void {
     if (this.startupCronDisabled) {

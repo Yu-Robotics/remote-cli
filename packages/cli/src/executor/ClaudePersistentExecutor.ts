@@ -283,6 +283,9 @@ export class ClaudePersistentExecutor extends EventEmitter implements IExecutor 
   private commandEpoch = 0;
   private scheduleCleanupHost?: ChildProcess;
   private turnLedger = new TurnLedger();
+  private steerTarget?: { token: string; child: ChildProcess };
+  private addition?: { failure?: string; deadline?: NodeJS.Timeout; separateReply?: boolean };
+  private nativeScheduleOperations = 0;
   private scheduledInterrupt?: ScheduledInterrupt;
   private retainedAbort?: {
     child: ChildProcess; id: string; inputs: Set<string>; session: string; requestId?: string; ack: boolean;
@@ -300,7 +303,7 @@ export class ClaudePersistentExecutor extends EventEmitter implements IExecutor 
   abortStatusMessage(): string | undefined { return this.lastAbortMessage; }
   hasPendingScheduleMutation(): boolean { return this.sessionSchedules?.cleanupMutationPending ?? false; }
   checkHostScheduleSession(id: string): void {
-    if (this.settingsBlocked || !id || this.sessionId !== id || this.delegationWorker || this.isDestroyed || this.isStopping
+    if (this.addition || this.settingsBlocked || !id || this.sessionId !== id || this.delegationWorker || this.isDestroyed || this.isStopping
       || this.abortOperation || this.hasPendingCancellation() || this.modelChange || this.hasUncertainShutdown()
       || this.scheduleCleanupHost || this.reviewedCleanupActive || this.currentScheduleManagement
       || this.sessionSchedules?.hasJobs || this.sessionSchedules?.hasPendingMutation || this.sessionSchedules?.busy
@@ -590,7 +593,7 @@ export class ClaudePersistentExecutor extends EventEmitter implements IExecutor 
       cancelRetained: async (record, context) => {
         const identity = JSON.parse(record.recovery!.identity);
         const child = this.claudeProcess, epoch = this.stopEpoch;
-        const current = () => context.isCurrent() && !this.isDestroyed && !this.isStopping
+        const current = () => context.isCurrent() && !this.addition && !this.isDestroyed && !this.isStopping
           && !!child && this.claudeProcess === child && this.stopEpoch === epoch && this.sessionId === identity.sessionId
           && record.cwd === this.currentWorkingDirectory && record.threadId === this.threadId
           && identity.cwd === this.currentWorkingDirectory && identity.threadId === this.threadId
@@ -647,7 +650,7 @@ export class ClaudePersistentExecutor extends EventEmitter implements IExecutor 
   async withReviewedNativeCleanup<T>(id: string, current: () => boolean,
     run: (session: NativeCleanupSession) => Promise<T>, inTurn = false): Promise<T> {
     if (!this.sessionId) throw new Error('No bound Claude session. Select the original thread/session; cleanup never searches or creates another session.');
-    if (!current() || this.reviewedCleanupActive || this.modelChange || this.hasPendingCancellation() || this.abortOperation
+    if (this.addition || !current() || this.reviewedCleanupActive || this.modelChange || this.hasPendingCancellation() || this.abortOperation
       || this.hasUncertainShutdown() || this.delegationWorker || this.isDestroyed || this.isStopping
       || this.sandbox.isRestricted() || (!inTurn && this.isBusy())
       || !this.delegation?.groups?.includes('scheduling')) throw new Error('Bound native cleanup is unavailable or busy. Retry when this thread is idle.');
@@ -682,14 +685,18 @@ export class ClaudePersistentExecutor extends EventEmitter implements IExecutor 
   }
 
   async withNativeScheduleOperation<T>(id: string, current: () => boolean, run: () => Promise<T>, inTurn: boolean): Promise<T> {
-    if (this.settingsBlocked || this.modelChange || this.hasPendingCancellation() || this.delegationWorker || this.isDestroyed || this.isStopping || this.sandbox.isRestricted()) throw new Error('Native schedule owner or sandbox is unavailable.');
-    if (!inTurn) await this.listModels();
-    if (this.modelChange) throw new Error('Native model change is pending or unconfirmed.');
-    if (!this.scheduleHooksReady) throw new Error('Native scheduling hooks are not initialized.');
-    const adapter = this.schedules(), child = this.claudeProcess;
-    const invocation = inTurn ? adapter.invocationLease() : () => true;
-    return adapter.inToolOperation(id, () => current() && invocation() && this.claudeProcess === child
-      && !this.settingsBlocked && !this.isDestroyed && !this.isStopping && !this.abortOperation, run, inTurn);
+    if (this.addition || this.settingsBlocked || this.modelChange || this.hasPendingCancellation() || this.delegationWorker
+      || this.isDestroyed || this.hasUncertainShutdown() || this.sandbox.isRestricted()) throw new Error('Native schedule owner or sandbox is unavailable.');
+    this.nativeScheduleOperations++;
+    try {
+      if (!inTurn) await this.listModels();
+      if (this.modelChange) throw new Error('Native model change is pending or unconfirmed.');
+      if (!this.scheduleHooksReady) throw new Error('Native scheduling hooks are not initialized.');
+      const adapter = this.schedules(), child = this.claudeProcess;
+      const invocation = inTurn ? adapter.invocationLease() : () => true;
+      return await adapter.inToolOperation(id, () => current() && invocation() && this.claudeProcess === child
+        && !this.settingsBlocked && !this.isDestroyed && !this.isStopping && !this.abortOperation, run, inTurn);
+    } finally { this.nativeScheduleOperations--; }
   }
   nativeScheduleAction(id: string) { return this.sessionSchedules?.action(id); }
   private async readNativeScheduleTimezone(): Promise<string> {
@@ -963,6 +970,7 @@ export class ClaudePersistentExecutor extends EventEmitter implements IExecutor 
       child.stdin?.on?.('error', () => {
         if (this.claudeProcess !== child) return;
         this.turnLedger.invalid = true;
+        this.failUnsettledAddition();
         this.rejectPendingControlRequests('Native input transport failed; cancellation remains unconfirmed.');
         this.turnLedger.changed();
       });
@@ -1164,6 +1172,7 @@ export class ClaudePersistentExecutor extends EventEmitter implements IExecutor 
       // Long-running error handler for errors that occur after startup
       child.on('error', (error) => {
         console.error('[ClaudePersistent] Process error:', error);
+        if (this.claudeProcess === child && this.addition) { this.failUnsettledAddition(); return; }
         this.clearApprovals('Claude process failed');
         // An error is not exit evidence for a session that owns native jobs.
         // Retain the process until close (or an explicit bounded stop) confirms it.
@@ -1549,6 +1558,10 @@ export class ClaudePersistentExecutor extends EventEmitter implements IExecutor 
 
   private emitText(text: string, mainAssistant = true): void {
     if (!text) return;
+    if (mainAssistant && this.addition?.separateReply) {
+      this.addition.separateReply = false;
+      text = '\n\n' + text;
+    }
     this.currentOutputBuffer.push(text);
     if (this.isInPlanMode) this.planModeBuffer.push(text);
     this.currentStreamCallback?.(text);
@@ -1692,7 +1705,13 @@ export class ClaudePersistentExecutor extends EventEmitter implements IExecutor 
         } }) + '\n');
         return;
       }
-      if (this.sessionSchedules?.accept(parsedMessage)) return;
+      const scheduled = this.sessionSchedules?.accept(parsedMessage);
+      if (this.addition && !this.turnLedger.supported(this.claudeProcess?.pid)) {
+        this.failUnsettledAddition();
+        return;
+      }
+      if (scheduled) return;
+      if (this.addition && this.observeAddition(parsedMessage)) return;
       if (this.turnLedger.supported(this.claudeProcess?.pid) && parsedMessage.type === 'result'
         && !parsedMessage.parent_tool_use_id && !this.turnLedger.joined(parsedMessage, this.turnLedger.foreground)) return;
       if (parsedMessage.type === 'result' && !parsedMessage.parent_tool_use_id) this.sessionSchedules?.foregroundEnded();
@@ -1713,7 +1732,7 @@ export class ClaudePersistentExecutor extends EventEmitter implements IExecutor 
       }
       const lineage = parsedMessage as ClaudeOutputMessage & { user_message_uuid?: string; user_message_uuids?: string[] };
       if (this.turnLedger.supported(this.claudeProcess?.pid) && (lineage.user_message_uuid || lineage.user_message_uuids?.length)
-        && !this.turnLedger.joined(lineage, this.turnLedger.foreground)) return;
+        && !(this.addition ? this.turnLedger.ownsLineage(lineage) : this.turnLedger.joined(lineage, this.turnLedger.foreground))) return;
 
       const nativeContent = parsedMessage.message?.content ?? parsedMessage.content;
       const containsToolResult = Array.isArray(nativeContent) && nativeContent.some(block => (
@@ -1721,7 +1740,7 @@ export class ClaudePersistentExecutor extends EventEmitter implements IExecutor 
       ));
       // Token deltas are noisy; tool results may contain private media or metadata.
       // Neither should enter raw stdout logs before normalization.
-      if (parsedMessage.type !== 'stream_event' && !containsToolResult) {
+      if (parsedMessage.type !== 'stream_event' && !containsToolResult && !(this.addition && parsedMessage.type === 'user')) {
         const timestamp = new Date().toISOString();
         console.log(`[ClaudePersistent RAW ${timestamp}] ${line}`);
       }
@@ -2159,6 +2178,93 @@ export class ClaudePersistentExecutor extends EventEmitter implements IExecutor 
     });
   }
 
+  getSteerTarget(): string | undefined {
+    const target = this.steerTarget, child = this.claudeProcess, ledger = this.turnLedger;
+    if (!target || !child || child !== target.child || child.killed || child.exitCode != null
+      || !child.stdin?.writable || child.stdin.destroyed || child.stdin.writableEnded
+      || this.addition || this.isDestroyed || this.isStarting || this.hasUncertainShutdown()
+      || !this.isProcessing || !this.currentObjectiveDispatched || !this.approvalTurnActive
+      || this.abortOperation || this.hasPendingCancellation() || this.isWaitingInput()
+      || this.settingsBlocked || this.modelChange || this.scheduleCleanupHost || this.reviewedCleanupActive
+      || this.nativeScheduleOperations || this.sessionSchedules?.busy || this.sessionSchedules?.requiresSingleForegroundInput
+      || this.sessionSchedules?.hasPendingMutation || this.hasPendingScheduleMutation()
+      || !ledger.supported(child.pid) || this.sessionId !== ledger.session || !ledger.foreground
+      || ledger.inputs.size !== 1 || ledger.active !== ledger.foreground) return;
+    const turn = ledger.turns.get(ledger.foreground);
+    if (!turn?.started || turn.result || turn.terminal || this.scheduleHostOwnership().exists()) return;
+    return target.token;
+  }
+
+  async steerTurn(target: string, text: string): Promise<'submitted' | 'unavailable' | 'unknown'> {
+    if (!target || typeof text !== 'string' || !text.trim() || text.trimStart().startsWith('/')
+      || this.getSteerTarget() !== target) return 'unavailable';
+    const stream = this.steerTarget!.child.stdin!;
+    const uuid = randomUUID();
+    const frame: ClaudeInputMessage = { type: 'user', uuid, message: { role: 'user', content: text } };
+    // Install both identities before writing. A write callback confirms transport only.
+    const addition = {};
+    this.addition = addition;
+    this.turnLedger.dispatched(uuid, true, true);
+    return new Promise(resolve => {
+      const finish = (error?: Error | null) => {
+        clearTimeout(timer);
+        if (error && this.addition === addition) this.failUnsettledAddition();
+        resolve(error ? 'unknown' : 'submitted');
+      };
+      const timer = setTimeout(() => finish(new Error('Claude input write timed out.')), 5_000);
+      try { stream.write(JSON.stringify(frame) + '\n', finish); }
+      catch { finish(new Error('Claude input write failed.')); }
+    });
+  }
+
+  /** One result may cover both inputs, or each may have a separate native turn.
+   * Never release the foreground on a result without every matching terminal. */
+  private observeAddition(frame: Record<string, any>): boolean {
+    const state = this.addition!, ledger = this.turnLedger;
+    if (frame.type !== 'result' && frame.type !== 'command_lifecycle') return false;
+    if (frame.parent_tool_use_id) return true;
+    if (frame.type === 'result') {
+      if (!ledger.ownsLineage(frame)) return true;
+      if (frame.is_error || typeof frame.subtype === 'string' && frame.subtype.startsWith('error')) {
+        state.failure ??= typeof frame.result === 'string' && frame.result || 'Claude command failed.';
+      } else if (!this.currentAssistantTextSeen && typeof frame.result === 'string') {
+        this.emitText(frame.result);
+      }
+      if ([...ledger.inputs].some(id => !ledger.turns.get(id)?.result)) {
+        state.separateReply = this.currentAssistantTextSeen;
+        this.currentAssistantTextSeen = false;
+      }
+    } else {
+      if (!ledger.inputs.has(frame.command_uuid)) return true;
+      if (['cancelled', 'discarded', 'refused'].includes(frame.state)) state.failure ??= 'Claude did not complete all foreground inputs.';
+    }
+    const pending = [...ledger.inputs].filter(id => !ledger.settled(id)).map(id => ledger.turns.get(id)!);
+    if (!pending.length && !this.isWaitingForInput) {
+      this.completeCurrentCommand(!state.failure, state.failure);
+    } else if (pending.some(turn => turn.result || turn.terminal)
+      || (pending.length < ledger.inputs.size && pending.some(turn => !turn.started))) {
+      // Bound missing evidence, not the duration of a running second turn.
+      state.deadline ??= setTimeout(() => {
+        if (this.addition === state) this.failUnsettledAddition();
+      }, 15_000);
+    } else {
+      clearTimeout(state.deadline);
+      state.deadline = undefined;
+    }
+    return true;
+  }
+
+  private failUnsettledAddition(): void {
+    if (!this.addition) return;
+    // A partial write or missing receipt cannot be retried on this host. Keep it
+    // fenced until explicit abort or reset confirms process retirement.
+    this.shutdownUncertain = true;
+    this.turnLedger.invalid = true;
+    const error = 'Claude foreground input settlement is unconfirmed. Use /abort or /clear before continuing.';
+    for (const command of this.commandQueue.splice(0)) command.resolve({ success: false, error });
+    this.completeCurrentCommand(false, error);
+  }
+
   /**
    * Send user input to the Claude process
    * This is called by MessageHandler when user sends a message while waiting for input
@@ -2214,6 +2320,10 @@ export class ClaudePersistentExecutor extends EventEmitter implements IExecutor 
    * Complete the current command
    */
   private completeCurrentCommand(success: boolean, errorMessage?: string): void {
+    if (this.addition && !this.shutdownUncertain && ![...this.turnLedger.inputs].every(id => this.turnLedger.settled(id))) {
+      this.failUnsettledAddition();
+      return;
+    }
     // Guard against double completion
     if (!this.currentCommandResolve && !this.currentCommandReject) {
       console.log('[ClaudePersistent] Command already completed, ignoring duplicate completion');
@@ -2287,6 +2397,9 @@ export class ClaudePersistentExecutor extends EventEmitter implements IExecutor 
    * Reset current command state
    */
   private resetCurrentCommand(): void {
+    this.steerTarget = undefined;
+    clearTimeout(this.addition?.deadline);
+    this.addition = undefined;
     // Local errors and timeouts may have no native result frame. Release this
     // turn's scheduling reservations before the handler waits for their drain.
     this.sessionSchedules?.foregroundEnded();
@@ -2524,6 +2637,11 @@ export class ClaudePersistentExecutor extends EventEmitter implements IExecutor 
 
     inputMessage.uuid = randomUUID();
     this.turnLedger.dispatched(inputMessage.uuid);
+    if (!this.delegationWorker && !command.isSlashCommand && !command.prompt.trimStart().startsWith('/')
+      && !this.currentScheduleManagement && !command.options.nativeScheduleCurrent
+      && this.currentHostScheduleSession === undefined && !this.currentUnattendedInputRequired) {
+      this.steerTarget = { token: randomUUID(), child: this.claudeProcess };
+    }
     this.sessionSchedules?.foregroundDispatched(inputMessage.uuid, command.options.nativeScheduleManagement,
       typeof content === 'string' && !command.isSlashCommand ? content : undefined, command.options.hostScheduleSessionId);
     const inputLine = JSON.stringify(inputMessage);
@@ -2742,7 +2860,10 @@ export class ClaudePersistentExecutor extends EventEmitter implements IExecutor 
   private async interruptForeground(): Promise<boolean> {
     let state = this.retainedAbort;
     if (!state) {
-      const id = this.turnLedger.foreground, child = this.claudeProcess;
+      // The added input may still be queued. Target the already started original too.
+      const child = this.claudeProcess;
+      const id = this.addition ? [...this.turnLedger.inputs].find(input => this.turnLedger.turns.get(input)?.started)
+        : this.turnLedger.foreground;
       if (!id || !child) throw new Error('Native foreground identity is unconfirmed; retry /abort or use /clear (session-only schedules will be lost).');
       state = { child, id, inputs: new Set(this.turnLedger.inputs), session: this.turnLedger.session!, ack: false, lease: false,
         cleanup: this.sessionSchedules?.captureCancellation() ?? (async () => {}) };
@@ -2761,8 +2882,16 @@ export class ClaudePersistentExecutor extends EventEmitter implements IExecutor 
     if (!current()) throw new Error('Native cancellation host identity changed. Use /clear for explicit destructive recovery.');
     await this.turnLedger.wait(() => current() && !!this.turnLedger.turns.get(captured.id)?.started, 15_000, 'Native foreground start identity');
     if (!state.requestId) {
-      if (this.turnLedger.settled(state.id)) state.ack = true; // Natural completion: do not interrupt a later autonomous turn.
+      if (this.turnLedger.steered ? [...state.inputs].every(input => this.turnLedger.settled(input))
+        : this.turnLedger.settled(state.id)) state.ack = true; // Never interrupt a later autonomous turn.
       else {
+        const additionId = this.turnLedger.additionId;
+        if (additionId && state.inputs.has(additionId) && !this.turnLedger.turns.get(additionId)?.started
+          && !this.turnLedger.settled(additionId)) {
+          // A targeted interrupt alone leaves queued text runnable. Withdraw only this UUID
+          // before interrupting. A raced dequeue still needs the interrupt and both terminals.
+          void this.nativeControl('cancel_async_message', { message_uuid: additionId }).catch(() => {});
+        }
         state.requestId = `interrupt-${randomUUID()}`;
         // Native targeting accepts at most eight UUIDs; oversized lists silently
         // become unscoped interrupts. Target recent lineage but join every input.

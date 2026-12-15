@@ -404,6 +404,9 @@ describe('native Codex goal lifecycle', () => {
     };
     const text = vi.fn(); const pending = executor.executeGoal({}, { onDisplayText: text }); await tick();
     expect(text).toHaveBeenCalledWith('during resume');
+    expect(executor.getSteerTarget()).toBeUndefined();
+    await expect(executor.steerTurn('early', 'Goal instruction')).resolves.toBe('unavailable');
+    expect(client.requests.some(request => request.method === 'turn/steer')).toBe(false);
     expect(client.requests.find(request => request.method === 'thread/goal/set' && request.params.status === 'active')?.params).toEqual({ threadId: 'native-thread', status: 'active', origin: 'user' });
     expect(client.goal?.tokensUsed).toBe(12);
     client.update('complete'); completed('early'); await pending;

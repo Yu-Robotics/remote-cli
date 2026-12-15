@@ -54,6 +54,8 @@ export interface CodexAppServerExecutorOptions {
 
 interface ActiveTurn {
   options: ExecuteOptions;
+  aborting?: boolean;
+  steer?: { token: string; threadId: string; turnId: string };
   unattendedInputReported?: boolean;
   scheduledAbort?: Promise<boolean>;
   settleScheduledAbort?: (interrupted: boolean) => void;
@@ -105,6 +107,7 @@ interface PendingUserInput {
 const DEFAULT_INACTIVITY_TIMEOUT_MS = 10 * 60 * 1000;
 const DEFAULT_COMPACT_TIMEOUT_MS = 10 * 60 * 1000;
 const SCHEDULE_INTERRUPT_TIMEOUT_MS = 10_000;
+const STEER_TIMEOUT_MS = 5_000;
 const ACCOUNT_USAGE_TIMEOUT_MS = 10_000;
 const GOAL_CONTROL_TIMEOUT_MS = 10_000;
 const GOAL_RECOVERY_GUIDANCE = 'Use /goal resume to continue the saved native goal, or /goal pause or /goal clear before sending another task.';
@@ -384,6 +387,12 @@ export class CodexAppServerExecutor implements IExecutor {
             void this.failAndRestart('Codex app-server returned no turn ID');
             return;
           }
+          // A notification alone cannot bind a queue instruction to our start request.
+          if (pinned === undefined && !this.delegationWorker && !active.aborting
+            && (active.turnId === null || active.turnId === turnId)
+            && (response.turn.status === undefined || response.turn.status === 'inProgress')) {
+            active.steer = { token: randomUUID(), threadId: params.threadId, turnId };
+          }
           active.turnId = turnId;
         }).catch((error) => {
           if (this.activeTurn === active) {
@@ -396,6 +405,36 @@ export class CodexAppServerExecutor implements IExecutor {
       return { success: false, error: preparation?.cancelled ? 'Scheduled Codex turn cancelled before dispatch.' : this.errorMessage(error) };
     } finally {
       if (this.preparingSchedule === preparation) this.preparingSchedule = undefined;
+    }
+  }
+
+  getSteerTarget(): string | undefined {
+    const active = this.activeTurn;
+    if (!active?.steer || active.aborting || active.turnId !== active.steer.turnId
+      || !this.codexThreadId || this.codexThreadId !== active.steer.threadId
+      || this.destroyed || this.settingsBlocked || this.transportStop || !this.threadReady
+      || this.goalRun || this.goalControl || this.preparingSchedule || active.options.hostScheduleSessionId !== undefined
+      || this.isWaitingInput() || !this.client.isRunning()) return;
+    return active.steer.token;
+  }
+
+  async steerTurn(target: string, text: string): Promise<'accepted' | 'unavailable' | 'unknown'> {
+    const steer = this.activeTurn?.steer;
+    if (!steer || !target || typeof text !== 'string' || !text.trim() || this.getSteerTarget() !== target) return 'unavailable';
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      // requireRunning writes synchronously on the existing transport. Never retry a lost reply.
+      const request = this.client.request('turn/steer', {
+        threadId: steer.threadId, expectedTurnId: steer.turnId, input: [{ type: 'text', text, text_elements: [] }],
+      }, STEER_TIMEOUT_MS, true);
+      const reply = await Promise.race([request, new Promise<undefined>(resolve => {
+        timer = setTimeout(() => resolve(undefined), STEER_TIMEOUT_MS);
+      })]);
+      return reply?.turnId === steer.turnId ? 'accepted' : 'unknown';
+    } catch {
+      return 'unknown';
+    } finally {
+      if (timer) clearTimeout(timer);
     }
   }
 
@@ -803,6 +842,7 @@ export class CodexAppServerExecutor implements IExecutor {
     }
     const active = this.activeTurn;
     if (!active || !this.codexThreadId) return false;
+    active.aborting = true;
 
     for (const pending of this.pendingUserInputs.splice(0)) {
       this.finishApproval(pending, 'expired');
@@ -1551,7 +1591,10 @@ export class CodexAppServerExecutor implements IExecutor {
           }
           this.goalNotice(goalRun, 'Native goal running');
         }
-        if (this.activeTurn && typeof params.turn?.id === 'string') this.activeTurn.turnId = params.turn.id;
+        if (this.activeTurn && typeof params.turn?.id === 'string') {
+          if (this.activeTurn.turnId !== params.turn.id) this.activeTurn.steer = undefined;
+          this.activeTurn.turnId = params.turn.id;
+        }
         break;
       case 'thread/status/changed':
         if (goalRun && params.status?.type === 'idle' && goalRun.goal?.status === 'active') {

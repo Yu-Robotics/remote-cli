@@ -99,6 +99,10 @@ export class AgySessionSchedules {
   private lastTerminal = -1;
   private foreground = false;
   private executionForeground = false;
+  private additionalForeground = false;
+  // Display evidence only. Losing it must not change native settlement or ownership.
+  private additionReplies?: { step: number; text: string; signature: string }[];
+  private emptyHandoff = false;
   private executionManagement = false;
   private foregroundResult?: { success: boolean; output: string };
   private readonly pendingWakes = new Map<number, { job: Job; row: TranscriptRecord; id: string }>();
@@ -216,6 +220,39 @@ export class AgySessionSchedules {
 
   /** Called before a genuine foreground prompt; ACP text is not schedule output. */
   beginForeground(): void { this.check(); if (this.operation || this.foreground || this.boundary !== undefined) throw new Error('AGY host is busy.'); this.foregroundResult = undefined; this.foreground = true; this.executionForeground = true; }
+  // A chat-only ACP update can produce one combined Stop or two consecutive Stops.
+  // Never extend ownership on a scheduling host, a management operation or a wake.
+  get canAddForegroundInput(): boolean {
+    return this.foreground && this.executionForeground && !this.additionalForeground && !this.failure
+      && !this.ready && !this.jobs.size && !this.operation && !this.scope && !this.pendingWakes.size;
+  }
+  beginForegroundAddition(records: TranscriptRecord[] = []): boolean {
+    if (!this.canAddForegroundInput) return false;
+    this.additionalForeground = true;
+    this.additionReplies = [];
+    // The click can arrive between PostInvocation and Stop.
+    if (this.invocation?.outputs) this.observeAdditionReplies(records, this.invocation.outputs);
+    return true;
+  }
+  private observeAdditionReplies(records: TranscriptRecord[], outputs: Map<number, string>): void {
+    if (!this.additionReplies) return;
+    for (const [step, signature] of outputs) {
+      const row = records.find(record => record.step_index === step);
+      if (!row?.content || this.additionReplies.length >= 2 || Buffer.byteLength(row.content) > 256 * 1024
+        || this.signature(row) !== signature) {
+        this.additionReplies = undefined;
+        return;
+      }
+      this.additionReplies.push({ step, text: row.content, signature });
+    }
+  }
+  get additionPrefix(): string | undefined {
+    return this.additionReplies?.[0]?.text;
+  }
+  get confirmedAddition(): string[] | undefined {
+    if (this.failure || this.boundary !== undefined || !this.foregroundResult?.success) return;
+    return this.additionReplies?.map(reply => reply.text);
+  }
   get foregroundInvocationStart(): number | undefined {
     return this.foreground && this.executionForeground && !this.operation && !this.invocation?.outputs ? this.invocation?.start : undefined;
   }
@@ -224,7 +261,15 @@ export class AgySessionSchedules {
     this.endOperationTurn();
     return true;
   }
-  endForeground(): { success: boolean; output: string } | undefined { this.foreground = false; this.endOperationTurn(); return this.foregroundResult; }
+  endForeground(): { success: boolean; output: string } | undefined {
+    this.foreground = false;
+    if (this.additionalForeground) this.executionForeground = false;
+    this.additionalForeground = false;
+    this.additionReplies = undefined;
+    this.emptyHandoff = false;
+    this.endOperationTurn();
+    return this.foregroundResult;
+  }
   private endOperationTurn(): void {
     if (!this.scope?.inTurn) return;
     this.scope.ended = true;
@@ -299,6 +344,7 @@ export class AgySessionSchedules {
         invocation.outputs = new Map(records.filter(row => row.step_index >= invocation.start
           && row.source === 'MODEL' && row.type === 'PLANNER_RESPONSE' && row.status === 'DONE' && !row.tool_calls?.length)
           .map(row => [row.step_index, this.signature(row)]));
+        this.observeAdditionReplies(records, invocation.outputs);
       }
       if (this.boundary !== undefined && !this.failure) this.observeWakes(records);
       if (event === 'Stop' && this.boundary !== undefined) this.complete(payload, records);
@@ -381,22 +427,46 @@ export class AgySessionSchedules {
     }
     const outputs = rows.filter(row => row.source === 'MODEL' && row.type === 'PLANNER_RESPONSE' && row.status === 'DONE' && !row.tool_calls?.length);
     const latest = outputs.filter(row => row.step_index >= invocation.start);
+    const firstOfPair = this.additionalForeground && this.foreground && this.executionForeground
+      && !this.foregroundResult && !wakes.length && !rows.some(nativeWake) && !this.operation && !this.executionManagement;
+    // An empty first Stop can be the hand-off to the second request. It cannot
+    // prove successful completion by itself.
+    const handoff = firstOfPair && payload.terminationReason === 'NO_TOOL_CALL' && payload.error === '' && !outputs.length;
     if (latest.length !== invocation.outputs.size || latest.some(row => invocation.outputs!.get(row.step_index) !== this.signature(row))
-      || payload.terminationReason === 'NO_TOOL_CALL' && latest.length === 0) throw new Error('AGY Stop output is not confirmed by its invocation.');
+      || payload.terminationReason === 'NO_TOOL_CALL' && latest.length === 0 && !handoff) throw new Error('AGY Stop output is not confirmed by its invocation.');
     // Stop is the native batch terminal; fullyIdle is NOT future-job absence.
     const success = payload.terminationReason === 'NO_TOOL_CALL' && payload.error === '' && outputs.length > 0;
     const prefix = wakes.length && (this.executionForeground || this.executionManagement) ? 'Native combined result for scheduled reminders and foreground/management input:\n'
       : rows.filter(row => nativeWake(row)).length > 1 ? 'Native combined result for concurrently due tasks:\n' : '';
     let output = prefix + outputs.map(row => row.content ?? '').join('\n');
-    if (Buffer.byteLength(output) > 256 * 1024) output = Buffer.from(output).subarray(0, 255 * 1024).toString('utf8') + '\n[Native output truncated]';
-    if (this.executionForeground) this.foregroundResult = { success, output };
+    const truncated = Buffer.byteLength(output) > 256 * 1024;
+    if (truncated) output = Buffer.from(output).subarray(0, 255 * 1024).toString('utf8') + '\n[Native output truncated]';
+    if (this.additionReplies) {
+      // A combined Stop validates the last invocation above. Also check the
+      // earlier reply against its own PostInvocation before repairing a gap.
+      const replies = this.additionReplies;
+      const current = replies.filter(reply => reply.step >= this.boundary!);
+      if (truncated || !this.executionForeground || this.executionManagement || this.operation || wakes.length
+        || rows.some(nativeWake) || (!success && !handoff) || payload.continuationActive !== false
+        || current.length !== outputs.length || outputs.some((row, index) => row.step_index !== current[index].step)
+        || replies.some(reply => {
+          const row = records.find(record => record.step_index === reply.step);
+          return !row || this.signature(row) !== reply.signature;
+        })) this.additionReplies = undefined;
+    }
+    if (this.executionForeground) {
+      const prior = this.additionalForeground ? this.foregroundResult : undefined;
+      if (prior?.output) output = [prior.output, output].filter(Boolean).join('\n\n');
+      this.foregroundResult = { success: success && (!prior || prior.success || this.emptyHandoff), output };
+      this.emptyHandoff = handoff;
+    }
     if (this.terminals.size + wakes.length + outputs.length > 8192) throw new Error('AGY occurrence evidence capacity reached.');
     this.lastTerminal = Math.max(this.lastTerminal, ...rows.map(row => row.step_index));
     this.seenHookTerminal = true;
     this.endOperationTurn();
     this.boundary = undefined;
     this.invocation = undefined;
-    this.executionForeground = false; this.executionManagement = false;
+    this.executionForeground = firstOfPair; this.executionManagement = false;
     this.pendingWakes.clear();
     for (const { job, row, id } of wakes) {
       this.observed.set(row.step_index, this.signature(row));

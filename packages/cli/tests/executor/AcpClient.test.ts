@@ -72,6 +72,36 @@ describe('AcpClient', () => {
     vi.clearAllMocks();
   });
 
+  it('reports a prompt write separately from native completion', async () => {
+    const written = vi.fn();
+    const done = vi.fn();
+    const pending = client.promptWithWriteReceipt('session', [{ type: 'text', text: 'update' }], written).then(done);
+    await vi.waitFor(() => expect(written).toHaveBeenCalledOnce());
+    expect(done).not.toHaveBeenCalled();
+    fake.process.push({ jsonrpc: '2.0', id: request(fake.lines, 'session/prompt').id, result: { stopReason: 'end_turn' } });
+    await pending;
+    expect(done).toHaveBeenCalledOnce();
+  });
+
+  it.each(['closed', 'lost', 'error', 'throw'])('does not confirm an uncertain prompt write (%s)', async mode => {
+    vi.useFakeTimers();
+    const written = vi.fn();
+    callbacks.onRequestDisposition = vi.fn();
+    if (mode === 'closed') fake.process.stdin.end();
+    else vi.spyOn(fake.process.stdin, 'write').mockImplementationOnce((...args: any[]) => {
+      if (mode === 'throw') throw new Error('Synthetic write failure');
+      if (mode === 'error') args[1](new Error('Synthetic error'));
+      return false;
+    });
+    const pending = client.promptWithWriteReceipt('session', [], written);
+    const failure = expect(pending).rejects.toThrow();
+    await vi.advanceTimersByTimeAsync(5001);
+    await failure;
+    expect(written).not.toHaveBeenCalled();
+    expect(callbacks.onRequestDisposition).toHaveBeenCalledOnce();
+    expect(callbacks.onRequestDisposition).toHaveBeenCalledWith(expect.any(Number), 'session/prompt', 'sent');
+  });
+
   it('issues fresh admission only after initial controls finish and expires their setter', async () => {
     let saved = false;
     let initialConfigure: ((id: string, value: string) => Promise<unknown>) | undefined;
