@@ -441,15 +441,17 @@ export class UnifiedThreadManager {
     if (!this.live(binding) || !originCurrent()) throw new Error('This target expired. Reopen /thread.');
     const route = this.deps.hub.getRegisteredConnection(binding.deviceId);
     if (!route || !this.current(binding.openId, route)) throw new Error('The original device is offline.');
-    const fence = this.deps.selections.beginIntent(binding.openId, binding.deviceId);
-    const threads = await this.inventory(binding.openId, binding.deviceId), target = threads.find(t => t.id === threadId);
-    if (!target) throw new Error('This thread no longer exists. Refresh the original device.');
-    const current = () => this.live(binding) && originCurrent() && this.current(binding.openId, route);
-    const result = await this.deps.selections.select(binding.openId, binding.deviceId, target.id, target.name, fence, current);
-    if (result !== 'selected') throw new Error('A newer selection or connection superseded this request.');
-    const lifetime = this.deps.store.getBindingLifetime(binding.openId, binding.deviceId, 'schedule');
-    if (lifetime) this.track(this.deps.display.recordRecent(lifetime, target.id)).catch(() => {});
-    return `Saved target: ${this.deps.display.label(binding.openId, binding.deviceId, 'plain')} / ${target.name}. Confirmed at ${new Date().toISOString()}.`;
+    const fence = this.deps.selections.beginSwitch(binding.openId, binding.deviceId);
+    try {
+      const threads = await this.inventory(binding.openId, binding.deviceId), target = threads.find(t => t.id === threadId);
+      if (!target) throw new Error('This thread no longer exists. Refresh the original device.');
+      const current = () => this.live(binding) && originCurrent() && this.current(binding.openId, route);
+      const result = await this.deps.selections.select(binding.openId, binding.deviceId, target.id, target.name, fence, current);
+      if (result !== 'selected') throw new Error('A newer selection or connection superseded this request.');
+      const lifetime = this.deps.store.getBindingLifetime(binding.openId, binding.deviceId, 'schedule');
+      if (lifetime) this.track(this.deps.display.recordRecent(lifetime, target.id)).catch(() => {});
+      return `Saved target: ${this.deps.display.label(binding.openId, binding.deviceId, 'plain')} / ${target.name}. Confirmed at ${new Date().toISOString()}.`;
+    } finally { this.deps.selections.finishSwitch(fence); }
   }
   async newThread(binding: BindingLifetime, originCurrent = () => true): Promise<string> {
     if (!this.live(binding) || !originCurrent()) throw new Error('This target expired. Reopen /thread.');

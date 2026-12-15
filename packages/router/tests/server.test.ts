@@ -114,7 +114,7 @@ describe('RouterServer', () => {
 
     mockFeishuHandler = {
       setCardSource: vi.fn(),
-      refreshThreadSwitchButtons: vi.fn().mockResolvedValue(undefined),
+      refreshThreadSwitchButtons: vi.fn().mockResolvedValue(true),
       start: vi.fn().mockResolvedValue(undefined),
       stop: vi.fn().mockResolvedValue(undefined),
       setConnectionHub: vi.fn(),
@@ -1349,7 +1349,7 @@ describe('RouterServer', () => {
       { id: 'default-id', name: 'default', status: 'idle' }, { id: 'thread-1', name: 'Thread 1', status: 'idle' },
     ] } }, 'device-1', socket);
     await selecting;
-    expect(mockBindingManager.selectDeviceThread).toHaveBeenCalledWith('user-1', 'device-1', 'thread-1', expect.any(Function), expect.any(Function));
+    expect(mockBindingManager.selectDeviceThread).toHaveBeenCalledWith('user-1', 'device-1', 'thread-1', expect.any(Function), expect.any(Function), undefined);
     mockBindingManager.getThreadSelection.mockReturnValue({ status: 'valid', threadId: 'thread-1' });
     expect(await onResolveActiveThread('user-1', 'device-1')).toEqual({ threadId: 'thread-1', threadName: 'Thread 1' });
   });

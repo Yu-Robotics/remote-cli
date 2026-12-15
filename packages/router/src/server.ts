@@ -465,8 +465,8 @@ export class RouterServer {
       this.lastStreamUpdateTime.delete(key);
       await Promise.all(this.removeActiveCardRoutes(session));
     };
-    this.feishuLongConnHandler.setOnCaptureSelection((openId, deviceId) => this.selections.capture(openId, deviceId));
-    this.feishuLongConnHandler.setOnValidateSelection(fence => this.selections.isCurrent(fence));
+    this.feishuLongConnHandler.setOnCaptureSelection((openId, deviceId) => this.selections.captureInput(openId, deviceId));
+    this.feishuLongConnHandler.setOnValidateSelection(fence => this.selections.isInputCurrent(fence));
     this.feishuLongConnHandler.setOnStartStreaming(async (messageId: string, openId: string, feishuMessageId: string | null, deviceId: string, threadId?: string, pendingNewThread?: boolean, queueCardId?: string, threadName?: string, selectionIntent?: SelectionFence, managementReceipt = false, knownThreadIds?: string[]) => {
       if (feishuMessageId) this.feishuLongConnHandler.bindDiagnosticTask?.(feishuMessageId, messageId);
       console.log(`[RouterServer] Registering streaming session: msgId=${messageId}, feishuMsgId=${feishuMessageId}, deviceId=${deviceId}, threadId=${threadId}, pendingNewThread=${pendingNewThread}`);
@@ -541,14 +541,19 @@ export class RouterServer {
     };
 
     // Register callback for card button thread switching
-    this.feishuLongConnHandler.onCardSwitchThread = async (openId: string, cardId: string, threadId: string) => {
+    this.feishuLongConnHandler.onCardSwitchThread = async (openId, cardId, threadId, _label, switchEventHash) => {
       if (typeof threadId !== 'string' || !threadId || threadId.length > 200) throw new Error('Invalid target thread.');
+      if (switchEventHash && this.store.hasThreadSwitchReceipt(switchEventHash)) {
+        return { notice: 'Switch request already received. Check /thread for the current selection.' };
+      }
+      const arrival = this.selections.orderIntent();
       const source = await this.requireCurrentCardDevice(cardId, openId);
       const route = this.connectionHub.getRegisteredConnection(source.deviceId);
       if (!route || !this.connectionHub.isBoundConnectionCurrent(route, openId, id => this.store.getUserByDeviceId(id))) throw new Error('The original device is offline.');
       if (this.stopping || !this.canRequestInventory(openId)) throw new Error('Thread controls are busy. Retry shortly.');
-      const revision = this.selections.reserveIntent(openId);
-      const fence = { ...this.selections.intent(openId, source.deviceId, revision), epoch: source.epoch };
+      if (!this.selections.isOwnershipCurrent(openId, source.deviceId, source.epoch)) throw new Error('The original device ownership changed. Reopen /thread.');
+      const fence = this.selections.beginSwitch(openId, source.deviceId, arrival);
+      if (switchEventHash) fence.switchEventHash = switchEventHash;
       if (!this.selections.isCurrent(fence)) throw new Error('This selection was superseded. Use a fresh thread card.');
       const messageId = randomUUID();
       return new Promise<string | { notice: string }>((resolve, reject) => {
@@ -1750,6 +1755,7 @@ export class RouterServer {
       return;
     }
     this.threadInventoryRequests.delete(id);
+    if (pending.selection) this.selections.finishSwitch(pending.fence);
     this.threadManager.resumeProbes();
     pending.selection?.reject(error);
   }
@@ -1793,24 +1799,30 @@ export class RouterServer {
           const selected = await this.selections.select(pending.openId, pending.deviceId, target.id, target.name, pending.fence,
             () => current() && !!entry && this.cardOriginCurrent(selection.cardId, entry),
             () => { selection.commitAdmitted = true; });
+          this.selections.finishSwitch(pending.fence);
           clearTimeout(pending.timer);
+          let refreshed: boolean | undefined;
+          if (selected === 'selected' && current() && !selection.acknowledgedPending) {
+            // A second card can still show the previous target even when the store
+            // already contains this choice and no new write was necessary.
+            refreshed = await this.feishuLongConnHandler.refreshThreadSwitchButtons(selection.cardId, pending.deviceId, target.id)
+              .catch(() => false);
+            const life = this.store.getBindingLifetime(pending.openId, pending.deviceId, 'schedule');
+            if (life && selection.commitAdmitted && current()) await this.display.recordRecent(life, target.id).catch(() => {});
+          }
           // A stale post-write guard cannot undo a committed snapshot. Report the
           // historical save without claiming it is still the user's active choice.
-          if (selection.commitAdmitted) {
+          if (selection.commitAdmitted && (selection.acknowledgedPending || selected !== 'selected' || !current())) {
             const notice = `Thread preference was saved: ${this.deviceLabel(pending.openId, pending.deviceId)} / ${target.name} at ${new Date().toISOString()}. Check /thread list before sending work if the connection or selection changed.`;
             if (selection.acknowledgedPending) await this.sendSelectionOutcome(pending.openId, notice);
-            else if (selected !== 'selected' || !current()) selection.resolve({ notice });
-            else {
-              await this.feishuLongConnHandler.refreshThreadSwitchButtons(selection.cardId, pending.deviceId, target.id).catch(() => {});
-              const life = this.store.getBindingLifetime(pending.openId, pending.deviceId, 'schedule');
-              if (life) await this.display.recordRecent(life, target.id).catch(() => {});
-              selection.resolve(`${this.deviceLabel(pending.openId, pending.deviceId)} / ${target.name}. Confirmed at ${new Date().toISOString()}`);
-            }
+            else selection.resolve({ notice });
           } else {
-            if (selected !== 'selected') throw new Error('This selection was superseded or the device changed.');
-            selection.resolve(`${this.deviceLabel(pending.openId, pending.deviceId)} / ${target.name}. Confirmed at ${new Date().toISOString()}`);
+            if (selected !== 'selected' || !current()) throw new Error('This selection was superseded or the device changed.');
+            const confirmation = refreshed === false ? 'Card refresh unconfirmed. Check /thread.' : `Confirmed at ${new Date().toISOString()}`;
+            selection.resolve(`${this.deviceLabel(pending.openId, pending.deviceId)} / ${target.name}. ${confirmation}`);
           }
         } catch (error) {
+          this.selections.finishSwitch(pending.fence);
           if (selection.acknowledgedPending) await this.sendSelectionOutcome(pending.openId,
             'The thread selection could not be confirmed durably. Do not assume it changed or remained unchanged. Check /thread list after Router storage recovers; no action was replayed.');
           else selection.reject(error instanceof Error ? error : new Error('Could not save the thread selection.'));

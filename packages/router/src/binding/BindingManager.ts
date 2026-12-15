@@ -230,11 +230,11 @@ export class BindingManager {
 
   /** Select the entire route in one immediate durable snapshot. */
   async selectDeviceThread(openId: string, deviceId: string, threadId: string,
-    guard: () => boolean = () => true, onCommitAdmitted?: () => void): Promise<boolean> {
+    guard: () => boolean = () => true, onCommitAdmitted?: () => void, switchEventHash?: string): Promise<boolean> {
     return this.mutate(async () => {
       if (!guard()) return false;
       this.assertOwnership(deviceId, openId);
-      return this.store.setDeviceThreadSelection(openId, deviceId, threadId, { activate: true, guard, onCommitAdmitted });
+      return this.store.setDeviceThreadSelection(openId, deviceId, threadId, { activate: true, guard, onCommitAdmitted, switchEventHash });
     });
   }
 

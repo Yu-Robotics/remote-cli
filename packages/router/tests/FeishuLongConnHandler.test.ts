@@ -2417,7 +2417,7 @@ describe('FeishuLongConnHandler', () => {
       expect(getButtons(refreshed)).toHaveLength(3);
       expect(refreshed).toContainEqual({ tag: 'markdown', content: 'Original answer' });
       expect(getButtons(refreshed)[1]).toMatchObject({ type: 'primary', text: { content: '✓ review' } });
-      expect(refreshed).toContainEqual({ tag: 'markdown', content: '📍 **Reply from:** default · project' });
+      expect(refreshed).toContainEqual({ tag: 'markdown', content: '📍 **Reply from:** default · project\n**New messages at last update:** review' });
       mockBindingManager.getUserBinding.mockResolvedValue({ openId: 'owner', devices: [{ deviceId: 'device' }] });
       mockBindingManager.getActiveDevice.mockResolvedValue({ deviceId: 'device' });
       mockBindingManager.getUserDevices.mockResolvedValue([{ deviceId: 'device' }]);
@@ -2513,7 +2513,7 @@ describe('FeishuLongConnHandler', () => {
       const elements = JSON.parse(mockClient.im.message.patch.mock.calls[0][0].data.content).body.elements;
       expect(elements[0].content).toContain(replyName);
       expect(elements).toContainEqual({
-        tag: 'markdown', content: `📍 **Reply from:** ${replyName} · project-b`,
+        tag: 'markdown', content: `📍 **Reply from:** ${replyName} · project-b\n**New messages at last update:** thread-3`,
       });
       const buttons = getButtons(elements);
       expect(buttons[0]).toMatchObject({ type: 'default', disabled: false });
@@ -2531,7 +2531,7 @@ describe('FeishuLongConnHandler', () => {
       ];
       await handler.finalizeStreamingMessage('card-2', [], undefined, 'user', undefined, undefined, threads, 't2');
       const elements = JSON.parse(mockClient.im.message.patch.mock.calls[0][0].data.content).body.elements;
-      expect(elements).toContainEqual(expect.objectContaining({ content: '📍 **Reply from:** thread-2 · project-b' }));
+      expect(elements).toContainEqual(expect.objectContaining({ content: '📍 **Reply from:** thread-2 · project-b\n**New messages at last update:** default' }));
       expect(getButtons(elements)[0]).toMatchObject({ type: 'primary', text: { content: '✓ default' } });
       expect(getButtons(elements)[1].type).toBe('default');
     });
@@ -2579,7 +2579,7 @@ describe('FeishuLongConnHandler', () => {
       });
       await vi.waitFor(() => expect(mockClient.im.message.patch).toHaveBeenCalledTimes(2));
       const switched = JSON.parse(mockClient.im.message.patch.mock.calls[1][0].data.content).body.elements;
-      expect(switched).toContainEqual(expect.objectContaining({ content: '📍 **Reply from:** thread-2 · project-b' }));
+      expect(switched).toContainEqual(expect.objectContaining({ content: '📍 **Reply from:** thread-2 · project-b\n**New messages at last update:** thread-3' }));
       expect(getButtons(switched)[1]).toMatchObject({ type: 'primary', disabled: false });
     });
 
@@ -2612,7 +2612,7 @@ describe('FeishuLongConnHandler', () => {
         const value = buttons[index].behaviors[0].value;
         expect(value.threadId).toBe(threads[index].id);
         await handler.handleCardAction({ operator: { open_id: 'owner' }, context: { open_message_id: 'switch-card' }, action: { value } });
-        expect(handler.onCardSwitchThread).toHaveBeenLastCalledWith('owner', 'switch-card', threads[index].id, threads[index].name);
+        expect(handler.onCardSwitchThread).toHaveBeenLastCalledWith('owner', 'switch-card', threads[index].id, threads[index].name, undefined);
       }
     });
 
@@ -3366,7 +3366,7 @@ describe('FeishuLongConnHandler', () => {
 
       await (handler as any).handleMessageEvent(data);
 
-      expect(handleCommandSpy).toHaveBeenCalledWith('ou_123', 'msg_123', '/bind ABC', undefined, undefined, undefined, true);
+      expect(handleCommandSpy).toHaveBeenCalledWith('ou_123', 'msg_123', '/bind ABC', undefined, undefined, undefined, true, undefined, undefined);
     });
 
     it('should route regular messages to handleRegularCommand', async () => {
@@ -4199,9 +4199,28 @@ describe('FeishuLongConnHandler', () => {
 
       const result = await handler.handleCardAction(data);
 
-      expect(onCardSwitchThread).toHaveBeenCalledWith('ou_123', 'card_1', 't1', 'T1');
+      expect(onCardSwitchThread).toHaveBeenCalledWith('ou_123', 'card_1', 't1', 'T1', undefined);
       expect(refreshSpy).toHaveBeenCalledWith('card_1', '', 't1');
       expect(result).toEqual({ toast: expect.objectContaining({ content: 'Switched to: T1' }) });
+    });
+
+    it('deduplicates in-flight switches per actor for a bounded time without retaining raw event IDs', async () => {
+      const now = Date.now();
+      const switchThread = vi.fn().mockResolvedValue({ notice: 'Received' });
+      handler.onCardSwitchThread = switchThread;
+      const event = (actor: string) => ({ event_id: 'synthetic-delivery', operator: { open_id: actor },
+        context: { open_message_id: 'source' }, action: { value: { action: 'switch_thread', threadId: 'target' } } });
+      const first = handler.handleCardAction(event('first'));
+      expect((await handler.handleCardAction(event('first'))).toast.content).toContain('already received');
+      await first;
+      await handler.handleCardAction(event('second'));
+      expect(switchThread).toHaveBeenCalledTimes(2);
+      expect(switchThread.mock.calls[0][4]).toMatch(/^[0-9a-f]{64}$/);
+      expect(switchThread.mock.calls[0][4]).not.toEqual(switchThread.mock.calls[1][4]);
+      const clock = vi.spyOn(Date, 'now').mockReturnValue(now + 3_601_000);
+      try { await handler.handleCardAction(event('first')); }
+      finally { clock.mockRestore(); }
+      expect(switchThread).toHaveBeenCalledTimes(3);
     });
 
     it('should handle switch_thread with error', async () => {
@@ -4499,10 +4518,10 @@ describe('FeishuLongConnHandler', () => {
   });
 
   describe('refreshThreadSwitchButtons', () => {
-    it('should warn if no state found', async () => {
-      const warnSpy = vi.spyOn(console, 'warn');
-      await (handler as any).refreshThreadSwitchButtons('invalid_card', 't1');
-      expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining('No thread switch state found'));
+    it('reports an unavailable card without patching or logging the card identifier', async () => {
+      await expect(handler.refreshThreadSwitchButtons('invalid_card', 't1')).resolves.toBe(false);
+      expect(mockClient.im.message.patch).not.toHaveBeenCalled();
+      expect(console.warn).not.toHaveBeenCalledWith(expect.stringContaining('invalid_card'));
     });
 
     it('should patch card with updated elements', async () => {
@@ -4514,9 +4533,10 @@ describe('FeishuLongConnHandler', () => {
         createdAt: Date.now()
       });
 
-      mockClient.im.message.patch.mockResolvedValue({});
-
-      await (handler as any).refreshThreadSwitchButtons('card_1', 't1');
+      mockClient.im.message.patch.mockResolvedValueOnce({}).mockResolvedValueOnce({ code: 0 });
+      await expect(handler.refreshThreadSwitchButtons('card_1', 't1')).resolves.toBe(false);
+      expect((handler as any).threadSwitchCardState.get('card_1').activeThreadId).toBe('t0');
+      await expect(handler.refreshThreadSwitchButtons('card_1', 't1')).resolves.toBe(true);
 
       expect(mockClient.im.message.patch).toHaveBeenCalledWith(expect.objectContaining({
         path: { message_id: 'card_1' }

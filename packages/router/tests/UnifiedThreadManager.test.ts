@@ -207,9 +207,11 @@ describe('unified device and thread manager', () => {
   it('rejects replaced sockets and ignores stale responses without changing selection', async () => {
     const old = connect('b', false); const pending = manager.select(binding('b'), 'project-id').catch(error => error);
     await vi.waitFor(() => expect(old.send).toHaveBeenCalled());
+    expect(selections.captureInput('owner', 'a').switchPending).toBe(true);
     connect('b', false);
     await manager.response('b', old as any, { messageId: JSON.parse(old.send.mock.calls[0][0]).messageId, status: { threads } });
     manager.disconnect('b'); expect(await pending).toBeInstanceOf(Error);
+    expect(selections.captureInput('owner', 'a').switchPending).toBe(false);
     expect(store.getUserBinding('owner')?.activeDeviceId).toBe('a');
   });
   it('keeps live inventory usable when optional catalog persistence is unavailable', async () => {
@@ -219,6 +221,7 @@ describe('unified device and thread manager', () => {
     await vi.waitFor(() => expect(JSON.stringify(patch.mock.calls)).toContain('Project'));
     await click('select');
     expect(store.getUserBinding('owner')?.activeDeviceId).toBe('b');
+    expect(selections.captureInput('owner', 'b').switchPending).toBe(false);
     await manager.open('owner', 'b');
     expect(JSON.stringify(create.mock.calls.at(-1))).toContain('complete');
     hub.unregisterConnection('b'); manager.disconnect('b');

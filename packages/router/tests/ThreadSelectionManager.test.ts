@@ -70,6 +70,35 @@ describe('ThreadSelectionManager', () => {
     expect(await selections.resolve('user-a', 'device-a')).toEqual({ threadId: 'new-thread', threadName: 'New Thread' });
   });
 
+  it('orders validated clicks per owner and never releases a newer pending switch from stale work', () => {
+    const before = selections.captureInput('user-a', 'device-a');
+    const earlier = selections.orderIntent();
+    const later = selections.orderIntent();
+    expect(selections.isInputCurrent(before)).toBe(true);
+    const current = selections.beginSwitch('user-a', 'device-b', later);
+    const stale = selections.beginSwitch('user-a', 'device-a', earlier);
+    expect(selections.isCurrent(stale)).toBe(false);
+    expect(selections.isCurrent(current)).toBe(true);
+    expect(selections.isInputCurrent(before)).toBe(false);
+    selections.finishSwitch(stale);
+    const held = selections.captureInput('user-a', 'device-a');
+    expect(held.switchPending).toBe(true);
+    expect(selections.captureInput('user-b', 'device-b').switchPending).toBe(false);
+    selections.finishSwitch(current);
+    expect(selections.isInputCurrent(held)).toBe(false);
+    expect(selections.isInputCurrent(selections.captureInput('user-a', 'device-a'))).toBe(true);
+  });
+
+  it('invalidates an input snapshot after a durable route change without a new intent', async () => {
+    const prior = selections.captureInput('user-a', 'device-a');
+    await bindings.selectDeviceThread('user-a', 'device-a', 'target');
+    expect(selections.isInputCurrent(prior)).toBe(false);
+    expect(selections.isOriginCurrent(prior)).toBe(true);
+    const current = selections.captureInput('user-a', 'device-a');
+    await bindings.updateLastActive('user-a');
+    expect(selections.isInputCurrent(current)).toBe(true);
+  });
+
   it('does not resurrect a selection after unbind and rebind', async () => {
     await selections.select('user-a', 'device-a', 'thread-a');
     await bindings.unbindDevice('user-a', 'device-a');

@@ -171,6 +171,191 @@ describe('Router durable selected-thread integration', () => {
     return socket.sent.filter(message => message.type === MessageType.COMMAND);
   }
 
+  const numbered = [
+    { id: 'default-id', name: 'default', status: 'idle' },
+    ...Array.from({ length: 11 }, (_, index) => ({
+      id: `slot-${index + 2}`, name: `thread-${index + 2}`, status: 'idle',
+    })),
+  ];
+
+  it('does not route unquoted messages to the old selection while a switch is being verified', async () => {
+    const context = await createRouter();
+    await context.bindings.bindUser('user-a', 'device-a', 'Laptop');
+    const socket = await startLegacy(context.server);
+    await select(context, 'source', 'device-a', 'slot-9');
+    const selection = context.feishu.onCardSwitchThread('user-a', 'source', 'slot-12');
+    await vi.waitFor(() => expect(socket.sent.some(message => message.type === 'status')).toBe(true));
+    const download = vi.spyOn(context.feishu, 'downloadFeishuImage').mockResolvedValue({ type: 'image', data: 'fixture' });
+    await context.feishu.handleMessageEvent({ sender: { sender_id: { open_id: 'user-a' } },
+      message: { message_type: 'image', message_id: 'early-image', content: JSON.stringify({ image_key: 'image' }) } });
+    expect(download).not.toHaveBeenCalled();
+    await text(context, 'too early');
+    await text(context, '/status');
+    await text(context, '/skills');
+    await context.feishu.openCommandMenu('user-a');
+    expect(context.feishu.sendMessage).toHaveBeenCalledWith('user-a', expect.stringContaining('switch in progress'));
+    await text(context, '/thread');
+    expect(context.feishu.sendTaskNotificationCard).toHaveBeenCalledOnce();
+    await context.feishu.handleMessageEvent({ sender: { sender_id: { open_id: 'user-a' } },
+      message: { message_type: 'file', message_id: 'pending-file',
+        content: JSON.stringify({ file_key: 'fixture-key', file_name: 'report.txt' }) } });
+    await text(context, 'deliberate reply', 'source');
+    await answerSelection(context, socket, numbered);
+    await selection;
+    await text(context, 'after confirmation');
+    expect(commands(socket).map(message => [message.content, message.threadId])).toEqual([
+      ['deliberate reply', 'slot-9'], ['after confirmation', 'slot-12'],
+    ]);
+    expect(context.feishu.replyToMessage).toHaveBeenCalledTimes(5);
+    for (const [, message] of context.feishu.replyToMessage.mock.calls) expect(message).toContain('switch in progress');
+  });
+
+  it.each(['hello', '/status'])('does not redirect %s when a switch completes during device lookup', async content => {
+    const context = await createRouter();
+    await context.bindings.bindUser('user-a', 'device-a', 'Laptop');
+    const socket = await startLegacy(context.server);
+    await select(context, 'source', 'device-a', 'slot-9');
+    const bindings = context.feishu.bindingManager;
+    const getActiveDevice = bindings.getActiveDevice.bind(bindings);
+    vi.spyOn(bindings, 'getActiveDevice').mockImplementationOnce(async () => {
+      await click(context, socket, 'source', 'slot-12', numbered);
+      return getActiveDevice('user-a');
+    });
+    await text(context, content);
+    expect(context.store.getDeviceThreadSelection('user-a', 'device-a')).toMatchObject({ threadId: 'slot-12' });
+    expect(commands(socket)).toHaveLength(0);
+    expect(context.feishu.replyToMessage).toHaveBeenCalledWith(expect.any(String), expect.stringContaining('resend'));
+    await text(context, 'after confirmation');
+    expect(commands(socket).map(command => command.threadId)).toEqual(['slot-12']);
+  });
+
+  it('never redirects an image when a switch completes during download', async () => {
+    const context = await createRouter();
+    await context.bindings.bindUser('user-a', 'device-a', 'Laptop');
+    const socket = await startLegacy(context.server);
+    await select(context, 'source', 'device-a', 'slot-9');
+    vi.spyOn(context.feishu, 'downloadFeishuImage').mockImplementationOnce(async () => {
+      await click(context, socket, 'source', 'slot-12', numbered);
+      return { type: 'image', data: 'fixture' };
+    });
+    await context.feishu.handleMessageEvent({ sender: { sender_id: { open_id: 'user-a' } },
+      message: { message_type: 'image', message_id: 'delayed-image', content: JSON.stringify({ image_key: 'image' }) } });
+    expect(commands(socket)).toHaveLength(0);
+    expect(context.feishu.replyToMessage).toHaveBeenCalledWith('delayed-image', expect.stringContaining('not sent'));
+  });
+
+  it('ignores a repeated switch event after a later choice but accepts a fresh click on the same button', async () => {
+    const context = await createRouter();
+    await context.bindings.bindUser('user-a', 'device-a', 'Laptop');
+    const socket = await startLegacy(context.server);
+    await register(context, 'source');
+    const chooseNine = (id: string) => context.feishu.handleCardAction({ event_id: id, operator: { open_id: 'user-a' },
+      context: { open_message_id: 'source' }, action: { value: { action: 'switch_thread', threadId: 'slot-9' } } });
+    const first = chooseNine('click-first');
+    await answerSelection(context, socket, numbered);
+    expect((await first).toast.type).toBe('success');
+    expect((await click(context, socket, 'source', 'slot-12', numbered)).toast.type).toBe('success');
+    expect((await chooseNine('click-first')).toast.type).toBe('info');
+    expect(socket.sent.filter(message => message.type === 'status')).toHaveLength(2);
+    await text(context, 'after repeated delivery');
+    expect(commands(socket).at(-1).threadId).toBe('slot-12');
+    const again = chooseNine('click-again');
+    await answerSelection(context, socket, numbered);
+    expect((await again).toast.type).toBe('success');
+    await text(context, 'after fresh click');
+    expect(commands(socket).at(-1).threadId).toBe('slot-9');
+  });
+
+  it('remembers a consumed switch after restart even if its target was already selected', async () => {
+    const initial = await createRouter();
+    await initial.bindings.bindUser('user-a', 'device-a', 'Laptop');
+    const socket = await startLegacy(initial.server);
+    await select(initial, 'source', 'device-a', 'slot-9');
+    const event = { event_id: 'synthetic-switch-event', operator: { open_id: 'user-a' },
+      context: { open_message_id: 'source' }, action: { value: { action: 'switch_thread', threadId: 'slot-9' } } };
+    const first = initial.feishu.handleCardAction(event);
+    await answerSelection(initial, socket, numbered);
+    expect((await first).toast.type).toBe('success');
+    await click(initial, socket, 'source', 'slot-12', numbered);
+    socket.close();
+    await initial.store.flush();
+    expect(await fs.readFile(storePath, 'utf8')).not.toContain(event.event_id);
+    const restored = await createRouter();
+    const replacement = await startLegacy(restored.server);
+    expect((await restored.feishu.handleCardAction(event)).toast.content).toContain('already received');
+    expect(replacement.sent.filter(message => message.type === 'status')).toHaveLength(0);
+    await text(restored, 'after restart');
+    expect(commands(replacement).at(-1).threadId).toBe('slot-12');
+    const fresh = restored.feishu.handleCardAction({ ...event, event_id: 'synthetic-new-click' });
+    await answerSelection(restored, replacement, numbered);
+    expect((await fresh).toast.type).toBe('success');
+    expect(restored.store.getDeviceThreadSelection('user-a', 'device-a')).toMatchObject({ threadId: 'slot-9' });
+  });
+
+  it('reports a failed display refresh separately from a confirmed thread preference', async () => {
+    const context = await createRouter();
+    await context.bindings.bindUser('user-a', 'device-a', 'Laptop');
+    const socket = await startLegacy(context.server);
+    await select(context, 'source', 'device-a', 'slot-9');
+    vi.spyOn(context.feishu, 'refreshThreadSwitchButtons').mockRejectedValue(new Error('Synthetic patch failure'));
+    for (const attempt of ['changed', 'unchanged']) {
+      const result = await click(context, socket, 'source', 'slot-12', numbered);
+      expect(result.toast.content).toContain('thread-12');
+      expect(result.toast.content).toContain('Card refresh unconfirmed. Check /thread');
+      await text(context, attempt);
+      expect(commands(socket).at(-1).threadId).toBe('slot-12');
+    }
+  });
+
+  it('refreshes an old card when its requested thread is already selected and keeps replies on the original thread', async () => {
+    const context = await createRouter();
+    await context.bindings.bindUser('user-a', 'device-a', 'Laptop');
+    const socket = await startLegacy(context.server);
+    await select(context, 'first-card', 'device-a', 'slot-9');
+    await register(context, 'second-card', 'slot-9');
+    const { feishu } = context;
+    feishu.finalizeStreamingMessage.mockRestore();
+    const cards = new Map<string, any[]>();
+    vi.spyOn(feishu.client.im.message, 'patch').mockImplementation(async ({ path, data }: any) => {
+      cards.set(path.message_id, JSON.parse(data.content).body.elements);
+      return { code: 0 };
+    });
+    const buttons = (card: string) => cards.get(card)!.flatMap(row => row.columns ?? [])
+      .map(column => column.elements[0]).filter(button => button.behaviors?.[0].value.action === 'switch_thread');
+    const highlighted = (card: string) => buttons(card).filter(button => button.type === 'primary')
+      .map(button => button.behaviors[0].value.threadId);
+    for (const card of ['first-card', 'second-card']) {
+      expect(await feishu.finalizeStreamingMessage(card, [], undefined, 'user-a', undefined, 'thread-9', numbered, 'slot-9')).toBe(true);
+      expect(highlighted(card)).toEqual(['slot-9']);
+    }
+    const choose = async (card: string) => {
+      const value = buttons(card).find(button => button.text.content === '12').behaviors[0].value;
+      const result = feishu.handleCardAction({ operator: { open_id: 'user-a' }, context: { open_message_id: card }, action: { value } });
+      await answerSelection(context, socket, numbered);
+      expect((await result).toast.type).toBe('success');
+    };
+    await choose('first-card');
+    expect(highlighted('first-card')).toEqual(['slot-12']);
+    expect(highlighted('second-card')).toEqual(['slot-9']);
+    await text(context, 'first message');
+    const [first] = commands(socket);
+    expect(first.threadId).toBe('slot-12');
+    await socket.receive({ type: MessageType.RESPONSE, messageId: first.messageId, openId: 'user-a',
+      threadId: first.threadId, success: true, output: 'Done', threads: numbered });
+    expect(context.store.getDeviceThreadSelection('user-a', 'device-a')).toMatchObject({ threadId: 'slot-12' });
+    const revision = context.store.getSelectionRevision('user-a');
+    await choose('second-card');
+    expect(highlighted('second-card')).toEqual(['slot-12']);
+    expect(cards.get('second-card')).toContainEqual(expect.objectContaining({
+      content: expect.stringContaining('thread-9\n**New messages at last update:** thread-12'),
+    }));
+    expect(context.store.getSelectionRevision('user-a')).toBe(revision);
+    expect(context.store.getCardThread('second-card')).toMatchObject({ threadId: 'slot-9' });
+    await text(context, 'quoted', 'second-card');
+    await text(context, 'next message');
+    expect(commands(socket).map(command => command.threadId)).toEqual(['slot-12', 'slot-9', 'slot-12']);
+  });
+
   it.each([false, true])('keeps remote deletion receipts non-routable (initial card unavailable: %s)', async noCard => {
     const context = await createRouter();
     await context.bindings.bindUser('user-a', 'device-a', 'Laptop');
@@ -529,7 +714,7 @@ describe('Router durable selected-thread integration', () => {
     expect(await (context.server as any).resolveCardThread('late-card', 'user-a')).toBeUndefined();
   });
 
-  it('reserves intent only after asynchronous provenance validation succeeds', async () => {
+  it('does not let an earlier click reclaim selection after delayed provenance validation', async () => {
     const context = await createRouter();
     await context.bindings.bindUser('user-a', 'device-a', 'A');
     for (const cardId of ['first-card', 'second-card']) {
@@ -547,9 +732,11 @@ describe('Router durable selected-thread integration', () => {
       { id: 'second-selection', name: 'Second', status: 'idle' }]);
     await second;
     release();
-    await answerSelection(context, socket, [{ id: 'default-id', name: 'default', status: 'idle' }, { id: 'first-selection', name: 'First', status: 'idle' }]);
-    await first;
-    expect(context.bindings.getThreadSelection('user-a', 'device-a')).toMatchObject({ threadId: 'first-selection' });
+    await expect(first).rejects.toThrow('superseded');
+    expect(socket.sent.filter(message => message.type === 'status')).toHaveLength(1);
+    await text(context, 'next message');
+    expect(commands(socket).at(-1)).toMatchObject({ threadId: 'second-selection' });
+    expect(context.bindings.getThreadSelection('user-a', 'device-a')).toMatchObject({ threadId: 'second-selection' });
   });
 
   it('fences text dispatch when a device is unbound and rebound during card creation', async () => {
@@ -719,6 +906,7 @@ describe('Router durable selected-thread integration', () => {
     const currentSocket = await startLegacy(restored.server);
     const result = await click(restored, currentSocket, cardId, 'target');
     expect(result.toast).toEqual({ type: 'success', content: expect.stringContaining('A / Verified name') });
+    expect(result.toast.content).toContain('Card refresh unconfirmed');
     expect(restored.store.getCardThread(cardId)).toEqual(original);
     await text(restored, 'after-old-card-switch');
     await text(restored, 'reply-to-original', cardId);
@@ -1009,6 +1197,7 @@ describe('Router durable selected-thread integration', () => {
         // The real two-second callback deadline covers asynchronous validation too.
         await expect(result).resolves.toBeInstanceOf(Error);
         expect((context.server as any).threadInventoryRequests.size).toBe(0);
+        expect((context.server as any).selections.captureInput('user-a', 'device-a').switchPending).toBe(false);
       } finally {
         release();
         await Promise.allSettled([responding, result]);
@@ -1078,6 +1267,7 @@ describe('Router durable selected-thread integration', () => {
         await expect(result).resolves.toEqual({ notice: expect.stringContaining('still being saved') });
         expect(context.store.getDeviceThreadSelection('user-a', 'device-a')).toEqual({ status: 'none' });
         expect((context.server as any).threadInventoryRequests.size).toBe(1);
+        expect((context.server as any).selections.captureInput('user-a', 'device-a').switchPending).toBe(true);
       } finally {
         release();
         await Promise.allSettled([responding, result, stopping]);
@@ -1085,6 +1275,7 @@ describe('Router durable selected-thread integration', () => {
       expect(context.store.getDeviceThreadSelection('user-a', 'device-a')).toMatchObject({ threadId: 'target' });
       expect(context.feishu.sendMessage).toHaveBeenCalledWith('user-a', expect.stringContaining('was saved'));
       expect((context.server as any).threadInventoryRequests.size).toBe(0);
+      expect((context.server as any).selections.captureInput('user-a', 'device-a').switchPending).toBe(false);
       const restored = await createRouter();
       expect(restored.store.getDeviceThreadSelection('user-a', 'device-a')).toMatchObject({ threadId: 'target' });
     },
@@ -1166,16 +1357,25 @@ describe('Router durable selected-thread integration', () => {
   it('reports a completed save honestly when a later intent supersedes it during snapshot I/O', async () => {
     const context = await createRouter();
     await context.bindings.bindUser('user-a', 'device-a', 'A');
-    await register(context, 'source-card');
+    await select(context, 'source-card', 'device-a', 'slot-9');
     const socket = await startLegacy(context.server);
     const original = (context.store as any).writeSnapshot.bind(context.store);
+    const selections = (context.server as any).selections;
     vi.spyOn(context.store as any, 'writeSnapshot').mockImplementationOnce(async snapshot => {
-      (context.server as any).selections.reserveIntent('user-a');
+      // A later failed validation cannot cancel a write that already started.
+      const later = selections.beginSwitch('user-a', 'device-a');
+      selections.finishSwitch(later);
+      context.feishu.sendStreamingStart.mockResolvedValueOnce(null);
+      await text(context, 'while saving');
       return original(snapshot);
     });
     const outcome = await click(context, socket, 'source-card', 'target');
     expect(outcome.toast).toMatchObject({ type: 'info', content: expect.stringContaining('was saved') });
     expect(context.store.getDeviceThreadSelection('user-a', 'device-a')).toMatchObject({ threadId: 'target' });
+    expect(commands(socket)).toHaveLength(0);
+    expect(context.feishu.replyToMessage).toHaveBeenCalledWith(expect.any(String), expect.stringContaining('switch in progress'));
+    await text(context, 'after saving');
+    expect(commands(socket).map(command => command.threadId)).toEqual(['target']);
   });
 
   // Directory fsync is a POSIX durability step; Windows intentionally does not use it.

@@ -18,6 +18,10 @@ export interface SelectionFence {
   deviceId: string;
   revision: number;
   epoch: string;
+  /** Only selected-route input depends on the saved preference at admission. */
+  savedRevision?: number;
+  switchPending?: boolean;
+  switchEventHash?: string;
 }
 
 export type OriginFence = Pick<SelectionFence, 'openId' | 'deviceId' | 'epoch'>;
@@ -30,7 +34,11 @@ interface ThreadSelectionOptions {
 
 /** Router-owned UI selection with per-user intent and per-device ownership fences. */
 export class ThreadSelectionManager {
+  private nextIntent = 0;
   private readonly revisions = new Map<string, number>();
+  private readonly switches = new Map<string, number>();
+  // Superseding a request cannot cancel a snapshot already admitted by the storage FIFO.
+  private readonly saving = new Map<string, number>();
   private readonly epochs = new Map<string, string>();
   private readonly names = new Map<string, { threadId: string; name: string; epoch: string }>();
 
@@ -46,15 +54,40 @@ export class ThreadSelectionManager {
     return { openId, deviceId, revision: this.revision(openId), epoch: this.epoch(openId, deviceId) };
   }
 
+  captureInput(openId: string, deviceId: string): SelectionFence {
+    return { ...this.capture(openId, deviceId), savedRevision: this.bindings.getSelectionRevision(openId),
+      switchPending: this.switches.has(openId) || this.saving.has(openId) };
+  }
+
+  isInputCurrent(fence: SelectionFence): boolean {
+    return this.current(fence) && !fence.switchPending
+      && (fence.savedRevision === undefined || fence.savedRevision === this.bindings.getSelectionRevision(fence.openId));
+  }
+
   beginIntent(openId: string, deviceId: string): SelectionFence {
     const revision = this.reserveIntent(openId);
     return this.intent(openId, deviceId, revision);
   }
 
-  reserveIntent(openId: string): number {
-    const revision = this.revision(openId) + 1;
-    this.revisions.set(openId, revision);
+  /** Order arrivals without granting an unverified card any selection authority. */
+  orderIntent(): number { return ++this.nextIntent; }
+
+  reserveIntent(openId: string, revision = this.orderIntent()): number {
+    if (revision > this.revision(openId)) {
+      this.revisions.set(openId, revision);
+      this.switches.delete(openId);
+    }
     return revision;
+  }
+
+  beginSwitch(openId: string, deviceId: string, arrival = this.orderIntent()): SelectionFence {
+    const fence = this.intent(openId, deviceId, this.reserveIntent(openId, arrival));
+    if (this.current(fence)) this.switches.set(openId, fence.revision);
+    return fence;
+  }
+
+  finishSwitch(fence: SelectionFence): void {
+    if (this.switches.get(fence.openId) === fence.revision) this.switches.delete(fence.openId);
   }
 
   intent(openId: string, deviceId: string, revision: number): SelectionFence {
@@ -79,7 +112,7 @@ export class ThreadSelectionManager {
     const key = this.key(openId, deviceId);
     const blocked = randomUUID();
     this.epochs.set(key, blocked);
-    this.revisions.set(openId, this.revision(openId) + 1);
+    this.reserveIntent(openId);
     await this.bindings.invalidateDeviceCards(deviceId);
     if (this.epochs.get(key) === blocked) this.epochs.delete(key);
   }
@@ -124,11 +157,15 @@ export class ThreadSelectionManager {
     const allowed = () => this.current(fence) && (!current || current());
     if (!allowed()) return 'stale';
     if ((await this.bindings.getDeviceBinding(fence.deviceId))?.openId !== fence.openId || !allowed()) return 'stale';
-    const committed = onCommitAdmitted
-      ? await this.bindings.selectDeviceThread(fence.openId, fence.deviceId, threadId, allowed, onCommitAdmitted)
-      : await this.bindings.selectDeviceThread(fence.openId, fence.deviceId, threadId, allowed);
-    if (!committed) return 'stale';
-    return 'selected';
+    try {
+      const committed = await this.bindings.selectDeviceThread(fence.openId, fence.deviceId, threadId, allowed, () => {
+        this.saving.set(fence.openId, fence.revision);
+        onCommitAdmitted?.();
+      }, fence.switchEventHash);
+      return committed ? 'selected' : 'stale';
+    } finally {
+      if (this.saving.get(fence.openId) === fence.revision) this.saving.delete(fence.openId);
+    }
   }
 
   async observeCatalog(openId: string, deviceId: string, fence: OriginFence,

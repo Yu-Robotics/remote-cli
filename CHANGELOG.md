@@ -13,6 +13,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 - Corrected deployment, protocol, security, backend-switching, and release instructions; marked superseded plans and test reports as historical.
 
+## [1.6.343] - 2026-12-15
+
+### Fixed
+- Refresh the clicked Feishu card even when the requested thread is already selected. Show the destination for new messages separately when a reply comes from another thread on the same device.
+- Order verified thread switches by arrival and ignore recent duplicate Feishu switch events. Reject input targeting an unsettled selection with a resend notice while preserving replies to the original card.
+
 ## [1.6.342] - 2026-12-15
 
 ### Changed

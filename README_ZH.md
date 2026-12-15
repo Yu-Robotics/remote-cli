@@ -2501,7 +2501,9 @@ Claude Code streams text into response cards as it is generated. Completed conte
 
 Router 1.6.90 checks tool parameters before using specialized card formatting. Missing or incompatible fields fall back to a bounded parameter summary; missing input shows a no-parameters placeholder. Later tool events and task completion continue normally. This display fix works with older CLIs and does not change backend execution or the wire protocol.
 
-线程切换面板的两行说明文字使用 emoji 和加粗关键词、正文大小的字体：`📍 Reply from:` 显示回复所属线程的完整名称和工作目录，`🗂️ Switch thread` 标记切换区域。在 `Switch thread` 下方，对勾（`✓`）和主色按钮样式标识出卡片 finalize 或点击后新的顶层消息将发往的线程。已选中的按钮仍可点击。切换只更新被点击的卡片；其他历史卡片保留各自最后显示的选择状态。
+**Reply from** identifies the thread that produced the answer. The blue check mark shows the destination for new messages when that card was last updated. From Router 1.6.343, if those threads differ on the same device, the caption also names the selected destination. Selecting the same thread again refreshes the clicked card when its controls are still available. Other cards keep their previous display. Open `/thread` to check the current destination.
+
+Wait for confirmation after switching threads. If a new message arrives while the Router is verifying or saving the switch, it asks you to resend after confirmation. A quoted reply still goes to the original card's thread and leaves the selection unchanged.
 
 From Router 1.6.174, completed cards show thread-switch buttons and **+ New** directly, without a folding panel or an extra expand click. The reply-source caption remains visible, and thread selection keeps the existing routing and permission checks. Cards use a 180-tagged-node budget, including nested controls and reserved completion elements; size and table limits still apply. This presentation change requires a Router upgrade and does not change the CLI wire protocol. Previously sent cards are not automatically rewritten by an upgrade.
 

@@ -10,10 +10,14 @@ import { reconcileCardThreads, validCardThread, type CardThreadAssociation, type
 
 const FEISHU_MESSAGE_MAX_AGE_MS = 300_000;
 const FEISHU_MESSAGE_CLOCK_SKEW_MS = 30_000;
+export const THREAD_SWITCH_RECEIPT_LIMIT = 2048;
+export const THREAD_SWITCH_RECEIPT_TTL_MS = 60 * 60 * 1000;
+const THREAD_SWITCH_DIGEST = /^[a-f0-9]{64}$/;
 
 interface StoreData {
   version: number;
   agyConfirmations?: { updatedAt: number; receipts: Record<string, number> };
+  threadSwitchReceipts?: Record<string, number>;
   cardThreads?: CardThreadState;
   bindingCodes: Record<string, BindingCode>;
   userBindings: Record<string, UserBinding>;
@@ -309,9 +313,17 @@ export class JsonStore {
       : { status: 'invalid' };
   }
 
+  hasThreadSwitchReceipt(digest: string): boolean {
+    this.assertReconciled();
+    const receipts = this.data.threadSwitchReceipts;
+    return !!receipts && Object.hasOwn(receipts, digest)
+      && Number.isSafeInteger(receipts[digest]) && receipts[digest] > Date.now();
+  }
+
   /** Prompt, FIFO preference mutation against the latest committed binding state. */
   async setDeviceThreadSelection(openId: string, deviceId: string, threadId: string | null,
-    options: { expectedThreadId?: string; requireActive?: boolean; activate?: boolean; guard?: () => boolean; onCommitAdmitted?: () => void } = {}): Promise<boolean> {
+    options: { expectedThreadId?: string; requireActive?: boolean; activate?: boolean; guard?: () => boolean;
+      onCommitAdmitted?: () => void; switchEventHash?: string } = {}): Promise<boolean> {
     if (threadId !== null && (typeof threadId !== 'string' || threadId.length === 0 || threadId.length > 200)) {
       throw new Error('Invalid selected thread ID.');
     }
@@ -329,7 +341,19 @@ export class JsonStore {
         matches = false;
         return undefined;
       }
-      if ((!options.activate || binding.activeDeviceId === deviceId) && (device.selectedThreadId === threadId
+      // Store only bounded, expiring digests, atomically with the verified selection.
+      // A fresh click on the current target must also survive restart as a consumed event.
+      const hash = options.switchEventHash;
+      if (hash !== undefined) {
+        if (!THREAD_SWITCH_DIGEST.test(hash)) throw new Error('Invalid thread switch receipt.');
+        if (this.hasThreadSwitchReceipt(hash)) { matches = false; return undefined; }
+        const now = Date.now();
+        const recent = Object.entries(current.threadSwitchReceipts ?? {}).filter(([key, expiry]) =>
+          THREAD_SWITCH_DIGEST.test(key) && Number.isSafeInteger(expiry) && expiry > now);
+        current = { ...current, threadSwitchReceipts: {
+          ...Object.fromEntries(recent.slice(1 - THREAD_SWITCH_RECEIPT_LIMIT)), [hash]: now + THREAD_SWITCH_RECEIPT_TTL_MS,
+        } };
+      } else if ((!options.activate || binding.activeDeviceId === deviceId) && (device.selectedThreadId === threadId
         || (threadId === null && !Object.hasOwn(device, 'selectedThreadId')))) return undefined;
       const devices = binding.devices.map(original => {
         const item = options.activate ? { ...original, isActive: original.deviceId === deviceId } : original;
