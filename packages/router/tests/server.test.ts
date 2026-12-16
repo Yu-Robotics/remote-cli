@@ -615,6 +615,44 @@ describe('RouterServer', () => {
       return { send, close, replies };
     }
 
+    it('coalesces recovered tool progress without delaying input or acknowledging an unfinished card', async () => {
+      const { send, replies } = await connect();
+      await send(resume);
+      const common = { messageId: resume.messageId, openId: resume.openId, threadId: resume.threadId };
+      const patch = mockFeishuHandler.updateStreamingMessage;
+      let release!: () => void;
+      patch.mockImplementationOnce(() => new Promise<void>(resolve => { release = resolve; }));
+      const pending = [];
+      for (let i = 0; i < 12; i++) {
+        const id = `read-${i}`;
+        vi.mocked(createToolResultElement).mockReturnValueOnce([{ tag: 'markdown', content: `Result ${i}` }]);
+        pending.push(send({ ...common, type: 'stream', streamType: 'tool_use', toolUse: { id, name: 'Read', input: {} } }));
+        pending.push(send({ ...common, type: 'stream', streamType: 'tool_result', toolResult: { tool_use_id: id, content: 'Read' } }));
+      }
+      pending.push(send({ ...common, type: 'stream', chunk: 'Finished reading' }));
+      pending.push(send({ ...common, type: 'response', success: true }));
+      await vi.advanceTimersByTimeAsync(0);
+      const stream = (server as any).streamingMessages.get(executionKey('device-1', resume.messageId));
+      expect(stream.receivedFrames).toBe(25);
+      expect(patch).toHaveBeenCalledTimes(1);
+      expect(mockFeishuHandler.finalizeStreamingMessage).not.toHaveBeenCalled();
+      expect(replies().some(message => message.type === 'task_result_ack')).toBe(false);
+      release();
+      await Promise.all(pending);
+      expect(patch).toHaveBeenCalledTimes(1);
+      expect(mockFeishuHandler.finalizeStreamingMessage).toHaveBeenCalledTimes(1);
+      const final = mockFeishuHandler.finalizeStreamingMessage.mock.calls[0][1];
+      const tools = final.filter((element: any) => element.tag === 'collapsible_panel');
+      expect(tools).toHaveLength(12);
+      tools.forEach((tool: any, i: number) => {
+        expect(tool.elements[0].content).toContain(`<raw>read-${i}</raw>`);
+        expect(tool.elements[0].content).toContain('Succeeded');
+        expect(tool.elements[0].content).toContain(`Result ${i}`);
+      });
+      expect(final.at(-1).content).toBe('<raw>Finished reading</raw>');
+      expect(replies().filter(message => message.type === 'task_result_ack')).toHaveLength(1);
+    });
+
     it('identifies a stalled card before the receipt deadline and samples stream counts', async () => {
       const { send, replies } = await connect();
       await mockFeishuHandler.setOnStartStreaming.mock.calls[0][0](resume.messageId, 'user-1', 'old-card', 'device-1', 'thread-1');
@@ -1043,14 +1081,14 @@ describe('RouterServer', () => {
       threads: [{ id: 'thread-1', name: 'thread-2', backend: 'kimi', status: 'running' }],
     };
 
-    async function connect() {
+    async function connect(activityProgress = false) {
       await server.start();
       const onConnection = mockWss.on.mock.calls.find(call => call[0] === 'connection')[1];
       const ws = { on: vi.fn(), send: vi.fn(), close: vi.fn(), readyState: WebSocket.OPEN };
       onConnection(ws, { socket: { remoteAddress: '1' } });
       const onMessage = ws.on.mock.calls.find(call => call[0] === 'message')[1];
       const send = (message: any) => onMessage(Buffer.from(JSON.stringify(message)));
-      const capabilities = { queueStarted: true, ...(scheduleCapability ? { taskRecovery: true, scheduleResultsV1: true } : {}) };
+      const capabilities = { queueStarted: true, activityProgress, ...(scheduleCapability ? { taskRecovery: true, scheduleResultsV1: true } : {}) };
       await send({ type: 'binding_request', data: { deviceId: 'device-1', capabilities } });
       expect(mockConnectionHub.registerConnection).toHaveBeenCalledWith('device-1', ws, { queueStarted: true });
       expect(JSON.parse(ws.send.mock.calls[0][0]).data.capabilities?.scheduleResultsV1).toBe(scheduleCapability ? true : undefined);
@@ -1215,6 +1253,36 @@ describe('RouterServer', () => {
       expect(JSON.stringify(elements)).toContain('<raw>Diagram</raw>');
       expect(JSON.stringify(elements)).not.toContain('![Diagram]');
       expect(mockFeishuHandler.uploadImage).not.toHaveBeenCalled();
+    });
+
+    it('refreshes a running queued task once with its newest activity and all tool results after a slow patch', async () => {
+      const send = await connect(true);
+      await send(started);
+      const common = { type: 'stream', messageId: started.messageId, openId: started.openId, threadId: started.threadId };
+      const patch = mockFeishuHandler.updateStreamingMessage;
+      let release!: () => void;
+      patch.mockImplementationOnce(() => new Promise<void>(resolve => { release = resolve; }));
+      const pending = [send({ ...common, streamType: 'activity', activity: { source: 'state', text: 'Starting' } })];
+      for (const id of ['first', 'second']) {
+        pending.push(send({ ...common, streamType: 'tool_use', toolUse: { id, name: 'Read', input: {} } }));
+        pending.push(send({ ...common, streamType: 'tool_result', toolResult: { tool_use_id: id, content: 'Done' } }));
+      }
+      const activity = { source: 'state', text: 'Processing both results' };
+      pending.push(send({ ...common, streamType: 'activity', activity }));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(patch).toHaveBeenCalledTimes(1);
+      release();
+      await Promise.all(pending);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(patch).toHaveBeenCalledTimes(2);
+      const latest = patch.mock.calls[1];
+      expect(latest[5]).toEqual(activity);
+      expect(latest[1][0].content).toContain(started.queueStarted.preview);
+      expect(latest[1].slice(1).map((tool: any) => tool.elements[0].content)).toEqual([
+        expect.stringMatching(/Succeeded.*<raw>first<\/raw>/s),
+        expect.stringMatching(/Succeeded.*<raw>second<\/raw>/s),
+      ]);
+      expect(mockFeishuHandler.finalizeStreamingMessage).not.toHaveBeenCalled();
     });
 
     it('preserves text, tool, and image order while queued text patches are pending', async () => {

@@ -15,7 +15,7 @@ import { BindingManager, type DeviceEnrollmentBoundary } from '../binding/Bindin
 import { ConnectionHub } from '../websocket/ConnectionHub';
 import { MAX_THREADS, MessageType, ThreadSummary, Attachment, QueueConfirmationInfo, canSteerQueue, QUEUE_STEER_ID_PREFIX } from '../types';
 import type { ExecutionMetadata, ActivityProgressInfo } from '../types';
-import { ACTIVITY_ELEMENT_ID, createActivityElement, parseActivityProgress } from '../utils/ActivityProgress';
+import { ACTIVITY_ELEMENT_ID, ACTIVITY_TEXT_LIMIT, createActivityElement, parseActivityProgress } from '../utils/ActivityProgress';
 import { TOOL_CALL_ELEMENT_PREFIX } from '../utils/ToolFormatter';
 import { createExecutionMetadataElement } from '../utils/ExecutionMetadata';
 import { JsonStore, THREAD_SWITCH_RECEIPT_LIMIT, THREAD_SWITCH_RECEIPT_TTL_MS } from '../storage/JsonStore';
@@ -34,6 +34,8 @@ import { isRetiredMachineCommand, RETIRED_MACHINE_COMMAND_MESSAGE } from './Reti
 import { CARD_TABLE_LIMIT, countCardTables, isCardMarkdownParseError, isCardTableLimitError, limitCardTables, plainTextCard, prepareTableElements } from '../utils/CardTables';
 
 type QueueAction = 'confirm' | 'steer' | 'cancel';
+// An escaped activity character takes at most six bytes, including a JSON-escaped lone surrogate.
+const ACTIVITY_RESERVE = createActivityElement({ source: 'state', text: 'x'.repeat(6 * ACTIVITY_TEXT_LIMIT) });
 const SWITCH_PENDING = 'Thread switch in progress. This message was not sent. Wait for confirmation or check /thread, then resend.';
 
 /**
@@ -1612,7 +1614,8 @@ Examples:
    * @param trailingElements Final controls and footer elements that must remain together
    * @returns Array of element chunks, each satisfying Feishu's limits
    */
-  private splitElementsIntoChunks(elements: any[], continuationHeaderElements: any[] = [], trailingElements: any[] = [], activityTail?: any, keepCompletionWithBody = false, reserveFiles = false): any[][] {
+  private splitElementsIntoChunks(elements: any[], continuationHeaderElements: any[] = [], trailingElements: any[] = [],
+    activityTail?: any, keepCompletionWithBody = false, reserveFiles = false): any[][] {
     elements = prepareTableElements(elements);
     // Check if we need to split at all
     const needsSplitting = this.checkIfElementsNeedSplitting(activityTail ? [...elements, activityTail] : elements, reserveFiles);
@@ -1639,13 +1642,16 @@ Examples:
       (total, element) => total + this.countTaggedNodes(element, true),
       0,
     );
-    // Reserve the bounded tail while packing so it never displaces content onto an activity-only page.
+    // Keep the same space for activity before the first snapshot, during updates and after completion.
+    const reserveActivity = continuationHeaderElements.length > 0 || !!activityTail;
     const continuationIndicatorSize = this.cardByteLength([...continuationHeaderElements,
       { tag: 'markdown', content: '\n\n_➡️ Continued in next message..._' },
       { tag: 'markdown', content: '_⬅️ Continued from previous message..._\n\n' },
-      ...(activityTail ? [activityTail] : [])]);
-    elements = this.splitLargeMarkdown(elements, this.cardByteLimit(reserveFiles) - continuationIndicatorSize - 1);
-    const continuationIndicatorCount = 2 + continuationHeaderTaggedNodes + (activityTail ? this.countTaggedNodes(activityTail, true) : 0);
+      ...(reserveActivity ? [ACTIVITY_RESERVE] : [])]);
+    // Earlier pages never host Files. Changing the attachment journal must not change
+    // their Markdown boundaries or move already delivered tool rows to new owners.
+    elements = this.splitLargeMarkdown(elements, this.cardByteLimit() - continuationIndicatorSize - 1);
+    const continuationIndicatorCount = 2 + continuationHeaderTaggedNodes + (reserveActivity ? 1 : 0);
 
     // Keep the completion block with the final body item when they fit on a
     // continuation card. Include the whole worker group, never just its details.
@@ -1658,7 +1664,7 @@ Examples:
     const finalGroup = finalBodyStart >= (hasInitialHeader ? 0 : continuationHeaderElements.length)
       ? elements.slice(finalBodyStart) : [];
     const keepFinalBody = finalGroup.length > trailingElements.length
-      && finalGroup.reduce((sum, item) => sum + this.countTaggedNodes(item, true), 0) + continuationIndicatorCount <= (this.cardNodeLimit(reserveFiles))
+      && finalGroup.reduce((sum, item) => sum + this.countTaggedNodes(item, true), 0) + continuationIndicatorCount <= this.cardNodeLimit(reserveFiles)
       && finalGroup.reduce((sum, item) => sum + this.elementBytes(item) + 1, 0) + continuationIndicatorSize <= this.cardByteLimit(reserveFiles)
       && countCardTables(finalGroup) + headerTables <= CARD_TABLE_LIMIT;
 
@@ -1681,13 +1687,13 @@ Examples:
       const groupTaggedNodes = group.reduce((sum, item) => sum + this.countTaggedNodes(item, true), 0);
       const groupTables = countCardTables(group);
 
-      // Check if adding this element would exceed limits
-      // Reserve space for continuation indicators
+      // Only the group ending the reply needs room for an inline file panel. If it
+      // cannot share the current page, move the complete group to a continuation.
+      const fileTail = reserveFiles && i + group.length === elements.length;
       const wouldExceedElementLimit =
-        currentChunkTaggedNodes + groupTaggedNodes > ((this.cardNodeLimit(reserveFiles)) - continuationIndicatorCount);
+        currentChunkTaggedNodes + groupTaggedNodes > this.cardNodeLimit(fileTail) - continuationIndicatorCount;
       const wouldExceedSizeLimit =
-        currentChunkSize + groupSize + continuationIndicatorSize >
-        (this.cardByteLimit(reserveFiles));
+        currentChunkSize + groupSize + continuationIndicatorSize > this.cardByteLimit(fileTail);
       const wouldExceedTableLimit = currentChunkTables + groupTables + headerTables > CARD_TABLE_LIMIT;
 
       if (currentChunk.length > 0 && (wouldExceedElementLimit || wouldExceedSizeLimit || wouldExceedTableLimit)) {
@@ -1743,7 +1749,7 @@ Examples:
     if (!chunks.length) chunks.push([]);
     if (hasInitialHeader) chunks[0].unshift(...continuationHeaderElements);
     if (activityTail) chunks[chunks.length - 1].push(activityTail);
-    if (chunks.some(chunk => this.checkIfElementsNeedSplitting(chunk, reserveFiles))) {
+    if (chunks.some((chunk, index) => this.checkIfElementsNeedSplitting(chunk, reserveFiles && index === chunks.length - 1))) {
       throw new Error('An indivisible card element exceeds the delivery budget.');
     }
     return chunks;
@@ -1809,10 +1815,11 @@ Examples:
     // Check element count limit - MUST count ALL nodes with 'tag' property recursively
     const totalTaggedNodes = elements.reduce((sum, element) => sum + this.countTaggedNodes(element, true), 0);
 
-    console.log(`[FeishuHandler] Element count check: top-level=${elements.length}, total tagged nodes=${totalTaggedNodes}, limit=${this.CARD_ELEMENT_LIMIT}`);
+    const nodeLimit = this.cardNodeLimit(reserveFiles);
+    console.log(`[FeishuHandler] Element count check: top-level=${elements.length}, total tagged nodes=${totalTaggedNodes}, limit=${nodeLimit}`);
 
-    if (totalTaggedNodes > this.cardNodeLimit(reserveFiles)) {
-      console.log(`[FeishuHandler] Total tagged nodes (${totalTaggedNodes}) exceeds limit (${this.CARD_ELEMENT_LIMIT})`);
+    if (totalTaggedNodes > nodeLimit) {
+      console.log(`[FeishuHandler] Total tagged nodes (${totalTaggedNodes}) exceeds limit (${nodeLimit})`);
       return true;
     }
     if (countCardTables(elements) > CARD_TABLE_LIMIT) return true;
@@ -2069,21 +2076,28 @@ Examples:
    */
   async updateStreamingMessage(messageId: string, elements: any[], openId?: string, threadName?: string, cwd?: string, activity?: ActivityProgressInfo): Promise<boolean> {
     const headerElements = this.createResponseHeaderElements(threadName || 'Resolving thread...', cwd, this.cardSource(messageId));
-    return this.withMessageLock(messageId, () => {
+    return this.withMessageLock(messageId, async () => {
       const shell = this.activityShells.get(messageId);
       // A delayed tool/image/text patch must not reopen a completed activity-bearing card.
-      if (shell?.finishedAt !== undefined) return Promise.resolve(false);
+      if (shell?.finishedAt !== undefined) return false;
       const normalized = parseActivityProgress(activity);
       if (normalized) {
         if (shell) shell.activity = normalized;
         else this.activityShells.set(messageId, { activity: normalized });
       }
-      return this._updateStreamingMessage(messageId, [...headerElements, ...prepareScheduledResult(elements)], openId, headerElements);
+      const pages = await this.deliverStreamingMessage(messageId, [...headerElements, ...prepareScheduledResult(elements)], openId, headerElements);
+      return pages !== false;
     });
   }
 
-  private async _updateStreamingMessage(messageId: string, elements: any[], openId?: string, continuationHeaderElements: any[] = [], trailingElements: any[] = [], keepCompletionWithBody = false, diagnosticOperation: 'update' | 'finalize' = 'update', current?: () => Promise<boolean>): Promise<boolean> {
+  /** Return the exact pages used for delivery. Binding a control must never run the paginator again. */
+  private async deliverStreamingMessage(messageId: string, elements: any[], openId: string | undefined,
+    continuationHeaderElements: any[], final?: {
+      trailingElements: any[]; keepCompletionWithBody: boolean; reserveFiles: boolean; current?: () => Promise<boolean>;
+    }): Promise<any[][] | false> {
     try {
+      const diagnosticOperation = final ? 'finalize' : 'update';
+      const current = final?.current;
       // Get or initialize message chain
       let chain = this.messageChains.get(messageId);
       if (!chain) {
@@ -2094,7 +2108,8 @@ Examples:
       // Split elements into chunks based on Feishu Card 2.0 limits
       const shell = this.activityShells.get(messageId);
       const activityTail = shell && shell.finishedAt === undefined ? createActivityElement(shell.activity) : undefined;
-      const chunks = this.splitElementsIntoChunks(elements, continuationHeaderElements, trailingElements, activityTail, keepCompletionWithBody, this.inlineFiles?.hasRoot(messageId));
+      const chunks = this.splitElementsIntoChunks(elements, continuationHeaderElements, final?.trailingElements,
+        activityTail, final?.keepCompletionWithBody, final?.reserveFiles);
       const tailIndex = activityTail ? chunks.length - 1 : -1;
       console.log(`[FeishuHandler] Need ${chunks.length} card(s), currently have ${chain.length} card(s)`);
       let hashes = this.cardContentHashes.get(messageId);
@@ -2213,7 +2228,7 @@ Examples:
         this.messageChains.set(messageId, chain);
       }
 
-      return true;
+      return chunks;
     } catch (error: any) {
       // Attempt errors are recorded and rate-limited at the exact send boundary.
       // Do not print the SDK error again here (it can contain the entire card).
@@ -2240,6 +2255,9 @@ Examples:
       const shell = this.activityShells.get(messageId);
       if (shell) shell.finishedAt = Date.now();
       const bare = options?.bare === true;
+      // File offers can race with delivery. Only a completed, non-bare reply can
+      // host the panel, including offers received after the final card is sent.
+      const reserveFiles = !bare && !!this.inlineFiles;
       // Build completion note
       let noteContent = queueConfirmation ? '⏳ Awaiting queue confirmation'
         : options?.skippedBeforeAdmission ? '⏭️ Skipped without execution' : success ? '✅ Completed' : '❌ Failed';
@@ -2252,7 +2270,7 @@ Examples:
       // the settings controller replace the whole body without a visual jump.
       const headerElements = bare ? [] : this.createResponseHeaderElements(threadName || 'Resolving thread...', cwd, this.cardSource(messageId));
       const finalElements: any[] = [...headerElements];
-      const footerElements: any[] = bare ? [] : [{ tag: 'markdown', ...(this.inlineFiles?.hasRoot(messageId) ? { element_id: ASSISTANT_FOOTER_ID } : {}), content: noteContent }];
+      const footerElements: any[] = bare ? [] : [{ tag: 'markdown', ...(reserveFiles ? { element_id: ASSISTANT_FOOTER_ID } : {}), content: noteContent }];
       const metadataElement = !bare && !queueConfirmation ? createExecutionMetadataElement(executionMetadata) : null;
       if (metadataElement) footerElements.push(metadataElement);
       finalElements.push(...prepareScheduledResult(elements), ...footerElements);
@@ -2294,7 +2312,7 @@ Examples:
         };
         if (source && this.threadManager) {
           const minimum = cardNodes(sourceElements()) + 18;
-          const budget = this.cardNodeLimit(!!this.inlineFiles?.hasRoot(messageId));
+          const budget = this.cardNodeLimit(reserveFiles);
           adaptive = this.threadManager.responseControls(source.openId, source.deviceId, sourceElements,
             Math.max(minimum, Math.min(100, budget - cardNodes(finalElements))),
             Math.max(Buffer.byteLength(JSON.stringify(sourceElements())) + 2000,
@@ -2311,55 +2329,45 @@ Examples:
 
       // Reuse streaming update logic: only create cards, never delete.
       // Repack changed previews and clear obsolete tool copies without retracting messages.
-      const trailingElements = !queueConfirmation ? [...footerElements, ...threadSwitchElements] : threadSwitchElements;
-      const keepCompletionWithBody = !bare && !queueConfirmation;
-      const updated = await this._updateStreamingMessage(messageId, finalElements, openId, headerElements, trailingElements, keepCompletionWithBody, 'finalize', options?.current);
-      if (!updated || (options?.current && !await options.current())) {
+      const chunks = await this.deliverStreamingMessage(messageId, finalElements, openId, headerElements, {
+        trailingElements: [...footerElements, ...queueElements, ...threadSwitchElements],
+        keepCompletionWithBody: !bare && !queueConfirmation, reserveFiles, current: options?.current,
+      });
+      if (!chunks || (options?.current && !await options.current())) {
         return false;
       }
 
       // Bind interactive controllers (settings cards) to the actual delivered
       // card IDs before any callback can arrive.
-      if (options?.onDelivered) {
-        const delivered = this.messageChains.get(messageId);
-        if (delivered?.length) {
-          if (queueElements.length) {
-            const chunks = this.splitElementsIntoChunks(finalElements, headerElements, trailingElements, undefined,
-              keepCompletionWithBody, this.inlineFiles?.hasRoot(messageId));
-            const page = chunks.findIndex(chunk => chunk.includes(queueElements.at(-1)));
-            await options.onDelivered([...delivered], delivered[page]);
-          } else await options.onDelivered([...delivered]);
-        }
+      const chain = this.messageChains.get(messageId);
+      const lastChunkIndex = chunks.length - 1;
+      const lastCardId = chain?.[lastChunkIndex];
+      if (options?.onDelivered && chain?.length) {
+        if (queueElements.length) {
+          const page = chunks.findIndex(chunk => chunk.includes(queueElements.at(-1)));
+          await options.onDelivered([...chain], chain[page]);
+        } else await options.onDelivered([...chain]);
       }
 
-      if (!bare && this.inlineFiles) {
-        const chunks = this.splitElementsIntoChunks(finalElements, headerElements, trailingElements, undefined, keepCompletionWithBody, this.inlineFiles?.hasRoot(messageId));
-        const cardId = this.messageChains.get(messageId)?.[chunks.length - 1];
-        if (cardId) { try { await this.inlineFiles.bind(messageId, cardId); } catch { /* Hold file controls if the complete durable parent binding is unavailable. */ } }
+      if (!bare && this.inlineFiles && lastCardId) {
+        try { await this.inlineFiles.bind(messageId, lastCardId); } catch { /* Hold file controls if the complete durable parent binding is unavailable. */ }
       }
 
       // Store thread switch card state for later refresh (before cleanup)
-      if (!bare && threads && threads.length >= 1) {
-        const chain = this.messageChains.get(messageId);
-        const chunks = this.splitElementsIntoChunks(finalElements, headerElements, trailingElements, undefined, keepCompletionWithBody, this.inlineFiles?.hasRoot(messageId));
-        const lastChunkIndex = chunks.length - 1;
-        const lastCardId = chain?.[lastChunkIndex];
-
-        if (lastCardId) {
-          const baseElements = chunks[lastChunkIndex].filter((element) => !threadSwitchElements.includes(element));
-          this.threadSwitchCardState.set(lastCardId, {
-            baseElements: this.plainTextCards.get(messageId)?.has(lastChunkIndex) ? plainTextCard(baseElements) : baseElements,
-            threads,
-            activeThreadId, sourceDeviceId: source?.deviceId,
-            replyLabel, replyThreadId,
-            createdAt: Date.now(),
+      if (!bare && threads?.length && lastCardId) {
+        const baseElements = chunks[lastChunkIndex].filter((element) => !threadSwitchElements.includes(element));
+        this.threadSwitchCardState.set(lastCardId, {
+          baseElements: this.plainTextCards.get(messageId)?.has(lastChunkIndex) ? plainTextCard(baseElements) : baseElements,
+          threads,
+          activeThreadId, sourceDeviceId: source?.deviceId,
+          replyLabel, replyThreadId,
+          createdAt: Date.now(),
+        });
+        if (adaptive) this.threadManager!.bindResponse(adaptive.token, lastCardId, controls =>
+          this.patchAdaptiveControls(lastCardId, messageId, controls, reserveFiles), {
+            nodes: this.cardNodeLimit(reserveFiles) - this.countTaggedNodes(baseElements, true),
+            bytes: this.cardByteLimit(reserveFiles) - this.cardByteLength(baseElements) - 1,
           });
-          if (adaptive) this.threadManager!.bindResponse(adaptive.token, lastCardId, controls =>
-            this.patchAdaptiveControls(lastCardId, messageId, controls), {
-              nodes: this.cardNodeLimit(!!this.inlineFiles?.hasRoot(messageId)) - this.countTaggedNodes(baseElements, true),
-              bytes: this.cardByteLimit(!!this.inlineFiles?.hasRoot(messageId)) - this.cardByteLength(baseElements) - 1,
-            });
-        }
       }
 
       // Clean up tracking state
@@ -2450,12 +2458,11 @@ Examples:
    * Refresh thread switch buttons on a card after the active thread changes.
    * Re-patches the card with updated button states (new active thread highlighted).
    */
-  private async patchAdaptiveControls(cardId: string, rootId: string, controls: any[]): Promise<void> {
+  private async patchAdaptiveControls(cardId: string, rootId: string, controls: any[], reserveFiles: boolean): Promise<void> {
     await this.withMessageLock(rootId, async () => {
       const state = this.threadSwitchCardState.get(cardId);
       if (!state) throw new Error('This reply view expired. Reopen /thread.');
       const elements = [...state.baseElements, ...controls];
-      const reserveFiles = !!this.inlineFiles?.hasRoot(rootId);
       if (this.countTaggedNodes(elements, true) > this.cardNodeLimit(reserveFiles)
         || this.cardByteLength(elements) > this.cardByteLimit(reserveFiles)) throw new Error('Open /thread for more device controls.');
       const content = JSON.stringify({ schema: '2.0', body: { elements: limitCardTables(elements) } });

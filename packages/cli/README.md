@@ -1116,6 +1116,8 @@ See the project [CHANGELOG.md](../../CHANGELOG.md) for release notes and user-vi
 
 ## Retrieve Output Files
 
+From Router 1.6.344, only the last card of a completed reply reserves room for Files. Attachments that arrive during a long task no longer cause earlier tool records to be sent again. File actions, queue confirmation and thread controls stay on the cards that display them.
+
 From Router 1.6.229, the Files panel opens expanded by default with a clear heading and total file count. It appears below the answer and above completion details and thread controls, including long replies, late offers, pagination, restart recovery, and thread-selection refreshes. Get file, progress, retry, and disabled approval hints stay compact in the same card; all selected attachments remain reachable. Retrieval remains manual and retains the existing ownership, authorization, capacity, and expiry checks.
 
 Router 1.6.229 serializes automatic file approval, manual key enrollment, and device unbinding across managers sharing one store. Completed revocation and newer manual key replacement cannot be overwritten by a stale approval callback. Existing ownership and authentication checks remain enforced.

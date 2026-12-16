@@ -2293,6 +2293,8 @@ The running CLI retains bounded attachment intent as metadata only, for at most 
 
 From Router 1.6.230, the inline Files panel uses one heading and shows page numbers only when multiple pages are needed. Each filename appears on its own line, with smaller subdued size, status, and absolute UTC expiry details below it. Get file and Retry controls remain with the relevant file details.
 
+From Router 1.6.344, only the last card of a completed reply reserves room for Files. Attachments that arrive during a long task no longer cause earlier tool records to be sent again. File actions, queue confirmation and thread controls stay on the cards that display them.
+
 From Router 1.6.229, the Files panel opens expanded by default with a clear heading and total file count. It appears below the answer and above completion details and thread controls, including long replies, late offers, pagination, restart recovery, and thread-selection refreshes. Get file, progress, retry, and disabled approval hints stay compact in the same card; all selected attachments remain reachable. Retrieval remains manual and retains the existing ownership, authorization, capacity, and expiry checks.
 
 Router 1.6.229 serializes automatic file approval, manual key enrollment, and device unbinding across managers sharing one store. Completed revocation and newer manual key replacement cannot be overwritten by a stale approval callback. Existing ownership and authentication checks remain enforced.
@@ -2491,7 +2493,7 @@ With CLI 1.6.93 or newer, `/cd` to a different normalized directory clears this 
 
 直接回复某张已经完成的飞书卡片，消息会继续路由到该卡片所属的 thread。Thread 按钮会同时显示各 thread 工作目录的最后一级名称和所用 backend，便于区分并行 workspace。自动生成的 `thread-2` 等名称会在按钮上只显示序号，例如 `2`，自定义名称保持不变。长回复被拆分成多张卡片时，每张续卡都会重复显示 thread 和工作目录头部。`/thread list` 可以查看所有 thread 的状态，`/status` 可以快速查看当前 backend、模型、工作目录和队列。
 
-Long streaming replies refresh only cards with changed content. Queued tasks combine incoming text while a refresh is pending, so card updates do not build up a backlog of intermediate text. Matching tool results update their original rows without moving surrounding text or worker sections; images and the final response retain their order.
+Long streaming replies refresh only cards with changed content. While a card update is pending, queued tasks and tasks resumed after a disconnect combine text, activity and tool updates into the next refresh. Matching tool results update their original rows. Images and the final response retain their order.
 
 Card splitting also counts tables embedded in Markdown and nested components, with a conservative budget of three tables per card. Large Markdown blocks split at table boundaries; excess tables inside indivisible containers remain readable as code text. If Feishu still rejects a card with a table-limit error, the Router retries that card once as text and preserves text mode for later updates. Other cards retain their normal formatting. This applies to every backend and requires Router 1.6.53 or newer.
 

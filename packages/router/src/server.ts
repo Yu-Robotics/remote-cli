@@ -1023,8 +1023,8 @@ export class RouterServer {
               ? () => imageCurrent() && scheduleBindingCurrent(message.openId) : imageCurrent);
             return;
           }
-          // Serialize queued output through card creation, asynchronous tool/image
-          // updates, and completion. Other threads retain independent streams.
+          // Serialize card creation, stream mutations, image uploads and completion.
+          // Rendering accumulated progress can overlap admission of later frames.
           if (taskRecoveryEnabled && (message.type === 'task_resume' || message.type === MessageType.RESPONSE)) {
             this.startedQueueMessages.set(executionKey(deviceId!, message.messageId), Date.now());
           }
@@ -1529,33 +1529,25 @@ export class RouterServer {
                   }
                 }
                 const streamType = message.streamType || 'text';
+                let progress: Promise<void> | undefined;
 
                 switch (streamType) {
                   case 'activity':
                     if (activityProgressEnabled && this.matchesActivityStream(message, deviceId)) {
-                      await this.handleActivityProgress(deviceId!, message);
+                      progress = this.handleActivityProgress(deviceId!, message);
                     }
                     break;
-                  case 'text': {
-                    const update = this.handleTextChunk(deviceId!, message.messageId, message.openId, message.chunk || '');
-                    if (this.startedQueueMessages.has(executionKey(deviceId!, message.messageId))) {
-                      // Text is accumulated synchronously. Let subsequent deltas
-                      // coalesce while the card patch runs; finalization still
-                      // waits for updateInFlight before rendering the result.
-                      void update.catch(error => deliveryEvent('queued_text_failed', safeCardError(error)));
-                    } else {
-                      await update;
-                    }
+                  case 'text':
+                    progress = this.handleTextChunk(deviceId!, message.messageId, message.openId, message.chunk || '');
                     break;
-                  }
                   case 'tool_use':
                     if (message.toolUse) {
-                      await this.handleToolUse(deviceId!, message.messageId, message.openId, message.toolUse);
+                      progress = this.handleToolUse(deviceId!, message.messageId, message.openId, message.toolUse);
                     }
                     break;
                   case 'tool_result':
                     if (message.toolResult) {
-                      await this.handleToolResult(deviceId!, message.messageId, message.openId, message.toolResult);
+                      progress = this.handleToolResult(deviceId!, message.messageId, message.openId, message.toolResult);
                     }
                     break;
                   case 'delegation_progress':
@@ -1574,6 +1566,14 @@ export class RouterServer {
                       await this.handlePlanMode(deviceId!, message.messageId, message.openId, message.planContent);
                     }
                     break;
+                }
+                // These handlers record the frame before their first await. A recovered
+                // or queued task must not wait for a network round trip per tool event.
+                // Finalization drains updateInFlight before sending the complete result.
+                if (progress && this.startedQueueMessages.has(executionKey(deviceId!, message.messageId))) {
+                  void progress.catch(error => deliveryEvent('queued_progress_failed', safeCardError(error)));
+                } else if (progress) {
+                  await progress;
                 }
               }
               break;
@@ -1881,7 +1881,7 @@ export class RouterServer {
     if (stream.activity?.source === activity.source && stream.activity.text === activity.text) return;
     stream.activity = activity;
     // Display snapshots do not renew stream or worker liveness deadlines.
-    await this.updateStreamingText(message.messageId, stream.openId, stream);
+    await this.updateStreamingCard(message.messageId, stream.openId, stream);
   }
 
   /** Resolve the card header without waiting for backend text or completion. */
@@ -1902,7 +1902,7 @@ export class RouterServer {
       await this.registerCardThread(stream.feishuMessageId, {
         threadId, deviceId, openId: stream.openId, epoch: stream.selectionFence?.epoch ?? this.selections.capture(stream.openId, deviceId).epoch, expiresAt: Date.now() + this.CARD_THREAD_MAP_TTL_MS,
       }, () => this.streamingMessages.get(executionKey(deviceId, messageId)) === stream);
-      await this.updateStreamingText(messageId, openId, stream);
+      await this.updateStreamingCard(messageId, openId, stream);
     }
   }
 
@@ -1944,7 +1944,7 @@ export class RouterServer {
     );
 
     if (shouldUpdate && streamData.feishuMessageId) {
-      await this.updateStreamingText(messageId, openId, streamData);
+      await this.updateStreamingCard(messageId, openId, streamData);
     }
   }
 
@@ -1953,7 +1953,7 @@ export class RouterServer {
    * can emit many tiny deltas while a patch is pending; retain only the newest
    * accumulated state instead of queueing every intermediate card snapshot.
    */
-  private async updateStreamingText(
+  private async updateStreamingCard(
     messageId: string,
     openId: string,
     streamData: StreamingMessageState
@@ -1963,7 +1963,7 @@ export class RouterServer {
       return;
     }
 
-    const worker = this.runStreamingTextUpdates(messageId, openId, streamData);
+    const worker = this.runStreamingCardUpdates(messageId, openId, streamData);
     streamData.updateInFlight = worker;
     try {
       await worker;
@@ -1972,7 +1972,7 @@ export class RouterServer {
     }
   }
 
-  private async runStreamingTextUpdates(
+  private async runStreamingCardUpdates(
     messageId: string,
     openId: string,
     streamData: StreamingMessageState
@@ -2023,8 +2023,6 @@ export class RouterServer {
       streamData.recoveryPlainText = false;
       streamData.lastRenderedTextLength = 0;
     }
-    streamData.updatePending = false;
-
     const id = this.toolCallId(toolUse.id);
     let state = id ? streamData.toolCalls.get(id) : undefined;
     // A new start after a received result is another call, even if an adapter
@@ -2039,17 +2037,7 @@ export class RouterServer {
     streamData.elements[state.elementIndex] = createToolCallElement(state);
     streamData.createdAt = Date.now();
 
-    // Immediately update card to show tool use
-    if (streamData.feishuMessageId) {
-      await this.feishuLongConnHandler.updateStreamingMessage(
-        streamData.feishuMessageId,
-        streamData.elements,
-        openId,
-        streamData.threadName,
-        streamData.cwd
-      );
-      streamData.hasUpdated = true;
-    }
+    if (streamData.feishuMessageId) await this.updateStreamingCard(messageId, openId, streamData);
   }
 
   /**
@@ -2071,8 +2059,6 @@ export class RouterServer {
       streamData.recoveryPlainText = false;
       streamData.lastRenderedTextLength = 0;
     }
-    streamData.updatePending = false;
-
     const id = this.toolCallId(toolResult.tool_use_id);
     let state = id ? streamData.toolCalls.get(id) : undefined;
     if (!state) {
@@ -2084,17 +2070,7 @@ export class RouterServer {
     streamData.elements[state.elementIndex] = createToolCallElement(state);
     streamData.createdAt = Date.now();
 
-    // Immediately update card to show tool result
-    if (streamData.feishuMessageId) {
-      await this.feishuLongConnHandler.updateStreamingMessage(
-        streamData.feishuMessageId,
-        streamData.elements,
-        openId,
-        streamData.threadName,
-        streamData.cwd
-      );
-      streamData.hasUpdated = true;
-    }
+    if (streamData.feishuMessageId) await this.updateStreamingCard(messageId, openId, streamData);
   }
 
   /** Missing and placeholder IDs cannot safely identify a tool invocation. */
@@ -2219,7 +2195,7 @@ export class RouterServer {
         if (!this.isLiveDelegationProgress(messageId, streamData, state)) return;
         this.renderDelegationProgress(streamData, state);
         try {
-          await this.updateStreamingText(messageId, streamData.openId, streamData);
+          await this.updateStreamingCard(messageId, streamData.openId, streamData);
         } catch (error) {
           deliveryEvent('worker_progress_failed', safeCardError(error));
         } finally {
@@ -2368,7 +2344,7 @@ export class RouterServer {
     if (progress.phase !== 'text' || progress.latestText) streamData.createdAt = Date.now();
 
     try {
-      if (streamData.feishuMessageId) await this.updateStreamingText(messageId, openId, streamData);
+      if (streamData.feishuMessageId) await this.updateStreamingCard(messageId, openId, streamData);
     } finally {
       if (!state.terminal) this.scheduleDelegationProgressHeartbeat(messageId, streamData, state);
     }
@@ -2508,7 +2484,7 @@ export class RouterServer {
   }
 
   private async refreshStreamCard(messageId: string, stream: StreamingMessageState): Promise<void> {
-    try { await this.updateStreamingText(messageId, stream.openId, stream); }
+    try { await this.updateStreamingCard(messageId, stream.openId, stream); }
     catch { console.warn('[RouterServer] Could not refresh the image result.'); }
   }
 

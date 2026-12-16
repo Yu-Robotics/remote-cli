@@ -7,7 +7,7 @@ import { BindingManager } from '../src/binding/BindingManager';
 import { ConnectionHub } from '../src/websocket/ConnectionHub';
 import * as lark from '@larksuiteoapi/node-sdk';
 import * as fs from 'fs/promises';
-import { createDelegationProgressElements, createMarkdownElement } from '../src/utils/ToolFormatter';
+import { createDelegationProgressElements, createMarkdownElement, createToolCallElement } from '../src/utils/ToolFormatter';
 import { CARD_TABLE_LIMIT, countCardTables } from '../src/utils/CardTables';
 import { WorkerContextCards, workerContextControl } from '../src/feishu/WorkerContextCards';
 import { InlineFileCards } from '../src/output/InlineFileCards';
@@ -422,15 +422,18 @@ describe('FeishuLongConnHandler', () => {
     try {
       const card = await handler.sendStreamingStart('owner', 'Working', undefined, undefined, 'request', undefined, 'source-device');
       await inline.admit({ rootId: card!, messageId: 'request', openId: 'owner', deviceId: 'source-device', epoch: 'binding', threadId: 'same-id' });
-      const body = Array.from({ length: 130 }, (_, i) => ({ tag: 'markdown', content: `Body ${i}` }));
+      const body = Array.from({ length: 160 }, (_, i) => ({ tag: 'markdown', content: `Body ${i}` }));
       const threads = Array.from({ length: 10 }, (_, i) => ({ id: i ? `thread-${i}` : 'same-id', name: i ? `Thread ${i}` : 'default', status: 'idle' as const }));
       expect(await handler.finalizeStreamingMessage(card!, body, undefined, 'owner', undefined, 'Original', threads, 'same-id')).toBe(true);
       const pages = [...delivered.values()];
-      for (const page of pages) expect((handler as any).countTaggedNodes(page, true)).toBeLessThanOrEqual(140);
+      expect(pages).toHaveLength(2);
+      expect((handler as any).countTaggedNodes(pages[0], true)).toBeGreaterThan(140);
+      expect((handler as any).countTaggedNodes(pages[0], true)).toBeLessThanOrEqual(180);
+      expect((handler as any).countTaggedNodes(pages[1], true)).toBeLessThanOrEqual(140);
       const wire = JSON.stringify(pages);
       expect(wire).toContain('thread_manager_open'); expect(wire).not.toContain('thread_remote');
       expect(wire).toContain('assistant_threads'); expect(wire).not.toContain('✓');
-      for (let i = 0; i < 130; i++) expect(pages.flat().filter(e => e.content === `Body ${i}`)).toHaveLength(1);
+      for (const item of body) expect(pages.flat().filter(e => e.content === item.content)).toHaveLength(1);
     } finally { await inline.destroy(); await fs.rm(root, { recursive: true, force: true }); }
   });
 
@@ -578,11 +581,12 @@ describe('FeishuLongConnHandler', () => {
       const rendered = controls.flatMap((row: any) => row.columns.flatMap((column: any) => column.elements))
         .map((button: any) => button.behaviors?.[0]?.value).filter((value: any) => value?.action === 'thread_manager');
       expect(new Set(rendered.map((value: any) => value.op))).toEqual(new Set(card.offers.keys()));
-      for (const wire of delivered.values()) {
+      for (const [id, wire] of delivered) {
         const elements = JSON.parse(wire).body.elements;
         expect(Buffer.byteLength(wire)).toBeLessThanOrEqual(2_900_000);
         expect((handler as any).countTaggedNodes(elements, true)).toBeLessThanOrEqual(180);
-        expect((handler as any).countTaggedNodes(elements.filter((element: any) => element.element_id !== 'output_files_inline'), true)).toBeLessThanOrEqual(140);
+        if (id === card.cardId) expect((handler as any).countTaggedNodes(elements.filter((element: any) => element.element_id !== 'output_files_inline'), true)).toBeLessThanOrEqual(140);
+        else expect(wire).not.toContain('output_files_inline');
       }
       const body = [...delivered.values()].flatMap(wire => JSON.parse(wire).body.elements)
         .filter((element: any) => element.content?.startsWith('\u{1f680}')).map((element: any) => element.content).join('');
@@ -637,10 +641,11 @@ describe('FeishuLongConnHandler', () => {
       expect(delivered.size).toBe(2); expect(manager.hasResponse('file-last')).toBe(true);
       await manager.refreshResponse('file-last');
       expect(manager.hasResponse('file-last')).toBe(true); expect(notify).not.toHaveBeenCalled();
-      for (const content of delivered.values()) {
+      for (const [id, content] of delivered) {
         const elements = JSON.parse(content).body.elements;
         expect((handler as any).countTaggedNodes(elements, true)).toBeLessThanOrEqual(180);
-        expect((handler as any).countTaggedNodes(elements.filter(e => e.element_id !== 'output_files_inline'), true)).toBeLessThanOrEqual(140);
+        if (id === 'file-last') expect((handler as any).countTaggedNodes(elements.filter(e => e.element_id !== 'output_files_inline'), true)).toBeLessThanOrEqual(140);
+        else expect(content).not.toContain('output_files_inline');
       }
       const last = delivered.get('file-last')!;
       expect(last).toContain('assistant_threads'); expect(last).toContain('output_files_inline'); expect(last).toContain('result.txt');
@@ -792,7 +797,8 @@ describe('FeishuLongConnHandler', () => {
     const content = '\u4e2d\u{1f680}'.repeat(450000);
     const header = [{ tag: 'markdown', content: 'Source / Project' }];
     const controls = [{ tag: 'hr', element_id: 'assistant_threads' }, { tag: 'markdown', content: 'Source controls' }];
-    expect(await (handler as any)._updateStreamingMessage('large', [...header, { tag: 'markdown', content }, ...controls], 'owner', header, controls, true)).toBe(true);
+    expect(await (handler as any).deliverStreamingMessage('large', [...header, { tag: 'markdown', content }, ...controls], 'owner',
+      header, { trailingElements: controls, keepCompletionWithBody: true, reserveFiles: false })).toHaveLength(2);
     const payloads = [...mockClient.im.message.patch.mock.calls, ...mockClient.im.message.create.mock.calls].map(([request]) => request.data.content);
     expect(payloads).toHaveLength(2);
     for (const payload of payloads) { expect(Buffer.byteLength(payload)).toBeLessThanOrEqual(2900000); expect(payload).toContain('Source / Project'); }
@@ -843,8 +849,9 @@ describe('FeishuLongConnHandler', () => {
       const body = Array.from({ length: 130 }, (_, i) => ({ tag: 'markdown', content: `Result ${i}: ` + 'x'.repeat(1200) }));
       expect(await handler.finalizeStreamingMessage(card!, body, undefined, 'owner', undefined, 'default', threads('device-0'), 'device-0-0')).toBe(true);
       await vi.waitFor(() => expect(mockClient.im.message.patch).toHaveBeenCalled());
-      for (const elements of delivered.values()) {
-        expect((handler as any).countTaggedNodes(elements.filter(e => e.element_id !== 'output_files_inline'), true)).toBeLessThanOrEqual(140);
+      for (const [id, elements] of delivered) {
+        if (id === [...delivered.keys()].at(-1)) expect((handler as any).countTaggedNodes(elements.filter(e => e.element_id !== 'output_files_inline'), true)).toBeLessThanOrEqual(140);
+        else expect(JSON.stringify(elements)).not.toContain('output_files_inline');
         expect((handler as any).countTaggedNodes(elements, true)).toBeLessThanOrEqual(180);
         expect(Buffer.byteLength(JSON.stringify(elements))).toBeLessThan(2800000);
       }
@@ -1386,6 +1393,144 @@ describe('FeishuLongConnHandler', () => {
       expect(JSON.stringify(elements.slice(controls))).toContain('switch_thread');
       return elements[index];
     };
+    it('keeps earlier tool cards intact when files arrive during a long stream and binds the completed tail', async () => {
+      const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'late-files-')));
+      const home = vi.spyOn(os, 'homedir').mockReturnValue(root);
+      const owner = { rootId: 'first', messageId: 'request', openId: 'owner', deviceId: 'device', epoch: 'epoch', threadId: 'thread' };
+      const pages = new Map<string, string>();
+      let offered = false;
+      const inline = new InlineFileCards(path.join(root, 'journal'), {
+        owns: async () => true,
+        rows: identity => !offered || identity.messageId !== owner.messageId ? [] : Array.from({ length: 6 }, (_, i) => ({ ...owner, id: String(i).padStart(64, '0'),
+          name: `report-${i}.csv`, generation: 1, status: 'Ready', op: 'get' as const, expiresAt: Date.now() + 60000 })),
+        patch: async (id, content) => { pages.set(id, content); },
+      });
+      handler.inlineFiles = inline;
+      mockClient.im.message.patch.mockImplementation(async ({ path: target, data }) => {
+        pages.set(target.message_id, data.content); return { code: 0 };
+      });
+      mockClient.im.message.create.mockImplementation(async ({ data }) => {
+        const id = `page-${pages.size}`;
+        pages.set(id, data.content); return { code: 0, data: { message_id: id } };
+      });
+      try {
+        // Seven pages of five-node tool calls. The last page fits ordinary output but needs room for Files.
+        const tools = Array.from({ length: 35 * 6 + 28 }, (_, i) => createToolCallElement({
+          elementIndex: i, id: `call-${i}`, name: 'Read', inputElements: [createMarkdownElement('Input')],
+          resultElements: [createMarkdownElement('Result')],
+        }));
+        const update = () => handler.updateStreamingMessage(owner.rootId, tools, owner.openId, 'default', undefined,
+          { source: 'tool', text: 'Reading' });
+        await inline.admit(owner);
+        expect(inline.hasRoot(owner.rootId)).toBe(true);
+        expect(await update()).toBe(true);
+        expect(pages.size).toBe(7);
+        const sealed = [...pages.entries()].slice(0, -1);
+        mockClient.im.message.create.mockClear();
+        mockClient.im.message.patch.mockClear();
+        for (let i = 0; i < 100; i++) await inline.admit({ ...owner, messageId: `pending-${i}`, rootId: `root-${i}` });
+        expect(inline.hasRoot(owner.rootId)).toBe(false);
+        expect(await update()).toBe(true);
+        offered = true;
+        await inline.admit(owner);
+        expect(inline.hasRoot(owner.rootId)).toBe(true);
+        expect(await update()).toBe(true);
+        expect(mockClient.im.message.patch).not.toHaveBeenCalled();
+        expect(mockClient.im.message.create).not.toHaveBeenCalled();
+
+        const threads = [{ id: owner.threadId, name: 'default', status: 'idle' as const }];
+        expect(await handler.finalizeStreamingMessage(owner.rootId, tools, undefined, owner.openId,
+          undefined, 'default', threads, owner.threadId)).toBe(true);
+        expect(mockClient.im.message.create).toHaveBeenCalledTimes(1);
+        expect(mockClient.im.message.patch.mock.calls.every(([p]: any) => p.path.message_id === 'page-6')).toBe(true);
+        expect([...pages.entries()].slice(0, -2)).toEqual(sealed);
+        const all = [...pages.values()].flatMap(wire => JSON.parse(wire).body.elements);
+        expect(all.filter(e => e.element_id?.startsWith('tc_')).map(e => e.element_id)).toEqual(tools.map(e => e.element_id));
+        expect(all.filter(e => e.element_id === 'output_files_inline')).toHaveLength(1);
+        expect(all.some(e => e.element_id === 'execution_activity')).toBe(false);
+        visibleFiles(pages.get('page-7')!, 6);
+        expect(await inline.allows({ ...owner, generation: 1 }, 'page-7')).toBe(true);
+        expect(await inline.allows({ ...owner, generation: 1 }, 'page-6')).toBe(false);
+      } finally { await inline.destroy(); home.mockRestore(); await fs.rm(root, { recursive: true, force: true }); }
+    });
+
+    it('keeps completed pages stable when the first activity arrives late and when the activity disappears', () => {
+      const header = [createMarkdownElement('Thread'), { tag: 'hr' }];
+      const body = Array.from({ length: 530 }, (_, i) => createMarkdownElement(`Row ${i}`));
+      const split = (activity?: any) => (handler as any).splitElementsIntoChunks([...header, ...body], header, [], activity);
+      const pages = split();
+      expect(pages).toHaveLength(4);
+      for (const text of ['Running', '&'.repeat(240)]) {
+        const activity = { tag: 'markdown', element_id: 'execution_activity', content: text };
+        const active = split(activity);
+        expect(active.slice(0, -1)).toEqual(pages.slice(0, -1));
+        expect(active.at(-1)).toEqual([...pages.at(-1), activity]);
+      }
+    });
+
+    it.each([139, 140, 141, 168, 179, 180])('reserves only the last card of a %i-node reply for Files', total => {
+      const header = [createMarkdownElement('Thread'), { tag: 'hr' }];
+      const footer = [createMarkdownElement('Completed')];
+      const body = Array.from({ length: total - 3 }, (_, i) => createMarkdownElement(`Answer ${i}`));
+      const chunks = (handler as any).splitElementsIntoChunks([...header, ...body, ...footer], header,
+        footer, undefined, true, true);
+      expect(chunks).toHaveLength(total <= 140 ? 1 : 2);
+      expect(chunks.at(-1).slice(-2)).toEqual([body.at(-1), ...footer]);
+      expect(chunks.flat().filter((element: any) => element.content?.startsWith('Answer '))).toEqual(body);
+      for (const chunk of chunks) expect((handler as any).countTaggedNodes(chunk, true)).toBeLessThanOrEqual(180);
+      expect((handler as any).countTaggedNodes(chunks.at(-1), true)).toBeLessThanOrEqual(140);
+    });
+
+    it('keeps Markdown above the Files byte budget intact on an ordinary page', () => {
+      const large = createMarkdownElement('\u{1f680}'.repeat(716000));
+      const tail = createMarkdownElement('Conclusion');
+      const footer = [createMarkdownElement('Completed')];
+      const pages = (handler as any).splitElementsIntoChunks([large, tail, ...footer], [],
+        footer, undefined, true, true);
+      expect(pages).toHaveLength(2);
+      expect(pages[0][0] === large).toBe(true);
+      expect((handler as any).cardByteLength(pages[0])).toBeGreaterThan(2_850_000);
+      expect((handler as any).cardByteLength(pages[0])).toBeLessThanOrEqual(2_900_000);
+      expect((handler as any).cardByteLength(pages[1])).toBeLessThanOrEqual(2_850_000);
+      expect(pages[1].slice(-2)).toEqual([tail, ...footer]);
+    });
+
+    it('uses the delivered layout when the file parent changes during queue and thread binding', async () => {
+      const pages = new Map<string, string>();
+      let active = true;
+      const bind = vi.fn(async () => {});
+      handler.inlineFiles = {
+        hasRoot: () => active, rootFor: () => active ? 'root' : undefined, remember: () => {}, bind,
+        write: (_id: string, _root: string, content: string, send: (content: string) => Promise<any>) => send(content),
+      } as any;
+      mockClient.im.message.patch.mockImplementation(async ({ path: target, data }) => {
+        pages.set(target.message_id, data.content); return { code: 0 };
+      });
+      mockClient.im.message.create.mockImplementation(async ({ data }) => {
+        const id = `page-${pages.size}`;
+        pages.set(id, data.content);
+        active = false;
+        return { code: 0, data: { message_id: id } };
+      });
+      const threads = [{ id: 'thread', name: 'default', status: 'idle' as const }];
+      const queue = { id: 'queue', threadId: 'thread', threadName: 'default', backend: 'codex',
+        preview: 'Continue', cwd: os.tmpdir(), pendingCount: 1, expiresAt: Date.now() + 60000 };
+      const onDelivered = vi.fn();
+      const split = vi.spyOn(handler as any, 'splitElementsIntoChunks');
+      const body = Array.from({ length: 155 }, (_, i) => createMarkdownElement(`Body ${i}`));
+      expect(await handler.finalizeStreamingMessage('root', body, undefined, 'owner', undefined, 'default',
+        threads, 'thread', queue, undefined, true, { onDelivered })).toBe(true);
+      const queueCard = [...pages].find(([, wire]) => wire.includes('queue_confirm'))![0];
+      const last = [...pages.keys()].at(-1)!;
+      expect(split).toHaveBeenCalledTimes(1);
+      expect(pages.size).toBe(2);
+      expect(onDelivered).toHaveBeenCalledWith([...pages.keys()], queueCard);
+      expect(bind).toHaveBeenCalledWith('root', last);
+      expect(pages.get(last)).toContain('switch_thread');
+      expect(await handler.refreshThreadSwitchButtons(last, 'thread')).toBe(true);
+      expect(pages.get(last)).toContain('switch_thread');
+    });
+
     it.each(['ready', 'disabled'] as const)('keeps %s late offers expanded ahead of real thread controls after recomposition and recovery', async status => {
       const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'visible-files-')));
       const home = vi.spyOn(os, 'homedir').mockReturnValue(root);
@@ -4609,7 +4754,7 @@ describe('FeishuLongConnHandler', () => {
   });
 
   describe('settings card actions', () => {
-    const backendMenu = {
+    const backendMenu = () => ({
       snapshotId: 'snap-1', kind: 'backend', threadId: 'thread-1', threadName: 'default',
       coordinatorBackend: 'claude', targetBackend: 'claude',
       backends: [
@@ -4618,7 +4763,7 @@ describe('FeishuLongConnHandler', () => {
       ],
       choices: [], effectiveSource: 'configured', supportsReset: false,
       busy: false, expiresAt: Date.now() + 60_000,
-    } as const;
+    } as const);
 
     function findButton(elements: any[], op: string): any {
       let found: any;
@@ -4652,7 +4797,7 @@ describe('FeishuLongConnHandler', () => {
       });
       handler.settingsCards = cards;
       try {
-        const prepared = cards.present({ openId: 'owner', deviceId: 'device', menu: backendMenu, requestMessageId: 'req-1' })!;
+        const prepared = cards.present({ openId: 'owner', deviceId: 'device', menu: backendMenu(), requestMessageId: 'req-1' })!;
         const deliveredIds: string[] = [];
         const ok = await handler.finalizeStreamingMessage('root', prepared.elements, undefined, 'owner', '/workspace/project', 'thread-1',
           [{ id: 'thread-1', name: 'default', status: 'idle' }], 'thread-1', undefined, undefined, true,
@@ -4701,7 +4846,7 @@ describe('FeishuLongConnHandler', () => {
         update: (cardId, elements, header) => handler.updateApprovalCard(cardId, elements, header) });
       handler.settingsCards = cards;
       const modelMenu = {
-        ...backendMenu, kind: 'model', supportsReset: true,
+        ...backendMenu(), kind: 'model', supportsReset: true,
         backends: ['claude', 'codex', 'opencode', 'kimi', 'zcode', 'pi', 'agy', 'dsh']
           .map(value => ({ value, label: value, installed: true })),
         choices: Array.from({ length: 12 }, (_, index) => ({ value: `model-${index}`, label: `Model ${index}` })),

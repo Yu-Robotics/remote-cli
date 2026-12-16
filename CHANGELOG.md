@@ -13,6 +13,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 - Corrected deployment, protocol, security, backend-switching, and release instructions; marked superseded plans and test reports as historical.
 
+## [1.6.344] - 2026-12-17
+
+### Fixed
+- Reserve room for Files only on the final reply card. Keep earlier page boundaries stable when attachments or activity updates arrive, and bind file, queue and thread controls to the pages actually delivered.
+- Combine pending text, activity and tool updates for queued and recovered tasks while a Feishu update is in flight. Preserve tool order and wait for delivery before acknowledging completion.
+
 ## [1.6.343] - 2026-12-15
 
 ### Fixed
