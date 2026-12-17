@@ -482,4 +482,72 @@ describe('DelegatedWorkerSessionStore', () => {
       expect.objectContaining({ id: second.lane.id, state: 'dirty', cleanupPending: false }),
     ]));
   });
+
+  it('pools concurrent non-Git review lanes across reload without dirtying siblings or the exclusive lane', async () => {
+    const store = new DelegatedWorkerSessionStore(directory);
+    const exclusive = await store.acquire(identity(workspace));
+    const [first, second] = await Promise.all([
+      store.acquire(identity(workspace), { parallelReview: true }),
+      store.acquire(identity(workspace), { parallelReview: true }),
+    ]);
+    expect(first.lane.id).not.toBe(second.lane.id);
+    expect(new Set([first.lane.id, second.lane.id]).has(exclusive.lane.id)).toBe(false);
+    for (const acquired of [first, second]) expect(acquired.lane).toMatchObject({ pooled: true, parallelReview: true });
+    expect(exclusive.lane.pooled).toBe(false);
+    expect(exclusive.lane.parallelReview).toBeUndefined();
+    for (const acquired of [exclusive, first, second]) await store.markReady(acquired.lane.id);
+
+    const restarted = new DelegatedWorkerSessionStore(directory);
+    const reusedFirst = await restarted.acquire(identity(workspace), { parallelReview: true });
+    const reusedSecond = await restarted.acquire(identity(workspace), { parallelReview: true });
+    expect(reusedFirst.reused).toBe(true);
+    expect(reusedSecond.reused).toBe(true);
+    expect(new Set([reusedFirst.lane.id, reusedSecond.lane.id])).toEqual(new Set([first.lane.id, second.lane.id]));
+    const reusedExclusive = await restarted.acquire(identity(workspace));
+    expect(reusedExclusive).toMatchObject({ reused: true, lane: { id: exclusive.lane.id, pooled: false } });
+    expect(reusedExclusive.lane.parallelReview).toBeUndefined();
+    expect((await restarted.lanesForThread('parent-thread')).filter(lane => lane.state === 'dirty')).toEqual([]);
+  });
+
+  it('does not retire an exclusive lane cleared while a review lane exists', async () => {
+    const store = new DelegatedWorkerSessionStore(directory);
+    const exclusive = await store.acquire(identity(workspace));
+    const review = await store.acquire(identity(workspace), { parallelReview: true });
+    await store.markReady(exclusive.lane.id);
+    const reviewReady = await store.markReady(review.lane.id);
+    const clear = vi.fn(async () => {});
+
+    await store.clearContext(exclusive.lane.id, exclusive.lane.contextGeneration ?? 0, identity(workspace), clear);
+
+    const lanes = await store.lanesForThread('parent-thread');
+    expect(lanes.find(lane => lane.id === exclusive.lane.id)).toMatchObject({
+      state: 'ready', contextGeneration: 1, lastClearedGeneration: 0, contextRetired: undefined,
+    });
+    expect(lanes.find(lane => lane.id === review.lane.id)).toEqual(reviewReady);
+    expect(clear).toHaveBeenCalledOnce();
+    expect(await store.acquire(identity(workspace))).toMatchObject({ reused: true, lane: { id: exclusive.lane.id } });
+  });
+
+  it('clears one review lane without changing its review sibling or the exclusive lane', async () => {
+    const store = new DelegatedWorkerSessionStore(directory);
+    const exclusive = await store.acquire(identity(workspace));
+    const first = await store.acquire(identity(workspace), { parallelReview: true });
+    const second = await store.acquire(identity(workspace), { parallelReview: true });
+    await store.markReady(first.lane.id);
+    const secondReady = await store.markReady(second.lane.id);
+    const exclusiveReady = await store.markReady(exclusive.lane.id);
+    const clear = vi.fn(async () => {});
+
+    await store.clearContext(first.lane.id, first.lane.contextGeneration ?? 0, identity(workspace), clear);
+
+    const lanes = await store.lanesForThread('parent-thread');
+    expect(lanes.find(lane => lane.id === first.lane.id)).toMatchObject({
+      state: 'ready', contextGeneration: 1, lastClearedGeneration: 0, contextRetired: undefined, parallelReview: true,
+    });
+    expect(lanes.find(lane => lane.id === second.lane.id)).toEqual(secondReady);
+    expect(lanes.find(lane => lane.id === exclusive.lane.id)).toEqual(exclusiveReady);
+    expect(clear).toHaveBeenCalledOnce();
+    const reused = await store.acquire(identity(workspace), { parallelReview: true, excluded: new Set([second.lane.id]) });
+    expect(reused).toMatchObject({ reused: true, lane: { id: first.lane.id, parallelReview: true } });
+  });
 });

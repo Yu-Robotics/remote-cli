@@ -6,6 +6,16 @@ From Router 1.6.205, public `/health` responses expose health and connection cou
 
 Rate-limited binding requests return HTTP 429 with `Retry-After`. Admission uses the direct socket peer and ignores `X-Forwarded-For`; devices behind a shared proxy or NAT share a peer budget. Unregistered connections have a fixed 30-second registration deadline that heartbeats cannot extend, a 16 KiB message limit, and limits of 64 pending connections per peer and 512 globally. Registered WebSocket messages have a 16 MiB limit, including cumulative fragmented messages. Existing monitoring should use the health status and connection count instead of the removed device list.
 
+From CLI 1.6.347, AGY threads and workers link the available login files
+in `~/.gemini/antigravity-cli/` before startup and when listing models in
+an existing profile. This includes `antigravity-oauth-token`,
+`antigravity-oauth-token-unified` and the `antigravity-oauth-token-unified-session`
+marker. AGY uses the marker to select unified login even when the credential
+is in the system keyring. If a thread has a local credential or a live link
+to another profile, the CLI leaves its login intact and adds no new login
+links. Check the selected account before reconciling divergent profiles.
+The default storage preference is unchanged.
+
 From CLI 1.6.210, managed workers receive fixed delegation instructions once per confirmed native conversation. Follow-up tasks keep their own objective, current workspace and checkpoint, external-link warnings, and required outputs. Fresh or unconfirmed contexts receive the full instructions again. Worker conversation reuse is preserved; this does not archive or delete sessions.
 
 From CLI 1.6.204, Claude Code model aliases show the alias name followed by the native resolved model ID, preserving provider prefixes. If the resolved ID is unavailable, the native display name is used. Direct model and Default labels, selection values, and other backends remain unchanged.
@@ -503,7 +513,7 @@ Code, ZCode, and DSH can coordinate or work. From CLI 1.6.142, this includes
 the coordinator backend through independent worker lane sessions, never the
 coordinator conversation. Prefer a different backend for independent cross-review.
 Workers return results to the original conversation and use isolated Git checkouts
-or the serialized non-Git directory; they do not create extra thread buttons. `/delegation`
+or the shared non-Git directory. They do not create extra thread buttons. `/delegation`
 shows discovery and restrictions; `/delegation off` explicitly disables the
 feature and `/delegation on` enables it again. Saved opt-outs remain off across
 upgrades, context resets, backend switches, and CLI restarts. No historical
@@ -572,14 +582,26 @@ Sandboxed coordinators have no eligible managed workers, including on the same
 backend: scope-aware worker sandbox preservation remains unsupported. Saved
 sandbox policies are not weakened. `read_only` remains recognized for
 compatibility but is unavailable; discovery reports the rejection reason.
-From CLI 1.6.131, up to five Git workers occupy execution slots per CLI process,
-with isolated per-lane checkouts and bounded time/output. Non-Git directories
-remain code-enforced serial execution. A request may accept multiple independent
-tasks before collecting results. Waiting tasks report `queued`, dispatch in FIFO order, and may be cancelled
+
+From CLI 1.6.347, a coordinator can set `parallelReview: true` on each
+independent research or review task that makes no changes. In a non-Git
+directory, consecutive reviews can run together, up to 12 per request within
+the CLI-wide limit of 20 active slots. They use separate conversations in
+the same directory. All other tasks run alone, in order. A queued build,
+for example, waits for earlier reviews and holds back later ones.
+The coordinator includes the no-write instruction in each objective.
+Workers inherit OS permissions, so this instruction provides no filesystem
+protection. Keep builds, tests, submissions and edits exclusive. No user
+setting or Git initialization is required. When reviewers cite an unchanged
+file in the same request, matching private snapshots can be reused. The
+coordinator still needs to select attachments explicitly.
+
+Git workers can run concurrently in isolated worktrees under the same limits.
+Waiting tasks report `queued`, dispatch in FIFO order, and may be cancelled
 individually without starting a worker. The cumulative limit is 12 accepted tasks
 per request across continuations, including failures and cancellations. Queue
 waits expire one hour after admission. Confirmed process exit and reusable lane
-metadata are required before the next worker starts; an uncertain exit blocks
+metadata are required before a lane can be reused; an uncertain exit blocks
 queued siblings. No peer communication or native backend behavior changes are
 included. Other overlapping requests or a new request without an available
 global execution slot are rejected rather than queued. Queue status uses existing
@@ -587,7 +609,7 @@ notice text, with progress cards only for started workers; existing Routers rema
 compatible. Restarting the CLI interrupts retained queued/running records without
 replaying work. Sibling results are not explicitly forwarded; a reused same-backend
 lane retains its own earlier task context. Uncertain native startup or exit retains
-the occupied global slot until the CLI restarts. Workspace reservations apply to
+the occupied global slot until safe exit is confirmed. Workspace reservations apply to
 delegation-enabled work; opted-out threads keep ordinary workspace access, so
 use separate workspaces for independent writers. See
 [Cross-backend Delegation](../../README.md#cross-backend-delegation) for limits,
@@ -790,8 +812,8 @@ From CLI 1.6.305, unconfirmed worker cleanup that quarantines the delivery works
 Coordinator errors, abort, and shutdown do not start more closeout rounds. This
 does not guarantee functional correctness or replay old tasks. Retained artifacts
 survive disposable checkout removal.
-The local CLI owns this lifecycle; native backends, non-Git FIFO scheduling,
-Router protocol, and old-peer compatibility are unchanged.
+The local CLI owns this lifecycle. Native backends, the Router protocol,
+and old-peer compatibility are unchanged.
 
 On Linux hosts with the existing disposal proofs, CLI 1.6.225 automatically
 discards verified temporary checkouts of terminated workers whose artifact capture

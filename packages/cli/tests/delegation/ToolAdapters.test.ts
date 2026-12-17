@@ -96,19 +96,22 @@ describe('native delegation tool adapters', () => {
     expect(delegate.description).toContain('including the coordinator backend');
     expect(delegate.description).toContain('independent sessions, never the coordinator conversation');
     expect(delegate.inputSchema.properties.mode.description).toContain('Sandboxed coordinators cannot launch managed workers');
+    expect(delegate.inputSchema.properties.parallelReview.type).toBe('boolean');
+    expect(delegate.description).toContain('parallelReview=true');
+    expect(DELEGATION_INSTRUCTIONS).toContain('parallelReview=true');
     expect(DELEGATION_INSTRUCTIONS).toContain('including the coordinator backend');
     expect(DELEGATION_INSTRUCTIONS).toContain('Workers cannot delegate recursively');
     expect(delegate.description).toContain('nested Git metadata/history');
     expect(delegate.description).toContain('Uninitialized submodule paths remain empty');
     const response = new Promise<any>(resolve => pending.set(3, resolve));
     const encoded = Buffer.from(JSON.stringify({ jsonrpc: '2.0', id: 3, method: 'tools/call',
-      params: { name: 'remote_cli_delegate', arguments: { backend: 'pi', objective: 'Read \u00e9vidence' } } }) + '\n');
+      params: { name: 'remote_cli_delegate', arguments: { backend: 'pi', objective: 'Read \u00e9vidence', parallelReview: true } } }) + '\n');
     const split = encoded.indexOf(Buffer.from('\u00e9')) + 1;
     child.stdin.write(encoded.subarray(0, split));
     await new Promise(resolve => setTimeout(resolve, 10));
     child.stdin.write(encoded.subarray(split));
     const result = await response;
-    expect(JSON.parse(result.content[0].text).args.objective).toBe('Read \u00e9vidence');
+    expect(JSON.parse(result.content[0].text).args).toMatchObject({ objective: 'Read \u00e9vidence', parallelReview: true });
     const malformedArgs = await request(5, 'tools/call', { name: 'remote_cli_delegate', arguments: [] });
     expect(JSON.parse(malformedArgs.content[0].text).args).toEqual({});
     retire();

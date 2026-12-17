@@ -1527,9 +1527,10 @@ obtain the new default. Existing Routers remain compatible; upgrading only the
 Router leaves an older CLI's default unchanged.
 
 When enabled, each `(parent thread, worker backend, workspace generation)` owns
-isolated worker conversations. Non-Git workspaces retain one serial lane; Git
-workspaces can pool multiple lanes for concurrent tasks, each with its own
-reusable worktree directory. No lane reuses the parent's direct conversation.
+isolated worker conversations. Git workers use separate reusable worktrees.
+In non-Git directories, independent reviews use a pool of conversations
+separate from the single lane for exclusive tasks. All worker conversations
+are separate from the parent's direct conversation.
 A worker process stops after every task and must confirm exit before reuse.
 The parent thread's saved model and reasoning effort for the target backend
 apply whenever a worker starts; native backend support still governs effort.
@@ -1768,8 +1769,8 @@ extra calls, automatic integration, or discarding unavailable records. Retaining
 not to integrate, not proof of delivery. Disposable checkout cleanup preserves the retained artifact. The check
 does not certify functional correctness, force cleanup, or replay old requests.
 Ownership coordinates cooperating CLI processes, not unmanaged programs; keep
-external writers out of worker checkouts. Native executor behavior, non-Git FIFO scheduling, and Router protocol
-remain unchanged; upgrading only the Router does not enable checkout reclamation.
+external writers out of worker checkouts. Checkout reclamation runs locally
+and requires a CLI upgrade. The Router protocol stays unchanged.
 A worktree isolates checkout files, not OS permissions, Git configuration,
 external tools, or access to other directories. Git is never initialized
 implicitly for a non-Git directory.
@@ -2025,20 +2026,29 @@ a new worker is not replayed after failure. Abort and shutdown suppress the
 failure-result fallback as well as further continuation.
 Cancellation does not undo existing edits.
 
-From CLI 1.6.260, there are at most 20 occupied starting/running worker slots per CLI.
-One Git-backed request may run up to 12 workers concurrently within that global budget.
-From CLI 1.6.130, a Git-backed request can run multiple workers concurrently
-in independent worktrees; further tasks report `queued` and start in FIFO order
-as capacity becomes available. Non-Git directories still run one worker at a
-time, enforced by the scheduler, not by a prompt. Each accepted task has its
-own result and cancellation; failure or cancellation normally leaves siblings
-runnable. A plain-text reply is refused when several workers need input; use
+From CLI 1.6.347, a coordinator can set `parallelReview: true` on each
+independent research or review task that makes no changes. In a non-Git
+directory, consecutive reviews can run together, up to 12 per request within
+the CLI-wide limit of 20 active slots. They use separate conversations in
+the same directory. All other tasks run alone, in order. A queued build,
+for example, waits for earlier reviews and holds back later ones.
+The coordinator includes the no-write instruction in each objective.
+Workers inherit OS permissions, so this instruction provides no filesystem
+protection. Keep builds, tests, submissions and edits exclusive. No user
+setting or Git initialization is required. When reviewers cite an unchanged
+file in the same request, matching private snapshots can be reused. The
+coordinator still needs to select attachments explicitly.
+
+Git workers can run concurrently in isolated worktrees under the same
+limits. Further tasks report `queued` and start in FIFO order as capacity
+becomes available. Each accepted task has its own result and cancellation.
+A failure or cancellation normally leaves siblings runnable. A plain-text reply is refused when several workers need input; use
 the specific approval card or request ID instead.
 The cumulative limit is 12 accepted tasks across all coordinator continuations
 of that request, including failures and cancellations. A queued task expires
 one hour after admission without extending any other task's deadline. Queue
 status uses existing notice text; a worker progress card starts only at actual
-dispatch. The workspace remains reserved until the queue and active worker
+dispatch. The workspace remains reserved until the queue and active workers
 are finished. Other requests with overlapping workspaces or no initial global
 execution slot are rejected, not placed in a cross-request queue.
 This local CLI change works with existing Routers and does not add peer messaging
@@ -2109,7 +2119,7 @@ managed delegation rules; their availability depends on the backend.
 
 All 64 directed backend pairs, including eight same-backend pairs, are covered
 at the task-manager boundary with mocked executors. Same-backend Git concurrency,
-shared-directory serialization, cancellation, and context-reset ownership have
+shared reviews, exclusive writes, cancellation, and context-reset ownership have
 regression coverage. This is not a live provider validation of those pairs.
 Earlier live model delegation verified the original Claude Code/Codex/Pi matrix.
 The four additional adapters have protocol and lifecycle tests; ZCode also
@@ -2169,7 +2179,15 @@ When switching back to AGY, send an ordinary Feishu message in the original thre
 
 **AGY data separation (not a security boundary)**: each thread redirects AGY's HOME to `~/.remote-cli/agy-homes/<threadId>`. Authentication, configuration and program entries are linked from the original HOME; conversation storage is private to the thread's default lookup. Tools retain OS-user access, including access through those links, and inherit the changed HOME. This affects shell home expansion, Git/SSH configuration and caches; it is not a filesystem sandbox. Thread-local credential replacements are preserved rather than copied back to shared credentials. Existing histories are not copied or automatically migrated. Legacy selections require explicit `/clear`; saved main ACP selections remain subject to ownership refusal even without a schedule journal. Exact thread deletion remains stricter than selection reset and may refuse unconfirmed ownership. Other backends retain their existing behavior.
 
-From CLI 1.6.255, per-thread AGY environments also link the native login file `~/.gemini/antigravity-cli/antigravity-oauth-token`. The link is checked before each process launch, so logging in with `agy` in the normal HOME also makes a newly created login file available to existing threads. Existing thread-local credential files are preserved; reconcile them manually if login state diverges.
+From CLI 1.6.347, AGY threads and workers link the available login files
+in `~/.gemini/antigravity-cli/` before startup and when listing models in
+an existing profile. This includes `antigravity-oauth-token`,
+`antigravity-oauth-token-unified` and the `antigravity-oauth-token-unified-session`
+marker. AGY uses the marker to select unified login even when the credential
+is in the system keyring. If a thread has a local credential or a live link
+to another profile, the CLI leaves its login intact and adds no new login
+links. Check the selected account before reconciling divergent profiles.
+The default storage preference is unchanged.
 
 ### 命令队列
 

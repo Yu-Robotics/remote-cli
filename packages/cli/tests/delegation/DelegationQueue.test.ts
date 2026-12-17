@@ -75,6 +75,8 @@ describe('multiple accepted delegated tasks', () => {
 
   const delegate = (scope: ReturnType<DelegationManager['begin']>, id: string, backend = 'codex') =>
     scope.invoke('remote_cli_delegate', { backend, objective: `Independent review ${id}` }, id) as Promise<DelegatedTaskResult>;
+  const review = (scope: ReturnType<DelegationManager['begin']>, id: string, backend = 'codex') =>
+    scope.invoke('remote_cli_delegate', { backend, parallelReview: true, objective: `Inspect ${id} without edits` }, id) as Promise<DelegatedTaskResult>;
   const status = (scope: ReturnType<DelegationManager['begin']>, taskId: string, id = 'status') =>
     scope.invoke('remote_cli_result', { taskId, waitSeconds: 0 }, id) as Promise<DelegatedTaskResult>;
   const readRecord = (taskId: string): DelegatedTaskRecord =>
@@ -86,6 +88,178 @@ describe('multiple accepted delegated tasks', () => {
     expect(workers[index].executor.execute).toHaveBeenCalledOnce();
     return workers[index];
   };
+
+  it('starts independent shared reviews together up to the request limit, without granting a sandbox', async () => {
+    const scope = manager.begin(parent);
+    const args = { backend: 'codex', objective: 'Inspect without edits', parallelReview: true };
+    await expect(scope.invoke('remote_cli_delegate', { ...args, parallelReview: 'true' }, 'invalid')).rejects.toThrow('boolean');
+    await expect(scope.invoke('remote_cli_delegate', { ...args, mode: 'read_only' }, 'mode')).rejects.toThrow('inherit');
+    await expect(scope.invoke('remote_cli_delegate', { ...args, exports: ['file'] }, 'exports')).rejects.toThrow('Git');
+    const tasks = await Promise.all(Array.from({ length: 12 }, (_, index) =>
+      review(scope, 'reader-' + index, ['codex', 'agy', 'kimi'][index % 3])));
+    expect(tasks.map(task => task.state)).toEqual(Array(12).fill('running'));
+    expect(new Set(factory.mock.calls.map(call => call[3])).size).toBe(12);
+    expect(workers.every(worker => worker.executor.getCurrentWorkingDirectory() === directory)).toBe(true);
+    expect(fs.existsSync(path.join(directory, '.git'))).toBe(false);
+    expect(manager.blocksWorkspace(directory, 'other')).toBe(true);
+    await expect(review(scope, 'overflow')).rejects.toThrow('limit');
+    await expect(scope.invoke('remote_cli_integrate', { taskId: tasks[0].taskId }, 'integrate')).rejects.toThrow('shared workspace');
+    for (const { executor, finish } of workers) {
+      expect(vi.mocked(executor.execute).mock.calls[0][0]).toContain('Do not create, edit or delete files');
+      finish({ success: true });
+    }
+    expect((await scope.collectPendingResults()).every(task => task.state === 'succeeded' && !task.artifact)).toBe(true);
+    expect(manager.blocksWorkspace(directory, 'other')).toBe(false);
+  });
+
+  it('holds a FIFO writer behind all earlier reviews and starts the next reviews together after the writer exits', async () => {
+    parent.onOutputFiles = vi.fn(async () => undefined);
+    const scope = manager.begin(parent);
+    const first = await review(scope, 'first');
+    const second = await review(scope, 'second');
+    const writer = await delegate(scope, 'writer');
+    const later = await review(scope, 'later');
+    const last = await review(scope, 'last');
+    expect([writer, later, last].map(task => task.state)).toEqual(['queued', 'queued', 'queued']);
+    expect(parent.onNotice).toHaveBeenCalledWith(expect.stringContaining('Waiting for a worker slot and workspace access'));
+    workers[0].finish({ success: false, error: 'Independent failure' });
+    await scope.invoke('remote_cli_result', { taskId: first.taskId }, 'first-done');
+    expect(factory).toHaveBeenCalledTimes(2);
+    const citation = '[Source](source.ts)';
+    workers[1].finish({ success: true, output: citation });
+    const exclusive = await workerStarted(2);
+    expect(parent.onOutputFiles).toHaveBeenCalledWith(expect.anything(), directory, second.taskId, citation, true);
+    expect(vi.mocked(exclusive.executor.execute).mock.calls[0][0]).not.toContain('non-writing review');
+    expect(await status(scope, later.taskId)).toMatchObject({ state: 'queued' });
+    expect(readRecord(last.taskId).startedAt).toBeUndefined();
+    exclusive.finish({ success: true, output: citation });
+    await workerStarted(4);
+    expect(parent.onOutputFiles).toHaveBeenCalledWith(expect.anything(), directory, writer.taskId, citation, false);
+    expect(new Set(factory.mock.calls.slice(3).map(call => call[3]))).toEqual(new Set(factory.mock.calls.slice(0, 2).map(call => call[3])));
+    workers.slice(3).forEach(worker => worker.finish({ success: true }));
+    await scope.collectPendingResults();
+    const lanes = await manager.laneStore.lanesForThread(parent.thread.id);
+    expect(lanes).toHaveLength(3);
+    expect(lanes.every(lane => lane.state === 'ready')).toBe(true);
+  });
+
+  it('allows a queued review to join active reviews after cancelling the intervening writer', async () => {
+    const scope = manager.begin(parent);
+    await review(scope, 'first');
+    const writer = await delegate(scope, 'writer');
+    const next = await review(scope, 'next', 'agy');
+    expect(next.state).toBe('queued');
+    await scope.invoke('remote_cli_cancel', { taskId: writer.taskId }, 'cancel');
+    await workerStarted(1);
+    expect(readRecord(writer.taskId).startedAt).toBeUndefined();
+    expect(await status(scope, next.taskId)).toMatchObject({ state: 'running' });
+    workers.forEach(worker => { worker.executor.isWaitingInput = () => true; });
+    expect(manager.hasAmbiguousInput(parent.thread.id)).toBe(true);
+    workers.forEach(worker => worker.finish({ success: true }));
+    await scope.collectPendingResults();
+  });
+
+  it('does not reuse a review lane until process-group exit and repeats the constraint on resume', async () => {
+    const scope = manager.begin(parent);
+    const entered = deferred<void>();
+    const release = deferred<void>();
+    const first = await review(scope, 'first');
+    const session = 'synthetic-review';
+    workers[0].executor.getSessionId = () => session;
+    vi.mocked(workers[0].executor.waitForManagedProcessGroupExit!).mockImplementation(async () => {
+      entered.resolve();
+      await release.promise;
+    });
+    try {
+      workers[0].finish({ success: true });
+      await entered.promise;
+      await review(scope, 'overlap');
+      expect(factory.mock.calls[1][3]).not.toBe(factory.mock.calls[0][3]);
+      release.resolve();
+      await scope.invoke('remote_cli_result', { taskId: first.taskId }, 'first-result');
+      await review(scope, 'resume');
+      expect(factory.mock.calls[2][3]).toBe(factory.mock.calls[0][3]);
+      const resumed = vi.mocked(workers[2].executor.execute).mock.calls[0][1]!.resolvePrompt!(session);
+      expect(resumed).not.toContain('isolated worker session');
+      expect(resumed).toContain('Do not create, edit or delete files');
+      workers.slice(1).forEach(worker => worker.finish({ success: true }));
+      await scope.collectPendingResults();
+    } finally { release.resolve(); }
+  });
+
+  it('gives review transport and process-group exit independent cleanup deadlines', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const scope = manager.begin(parent);
+    const entered = deferred<void>();
+    const group = deferred<void>();
+    await review(scope, 'first');
+    const writer = await delegate(scope, 'writer');
+    vi.mocked(workers[0].executor.waitForExit!).mockImplementation(() => {
+      entered.resolve();
+      return new Promise(resolve => setTimeout(resolve, 6000));
+    });
+    vi.mocked(workers[0].executor.waitForManagedProcessGroupExit!).mockImplementation(() => {
+      group.resolve();
+      return new Promise(resolve => setTimeout(resolve, 6000));
+    });
+    workers[0].finish({ success: true });
+    await entered.promise;
+    await vi.advanceTimersByTimeAsync(6000);
+    await group.promise;
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(await status(scope, writer.taskId)).toMatchObject({ state: 'queued' });
+    await vi.advanceTimersByTimeAsync(1000);
+    (await workerStarted(1)).finish({ success: true });
+    expect((await scope.collectPendingResults()).map(task => task.state)).toEqual(['succeeded', 'succeeded']);
+  });
+
+  it('cancels one running review without releasing a queued writer ahead of its sibling', async () => {
+    const scope = manager.begin(parent);
+    const first = await review(scope, 'first');
+    await review(scope, 'second');
+    const writer = await delegate(scope, 'writer');
+    await expect(scope.invoke('remote_cli_cancel', { taskId: first.taskId }, 'cancel')).resolves.toMatchObject({ state: 'cancelled' });
+    expect(workers[1].executor.abort).not.toHaveBeenCalled();
+    expect(await status(scope, writer.taskId)).toMatchObject({ state: 'queued' });
+    workers[1].finish({ success: true });
+    (await workerStarted(2)).finish({ success: true });
+    await scope.collectPendingResults();
+    expect(manager.blocksWorkspace(directory, 'other')).toBe(false);
+  });
+
+  it('keeps the workspace reserved when the reviewer cannot confirm process-group exit', async () => {
+    expectedShutdownFailure = true;
+    const scope = manager.begin(parent);
+    await review(scope, 'no-group');
+    delete workers[0].executor.waitForManagedProcessGroupExit;
+    workers[0].finish({ success: true });
+    expect(await scope.collectPendingResults()).toMatchObject([{ state: 'interrupted' }]);
+    expect(manager.blocksWorkspace(directory, 'other')).toBe(true);
+  });
+
+  it('fences queued writers and reviews on uncertain review exit without cancelling a running sibling', async () => {
+    const scope = manager.begin(parent);
+    const first = await review(scope, 'first');
+    await review(scope, 'second');
+    const writer = await delegate(scope, 'writer');
+    const later = await review(scope, 'later');
+    vi.mocked(workers[0].executor.waitForManagedProcessGroupExit!).mockRejectedValue(new Error('Unknown group'));
+    workers[0].finish({ success: true });
+    await expect(scope.invoke('remote_cli_result', { taskId: first.taskId }, 'first-done')).resolves.toMatchObject({ state: 'interrupted' });
+    expect(workers[1].executor.abort).not.toHaveBeenCalled();
+    workers[1].finish({ success: true });
+    await scope.collectPendingResults();
+    for (const task of [writer, later]) {
+      expect(readRecord(task.taskId).state).toBe('interrupted');
+      expect(readRecord(task.taskId).startedAt).toBeUndefined();
+    }
+    expect(factory).toHaveBeenCalledTimes(2);
+    expect(manager.blocksWorkspace(directory, parent.thread.id)).toBe(true);
+    vi.mocked(workers[0].executor.waitForManagedProcessGroupExit!).mockResolvedValue(undefined);
+    await manager.assertExecutionSafe(directory, parent.thread.id);
+    expect(manager.blocksWorkspace(directory, 'other')).toBe(false);
+    expect(factory).toHaveBeenCalledTimes(2);
+  });
 
   it('drains independent FIFO tasks after early return, isolates failures, and acknowledges only a successful continuation', async () => {
     const scope = manager.begin(parent);
@@ -418,17 +592,18 @@ describe('multiple accepted delegated tasks', () => {
     expect(await scope.collectPendingResults()).toEqual([]);
   });
 
-  it('keeps the global execution cap without charging queued followers another slot', async () => {
+  it.each([false, true])('keeps the global execution cap without charging queued followers another slot (review=%s)', async parallel => {
+    const launch = parallel ? review : delegate;
     const scopes = Array.from({ length: 21 }, (_, index) => {
       const cwd = path.join(directory, `project-${index}`); fs.mkdirSync(cwd);
       return manager.begin({ ...parent, cwd, thread: { ...parent.thread, id: `owner-${index}`, workingDirectory: cwd } });
     });
-    const initial = await Promise.all(scopes.slice(0, 20).map((scope, index) => delegate(scope, `first-${index}`)));
-    const follower = await delegate(scopes[0], 'follower');
+    const initial = await Promise.all(scopes.slice(0, 20).map((scope, index) => launch(scope, `first-${index}`)));
+    const follower = await launch(scopes[0], 'follower');
     expect(follower.state).toBe('queued');
     expect(factory).toHaveBeenCalledTimes(20);
     await expect(delegate(scopes[20], 'full')).rejects.toThrow('capacity');
-    const firstWorker = workers.find(worker => worker.executor.getCurrentWorkingDirectory() === path.join(directory, 'project-0'))!;
+    const firstWorker = workers.find(worker => worker.executor.getCurrentWorkingDirectory() === path.join(directory, parallel ? 'project-2' : 'project-0'))!;
     firstWorker.finish({ success: true });
     await workerStarted(20);
     expect(workers).toHaveLength(21);
@@ -449,11 +624,12 @@ describe('multiple accepted delegated tasks', () => {
     expect(other.hasPendingResults()).toBe(false);
   });
 
-  it('advertises serial scheduling and uses only existing wire phases on older peers', async () => {
+  it('advertises shared review scheduling and keeps unmarked tasks serial on older peers', async () => {
     parent.onProgress = undefined;
     const scope = manager.begin(parent);
     expect(await scope.invoke('remote_cli_list_backends', {}, 'list')).toMatchObject({
-      maxConcurrentChildren: 1, maxTasksPerRequest: 12, scheduling: 'serial', queueTimeoutSeconds: 3600,
+      maxConcurrentChildren: 12, maxTasksPerRequest: 12, scheduling: 'shared-directory', queueTimeoutSeconds: 3600,
+      parallelReview: expect.stringContaining('No write protection'),
     });
     await delegate(scope, 'first');
     const second = await delegate(scope, 'second');

@@ -13,6 +13,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 - Corrected deployment, protocol, security, backend-switching, and release instructions; marked superseded plans and test reports as historical.
 
+## [1.6.347] - 2026-12-17
+
+### Changed
+- In a non-Git directory, coordinators can declare independent non-writing tasks with `parallelReview: true`. Consecutive reviews can share the existing 12-task request budget concurrently. Other tasks stay exclusive in FIFO order. Review lanes retain separate conversations and wait for managed process-group exit before reuse. The declaration does not change OS permissions.
+- Reuse a private snapshot when reviewers in the same request cite the same file version with identical content. Keep explicit coordinator selection and reject ambiguous versions.
+
+### Fixed
+- Share AGY's unified login file and native session marker with isolated thread and worker homes, including model queries for existing sessions. Keep legacy logins and local replacements, repair only recognized relocated links, and verify the exact shared link targets during deferred cleanup.
+
 ## [1.6.346] - 2026-12-17
 
 ### Fixed

@@ -131,7 +131,7 @@ export interface DelegationParent {
   onToolResult: (result: ToolResultInfo) => void;
   onNotice: (text: string) => void;
   onVerifiedExports?: (exports: VerifiedOutputExport[]) => void;
-  onOutputFiles?: (links: OutputLinks, cwd: string, taskId: string, final?: string) => Promise<void>;
+  onOutputFiles?: (links: OutputLinks, cwd: string, taskId: string, final?: string, parallelReview?: boolean) => Promise<void>;
   /** Returns true when the client accepted a nested worker-progress update for delivery. */
   onProgress?: (progress: DelegationProgressInfo) => boolean;
   /** Read current binding metadata at delivery, including after a Router reconnect. */
@@ -149,6 +149,7 @@ interface Task {
   record: DelegatedTaskRecord;
   configuration: ExecutorConfig;
   objective: string;
+  parallelReview: boolean;
   exports?: string[];
   resultDelivered: boolean;
   settled: boolean;
@@ -619,7 +620,7 @@ export class DelegationManager {
     let source: DelegatedWorkspaceSource | undefined;
     let sourcePromise: Promise<void> | undefined;
     let baseline: Promise<GitCheckpoint> | undefined;
-    let maxChildren = 1;
+    const maxChildren = Math.min(DELEGATION_LIMITS.concurrent, DELEGATION_LIMITS.launches);
     const workspaceOwner = { id: randomUUID(), threadId: parent.thread.id, quarantined: false, detached: false,
       permitsDirectExecution: () => !integrating && !admissions
         && [...tasks.values()].every(task => task.settled || task.nativeExitConfirmed === true),
@@ -637,9 +638,13 @@ export class DelegationManager {
         this.guard.resolveWorkingDirectory(found.root);
         source = found;
         leasePath = found.root;
-        maxChildren = Math.min(DELEGATION_LIMITS.concurrent, DELEGATION_LIMITS.launches);
       }
     });
+    // The same admission rule applies to immediate launches and the queue head.
+    // An exclusive task fences later reviews even while earlier reviews are running.
+    const canStart = (parallelReview: boolean): boolean => activeTasks.size < maxChildren
+      && this.running < DELEGATION_LIMITS.concurrent
+      && (!!source || activeTasks.size === 0 || (parallelReview && [...activeTasks].every(task => task.parallelReview)));
     const getTask = (value: unknown): Task => {
       const task = typeof value === 'string' ? tasks.get(value) : undefined;
       if (!task) throw new Error('Task does not belong to this parent request');
@@ -1184,7 +1189,7 @@ export class DelegationManager {
             assertStartable();
             // Keep availability observation and the preparing transition inside the same
             // admission gate used by maintenance reservations.
-            return this.laneStore.acquire(identity, { ...(source ? { pooled: true } : {}),
+            return this.laneStore.acquire(identity, { pooled: !!source, parallelReview: task.parallelReview,
               excluded: new Set([...this.maintenanceLanes, ...(source ? await this.workspaceManager.unavailableLanes() : [])]) });
           });
           task.lane = acquired.lane;
@@ -1258,9 +1263,9 @@ export class DelegationManager {
         if (!lane || !worker) return false;
         try {
           await deadline(() => destroyWorker(worker), this.cleanupMs);
-          if (task.workspace?.disposalPolicy === 1) {
+          if (task.parallelReview || task.workspace?.disposalPolicy === 1) {
             const confirmGroup = worker.waitForManagedProcessGroupExit;
-            if (!confirmGroup) throw new Error('Worker backend cannot confirm managed process-group exit; preserve the checkout');
+            if (!confirmGroup) throw new Error('Worker backend cannot confirm managed process-group exit; preserve the workspace');
             await deadline(() => confirmGroup.call(worker), this.cleanupMs);
             await this.laneStore.markShutdownConfirmed(lane.id, lane.contextGeneration ?? 0, true);
           }
@@ -1324,6 +1329,9 @@ export class DelegationManager {
             + (task.workspace
               ? `\nThis task runs in an owned Git worktree at ${task.workspace.cwd}, with a fresh detached task checkout based on checkpoint ${task.workspace.input.commit}. Previous task changes are NOT implicitly present. Re-read current files; earlier conversation context may be stale. Stay within this checkout. Do not merge into or edit the delivery directory, push, change branches, or remove the worktree.${task.workspace.input.sharedLinks?.length ? `\nShared external links: ${task.workspace.input.sharedLinks.map(b => JSON.stringify(b.path)).join(', ')}. These links reach shared original data. Edits there are direct and are NOT captured, merged, reverted, or backed up by worktree artifacts. Do not stage or change the shared link nodes themselves.` : ''}`
               : `\nCurrent working directory: ${cwd}. Re-read current files; earlier conversation context may be stale.`)
+            + (task.parallelReview
+              ? '\nThis assignment is a non-writing review in a shared directory. Other workers may be active. Do not create, edit or delete files, run builds or tests, submit jobs, or perform other side effects. If changes are needed, report them to the coordinator.'
+              : '')
             + `\n\n${objective}${task.exports?.length ? `\nRequired durable output paths (relative to checkout root): ${JSON.stringify(task.exports)}` : ''}`;
           const fullPrompt = `${fixedInstructions}\n${taskInstructions}`;
           let includedFixedInstructions = true;
@@ -1424,7 +1432,7 @@ ${prompt}`));
           }
           if (parent.onOutputFiles && result) {
             // Capture before truncation, collection, or releasing this worker's exclusive lane.
-            try { await parent.onOutputFiles(outputLinks, task.workspace?.cwd ?? cwd, task.record.id, result.output); }
+            try { await parent.onOutputFiles(outputLinks, task.workspace?.cwd ?? cwd, task.record.id, result.output, task.parallelReview); }
             catch { /* Worker capture failures are private; only coordinator-selected files are published. */ }
           }
           captureWorkerMetadata(task);
@@ -1472,19 +1480,21 @@ ${prompt}`));
             task.discardLane = true;
           }
           let groupConfirmed = false;
-          if (source && task.executor?.waitForManagedProcessGroupExit) {
+          // A concurrent sibling can acquire a ready lane immediately. Confirm
+          // the entire review process group before publishing lane readiness.
+          if ((source || task.parallelReview) && task.executor?.waitForManagedProcessGroupExit) {
             const confirmGroup = task.executor.waitForManagedProcessGroupExit;
             try {
               await deadline(() => confirmGroup.call(task.executor), this.cleanupMs);
               groupConfirmed = true;
             } catch (error) {
-              if (task.workspace?.disposalPolicy === 1) throw error;
+              if (task.parallelReview || task.workspace?.disposalPolicy === 1) throw error;
               // Preserve the existing shared/legacy task lifecycle, but never
               // convert transport exit into permission to delete native history.
               console.warn('[Delegation] Native session deletion remains held: managed process-group exit is unconfirmed.');
             }
-          } else if (task.workspace?.disposalPolicy === 1 && task.executor) {
-            throw new Error('Worker backend cannot confirm managed process-group exit; preserve the checkout');
+          } else if ((task.parallelReview || task.workspace?.disposalPolicy === 1) && task.executor) {
+            throw new Error('Worker backend cannot confirm managed process-group exit; preserve the workspace');
           }
           nativeExitConfirmed = true;
           task.nativeExitConfirmed = released;
@@ -1493,9 +1503,10 @@ ${prompt}`));
           }
         };
         try {
-          // Collection owns Git mutations and must settle before releasing the
-          // lane, slot, or source lease. Individual Git commands remain bounded.
-          if (source) await finalizeLane();
+          // Bound transport and group exit separately for concurrent tasks.
+          // Do not race an in-flight lane write against a late markDirty.
+          // Exclusive non-Git tasks keep their existing cleanup deadline.
+          if (source || task.parallelReview) await finalizeLane();
           else await deadline(finalizeLane, this.cleanupMs);
         } catch (error) {
           const detail = error instanceof Error ? error.message : 'Worker cleanup could not be confirmed';
@@ -1520,7 +1531,7 @@ ${prompt}`));
         }
         // Shared-directory finalization keeps its original deadline. Optional
         // history-deletion evidence must not turn completed work into a failure.
-        if (!source && released && task.lane && task.executor?.waitForManagedProcessGroupExit) {
+        if (!source && !task.parallelReview && released && task.lane && task.executor?.waitForManagedProcessGroupExit) {
           try {
             await deadline(() => task.executor!.waitForManagedProcessGroupExit!(), this.cleanupMs);
             await this.laneStore.markShutdownConfirmed(task.lane.id, task.lane.contextGeneration ?? 0, true);
@@ -1549,7 +1560,7 @@ ${prompt}`));
       void this.ownership.withProcesses(() => run(task)).catch(() => undefined);
     };
     const pump = (): void => {
-      if (closed || integrating || activeTasks.size >= maxChildren) return;
+      if (closed || integrating) return;
       const queued = [...tasks.values()].filter(task => task.record.state === 'queued' && !task.ownsSlot && !task.finishUnstarted);
       if (workspaceOwner.quarantined) {
         for (const task of queued) void completeUnstarted(task, 'interrupted', 'Task was not started because the previous worker exit could not be confirmed.');
@@ -1561,15 +1572,14 @@ ${prompt}`));
         void completeUnstarted(task, 'timed_out', `Task was not started within ${formatDuration(this.timeouts.queueTimeoutMs)} of admission.`);
         return;
       }
+      if (!canStart(task.parallelReview)) return;
       try { assertWorkspace(); }
       catch (error) {
         void completeUnstarted(task, 'failed', bounded(error instanceof Error ? error.message : 'Workspace unavailable', 4000).text);
         return;
       }
-      if (this.running < DELEGATION_LIMITS.concurrent) {
-        startTask(task);
-        pump();
-      }
+      startTask(task);
+      pump();
     };
     const invoke: DelegationHandler = async (name, args, callId) => {
       if (closed) throw new Error('Delegation turn has ended');
@@ -1597,8 +1607,9 @@ ${prompt}`));
           const backends = await this.registry.list(parent.config);
           return { backends: backends.map(item => workerAvailability(parent.config, this.guard, parent.thread.id, parent.backend, item)),
             workspace: cwd, maxConcurrentChildren: maxChildren,
-          maxTasksPerRequest: DELEGATION_LIMITS.launches, scheduling: source ? 'isolated-worktrees' : 'serial',
-          queueTimeoutSeconds: this.timeouts.queueTimeoutMs / 1000 };
+            maxTasksPerRequest: DELEGATION_LIMITS.launches, scheduling: source ? 'isolated-worktrees' : 'shared-directory',
+            ...(!source && { parallelReview: 'Set true for independent non-writing reviews only. Other tasks run alone in FIFO order. No write protection.' }),
+            queueTimeoutSeconds: this.timeouts.queueTimeoutMs / 1000 };
         }
         if (name === 'remote_cli_result') {
           const task = getTask(args.taskId);
@@ -1657,6 +1668,7 @@ ${prompt}`));
         if (!DELEGATION_BACKENDS.includes(args.backend as DelegationBackend)) throw new Error('Unsupported worker backend');
         if (typeof args.objective !== 'string' || !args.objective.trim() || args.objective.length > 24_000) throw new Error('objective must contain 1 to 24000 characters');
         const objective = args.objective;
+        if (args.parallelReview !== undefined && typeof args.parallelReview !== 'boolean') throw new Error('parallelReview must be a boolean');
         if (args.exports !== undefined && (!Array.isArray(args.exports) || args.exports.length > 16
           || args.exports.some(file => typeof file !== 'string' || !file || file.length > 4096
             || path.isAbsolute(file) || /[:\0]/.test(file) || file.split(/[\\/]/).some(part => !part || part === '.' || part === '..' || part === '.git')))) {
@@ -1686,7 +1698,8 @@ ${prompt}`));
           await deadline(() => this.store.initialize(), DELEGATION_LIMITS.storageTimeoutMs, 'Task record initialization timed out');
           if (closed) throw new Error('Delegation turn has ended');
           const idle = !activeTasks.size && ![...tasks.values()].some(task => !task.settled);
-          const first = activeTasks.size < maxChildren && this.running < DELEGATION_LIMITS.concurrent
+          const parallelReview = !source && args.parallelReview === true;
+          const first = canStart(parallelReview)
             && ![...tasks.values()].some(task => task.record.state === 'queued' && !task.ownsSlot && !task.finishUnstarted);
           if ((idle && this.running >= DELEGATION_LIMITS.concurrent)
             || workspaceOwner.quarantined
@@ -1701,7 +1714,7 @@ ${prompt}`));
           const interrupted = new Promise<ExecuteResult>(resolve => { interrupt = () => resolve({ success: false }); });
           const task: Task = { record: { id: randomUUID(), threadId: parent.thread.id,
             parentMessageId: parent.messageId, backend, objective: objective.slice(0, 1000),
-            state: 'queued', acceptedAt: Date.now() }, configuration, objective, exports: requiredExports,
+            state: 'queued', acceptedAt: Date.now() }, configuration, objective, parallelReview, exports: requiredExports,
             resultDelivered: false, settled: false, ownsSlot: first,
             textProgressEnabled: parent.onTextProgress !== undefined,
             activeToolIds: new Set(), done: new Promise<void>(resolve => { resolveDone = resolve; }),
@@ -1728,7 +1741,7 @@ ${prompt}`));
             void this.ownership.withProcesses(() => run(task)).catch(() => undefined);
           } else {
             armQueueTimer(task);
-            notify(() => parent.onNotice(`\n\n⏳ ${backend} delegated task ${task.record.id.slice(0, 8)} queued. It will start after earlier tasks finish; queue wait is limited to ${formatDuration(this.timeouts.queueTimeoutMs)}.\n\n`));
+            notify(() => parent.onNotice(`\n\n⏳ ${backend} delegated task ${task.record.id.slice(0, 8)} queued. Waiting for a worker slot and workspace access. Queue wait is limited to ${formatDuration(this.timeouts.queueTimeoutMs)}.\n\n`));
             pump();
           }
           return task;

@@ -1,5 +1,6 @@
 import { captureSettingsSelection, hasNoSettingsSelection } from '../settings/SettingsBootstrap';
 import { AgyHostScheduleUnavailable, AgyManualResumeScheduleSkip } from '../scheduling/types';
+import { AGY_LOGIN_FILES } from './agy/AgyHomeAuth';
 import { AgyAcpRuntime } from './agy/AgyAcpRuntime';
 import { agyHostScheduleHistory, agyOwnershipReview, agySavedSelectionDeletion, archiveAgyRecoveryRecords, detachAgySelection, loadAgySessionPointer } from './agy/AgySessionSelection';
 import { createHash, randomUUID } from 'crypto';
@@ -7,7 +8,7 @@ import { isDeepStrictEqual } from 'util';
 import type { AgyCommandCheckpoint } from './agy/AgyCommandTasks';
 import { readAgyScheduleTranscript } from '../scheduling/agy/AgyHookRelay';
 import { verifyAgyContextHistory, isAgyVerifiedHistory, type AgyVerifiedHistory } from './agy/AgyRecoveredHistory';
-import { kernelGate, syncDirectory } from '../delegation/OwnershipRuntime';
+import { kernelGate, syncDirectory, type KernelGate } from '../delegation/OwnershipRuntime';
 import { execFile, execFileSync } from 'child_process';
 import * as fs from 'fs';
 import * as os from 'os';
@@ -57,7 +58,6 @@ const AGY_HOME_SHARED_FILES = [
 ];
 const AGY_HOME_SHARED_DIRS = ['skills', 'config'];
 /** Shared login, settings, and programs inside .gemini/antigravity-cli. */
-const AGY_FILE_TOKEN = 'antigravity-oauth-token';
 const AGY_CLI_SHARED_FILES = ['settings.json', 'installation_id'];
 const AGY_CLI_SHARED_DIRS = ['bin', 'builtin', 'cache', 'updater'];
 
@@ -227,6 +227,9 @@ export class AgyExecutor implements IExecutor {
     // Admission is synchronous, including the final check under the hook lease. Only
     // legacy hashes need this bounded catalog lookup. Cache the matching input, never admission.
     try {
+      if (this.agyHome && fs.existsSync(path.join(this.agyHome, '.gemini', 'antigravity-cli'))) {
+        this.linkLoginFiles(this.agyHome);
+      }
       const stdout = execFileSync(this.agyCommand, ['models'], {
         cwd: this.currentWorkingDirectory, env: { ...process.env, ...this.tokenStorageEnv, HOME: this.agyHome, USERPROFILE: this.agyHome },
         timeout: 3000, killSignal: 'SIGKILL', maxBuffer: 1024 * 1024, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'],
@@ -837,7 +840,7 @@ export class AgyExecutor implements IExecutor {
     if (this.agyHome) {
       this.ensureThreadHome();
       env.HOME = this.agyHome;
-      if (this.delegationWorker && process.platform === 'win32') env.USERPROFILE = this.agyHome;
+      if (process.platform === 'win32') env.USERPROFILE = this.agyHome;
     }
     return env;
   }
@@ -866,7 +869,7 @@ export class AgyExecutor implements IExecutor {
     const realCli = path.join(realGemini, 'antigravity-cli');
     const threadCli = path.join(threadGemini, 'antigravity-cli');
     fs.mkdirSync(threadCli, { recursive: true });
-    this.linkFileToken(this.agyHome!);
+    this.linkLoginFiles(this.agyHome!);
     for (const name of AGY_CLI_SHARED_FILES) this.linkShared(realCli, threadCli, name, 'file');
     for (const name of AGY_CLI_SHARED_DIRS) {
       if (this.delegationWorker && name === 'cache') {
@@ -876,53 +879,71 @@ export class AgyExecutor implements IExecutor {
     }
   }
 
-  /** Catalog previews repair only the selected thread's native file-login link. */
-  private linkFileToken(home: string): void {
+  /** Catalog previews repair only the selected thread's native login links. */
+  private linkLoginFiles(home: string): void {
     const masterCli = path.join(os.homedir(), '.gemini', 'antigravity-cli');
-    if (!fs.statSync(path.join(masterCli, AGY_FILE_TOKEN), { throwIfNoEntry: false })?.isFile()) return;
     const threadCli = path.join(home, '.gemini', 'antigravity-cli');
     const homes = path.join(fs.realpathSync.native(os.homedir()), '.remote-cli', 'agy-homes');
     const expected = path.join(homes, path.basename(home), '.gemini', 'antigravity-cli');
-    if (path.relative(expected, fs.realpathSync.native(threadCli)) !== '') {
+    if (path.relative(expected, fs.realpathSync.native(threadCli)) !== '' || !fs.statSync(threadCli).isDirectory()) {
       throw new Error('Cannot share AGY authentication through a redirected thread HOME.');
     }
-    const link = path.join(threadCli, AGY_FILE_TOKEN);
-    if (fs.lstatSync(link, { throwIfNoEntry: false })?.isSymbolicLink()
-      && !fs.statSync(link, { throwIfNoEntry: false })) {
-      this.repairRelocatedFileToken(link, path.join(masterCli, AGY_FILE_TOKEN), home, expected);
+    // A marker changes which credential AGY opens. Never complete a local
+    // login with files from a different account or shadow a local legacy login.
+    for (const name of AGY_LOGIN_FILES) {
+      const link = path.join(threadCli, name);
+      const entry = fs.lstatSync(link, { throwIfNoEntry: false });
+      if (!entry) continue;
+      if (entry.isSymbolicLink()) {
+        const target = path.resolve(threadCli, fs.readlinkSync(link));
+        if (path.relative(path.join(masterCli, name), target) === '' || !fs.statSync(link, { throwIfNoEntry: false })) continue;
+      }
+      console.warn(`[AgyExecutor] Thread-local ${name} replaced its shared link; preserving the thread login without adding shared credentials.`);
+      return;
     }
-    this.linkShared(masterCli, threadCli, AGY_FILE_TOKEN, 'file');
+    // Only a dangling link requires a lock. Hold it across the remaining
+    // entries so a second repair cannot interleave the token and its marker.
+    let gate: KernelGate | undefined;
+    try {
+      for (const name of AGY_LOGIN_FILES) {
+        const master = path.join(masterCli, name);
+        if (!fs.statSync(master, { throwIfNoEntry: false })?.isFile()) continue;
+        const link = path.join(threadCli, name);
+        if (fs.lstatSync(link, { throwIfNoEntry: false })?.isSymbolicLink()
+          && !fs.statSync(link, { throwIfNoEntry: false })) {
+          gate ??= kernelGate(path.join(home, '.remote-cli-agy-file-login.gate'));
+          if (!gate) throw new Error('AGY file login is being restored. Retry the model query.');
+          this.repairRelocatedFileToken(link, master, expected, gate);
+        }
+        this.linkShared(masterCli, threadCli, name, 'file');
+      }
+    } finally { gate?.close(); }
   }
 
-  private repairRelocatedFileToken(link: string, master: string, home: string, expectedDirectory: string): void {
-    // Serialize repairs by catalog helpers and ACP startup, including other processes.
-    const gate = kernelGate(path.join(home, '.remote-cli-agy-file-login.gate'));
-    if (!gate) throw new Error('AGY file login is being restored. Retry the model query.');
+  private repairRelocatedFileToken(link: string, master: string, expectedDirectory: string, gate: KernelGate): void {
+    const entry = fs.lstatSync(link, { bigint: true, throwIfNoEntry: false });
+    if (!entry?.isSymbolicLink() || fs.statSync(link, { throwIfNoEntry: false })) return;
+    const target = fs.readlinkSync(link);
+    const store = path.join('.gemini', 'antigravity-cli', path.basename(link));
+    const oldHome = path.dirname(path.dirname(path.dirname(target)));
+    if (!path.isAbsolute(target) || target !== path.join(oldHome, store)
+      || path.relative(path.join(fs.realpathSync.native(os.homedir()), store), fs.realpathSync.native(master)) !== '') {
+      throw new Error('The broken AGY login link does not identify the original file store.');
+    }
+    const replacement = path.join(path.dirname(link), '.remote-cli-login-' + randomUUID());
+    fs.symlinkSync(master, replacement, 'file');
     try {
-      const entry = fs.lstatSync(link, { bigint: true, throwIfNoEntry: false });
-      if (!entry?.isSymbolicLink() || fs.statSync(link, { throwIfNoEntry: false })) return;
-      const target = fs.readlinkSync(link);
-      const store = path.join('.gemini', 'antigravity-cli', AGY_FILE_TOKEN);
-      const oldHome = path.dirname(path.dirname(path.dirname(target)));
-      if (!path.isAbsolute(target) || target !== path.join(oldHome, store)
-        || path.relative(path.join(fs.realpathSync.native(os.homedir()), store), fs.realpathSync.native(master)) !== '') {
-        throw new Error('The broken AGY login link does not identify the original file store.');
+      gate.verify();
+      if (path.relative(expectedDirectory, fs.realpathSync.native(path.dirname(link))) !== '') {
+        throw new Error('Cannot share AGY authentication through a redirected thread HOME.');
       }
-      const replacement = path.join(path.dirname(link), '.remote-cli-login-' + randomUUID());
-      fs.symlinkSync(master, replacement, 'file');
-      try {
-        gate.verify();
-        if (path.relative(expectedDirectory, fs.realpathSync.native(path.dirname(link))) !== '') {
-          throw new Error('Cannot share AGY authentication through a redirected thread HOME.');
-        }
-        const current = fs.lstatSync(link, { bigint: true, throwIfNoEntry: false });
-        if (!current?.isSymbolicLink() || current.ino !== entry.ino || current.dev !== entry.dev
-          || fs.readlinkSync(link) !== target || fs.statSync(link, { throwIfNoEntry: false })) return;
-        fs.renameSync(replacement, link);
-      } finally {
-        if (fs.lstatSync(replacement, { throwIfNoEntry: false })?.isSymbolicLink()) fs.unlinkSync(replacement);
-      }
-    } finally { gate.close(); }
+      const current = fs.lstatSync(link, { bigint: true, throwIfNoEntry: false });
+      if (!current?.isSymbolicLink() || current.ino !== entry.ino || current.dev !== entry.dev
+        || fs.readlinkSync(link) !== target || fs.statSync(link, { throwIfNoEntry: false })) return;
+      fs.renameSync(replacement, link);
+    } finally {
+      if (fs.lstatSync(replacement, { throwIfNoEntry: false })?.isSymbolicLink()) fs.unlinkSync(replacement);
+    }
   }
 
   /**
@@ -942,7 +963,7 @@ export class AgyExecutor implements IExecutor {
         return; // lstat failed — leave the entry untouched
       }
       if (isLink) return;
-      if (name === 'oauth_creds.json' || name === 'google_accounts.json' || name === AGY_FILE_TOKEN) {
+      if (name === 'oauth_creds.json' || name === 'google_accounts.json' || AGY_LOGIN_FILES.includes(name)) {
         console.warn(`[AgyExecutor] Thread-local ${name} replaced its shared link; leaving both copies untouched.`);
       }
       return;
@@ -1442,7 +1463,7 @@ export class AgyExecutor implements IExecutor {
     const env: NodeJS.ProcessEnv = { ...process.env, ...this.tokenStorageEnv };
     try {
       if (home && fs.existsSync(path.join(home, '.gemini', 'antigravity-cli'))) {
-        this.linkFileToken(home);
+        this.linkLoginFiles(home);
         env.HOME = home;
         env.USERPROFILE = home;
       }

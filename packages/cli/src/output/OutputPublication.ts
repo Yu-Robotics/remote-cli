@@ -5,6 +5,7 @@ import { OutputReference, validReference } from './Protocol';
 interface WorkerOrigin {
   owner: string; messageId: string; threadId: string; taskId: string; generation: number;
   cwd: string; file: string; version: string;
+  parallelReview?: true;
 }
 export interface Publication { version: 1; visible: boolean; worker?: WorkerOrigin }
 export interface SnapshotRecord {
@@ -32,6 +33,7 @@ export function validSnapshotRecord(value: any): value is SnapshotRecord {
     && bounded(worker.messageId, 200) && bounded(worker.taskId, 200) && bounded(worker.threadId, 200)
     && Number.isSafeInteger(worker.generation) && worker.generation >= 0
     && absolute(worker.cwd) && absolute(worker.file) && bounded(worker.version, 256)
+    && (worker.parallelReview === undefined || worker.parallelReview === true)
     && worker.taskId === value.reference.taskId && worker.threadId === value.reference.threadId
     && worker.generation === value.reference.generation
     && (publication.visible || worker.messageId === value.reference.messageId);
@@ -43,13 +45,17 @@ export function publicationFor(context: SnapshotContext, cwd: string, file: stri
   if ((context.owner !== undefined && (typeof context.owner !== 'string' || context.owner.length > 200))
     || !absolute(cwd) || !absolute(file)) throw new Error('Invalid worker output origin.');
   return { version: 1, visible: false, worker: { owner: context.owner ?? '', messageId: context.messageId,
-    threadId: context.threadId, taskId: context.taskId, generation: context.generation, cwd, file, version } };
+    threadId: context.threadId, taskId: context.taskId, generation: context.generation, cwd, file, version,
+    ...(context.parallelReview && { parallelReview: true }) } };
 }
 
 export function duplicateWorker(record: SnapshotRecord, publication: Publication): boolean {
   const old = record.publication?.worker, next = publication.worker;
+  // Reviews can cite one unchanged file from the same directory. The snapshot
+  // store also checks size and SHA-256 before reusing the first private receipt.
   return !!old && !!next && old.owner === next.owner && old.messageId === next.messageId && old.threadId === next.threadId
-    && old.generation === next.generation && old.taskId === next.taskId && old.file === next.file && old.version === next.version;
+    && old.generation === next.generation && old.file === next.file && old.version === next.version
+    && (old.taskId === next.taskId || (!!old.owner && old.parallelReview === true && next.parallelReview === true && old.cwd === next.cwd));
 }
 
 /** Paths select only receipts in an authorized task scope; they never authorize a new read. */

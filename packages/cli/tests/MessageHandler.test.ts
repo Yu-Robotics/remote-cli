@@ -351,6 +351,9 @@ describe('MessageHandler', () => {
     await parent.onOutputFiles({ finish: () => ({ paths: [], omitted: false }) }, ctx.workingDirectory, 'worker-task', '[report](report.csv)');
     expect(capture).toHaveBeenLastCalledWith(expect.any(Object), expect.objectContaining({ source: 'worker',
       owner: 'synthetic-owner', messageId: 'private-worker-parent', taskId: 'worker-task', generation: 2 }), '[report](report.csv)');
+    await parent.onOutputFiles({ finish: () => ({ paths: [], omitted: false }) }, ctx.workingDirectory, 'review', '[source](file.ts)', true);
+    expect(capture).toHaveBeenLastCalledWith(expect.any(Object), expect.objectContaining({ source: 'worker', parallelReview: true,
+      taskId: 'review', generation: 2 }), '[source](file.ts)');
   });
 
   it.each(['closed scope', 'handler shutdown'])('does not start a coordinator after %s during backend preparation', async change => {

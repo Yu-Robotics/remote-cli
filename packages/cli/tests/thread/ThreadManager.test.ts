@@ -259,6 +259,37 @@ describe('ThreadManager', () => {
     }
     const start = () => ThreadManager.initialize(tmpDir, { retryDeferredDeletion: true });
 
+    it.skipIf(process.platform !== 'linux').each(['canonical', 'redirected', 'signed out', 'removed after deletion', 'redirected store'])(
+      'checks %s unified login links before collecting a detached AGY HOME', async kind => {
+        const { thread, home, conversations } = await detachedFixture();
+        const shared = path.join(tmpDir, '.gemini', 'antigravity-cli');
+        await fs.mkdir(shared, { recursive: true });
+        const names = ['antigravity-oauth-token-unified', 'antigravity-oauth-token-unified-session'];
+        for (const name of names) {
+          const file = path.join(shared, name);
+          await fs.writeFile(file, 'synthetic ' + name);
+          const source = kind === 'redirected' && name === names[1] ? path.join(shared, names[0]) : file;
+          await fs.symlink(source, path.join(path.dirname(conversations), name), 'file');
+        }
+
+        const marker = path.join(shared, names[1]);
+        if (kind === 'signed out') await fs.unlink(marker);
+        if (kind === 'redirected store') {
+          await fs.unlink(marker);
+          await fs.rename(shared, shared + '-moved');
+          await fs.symlink(shared + '-moved', shared, 'dir');
+        }
+        await manager.deleteThread(thread.id);
+        if (kind === 'removed after deletion') await fs.unlink(marker);
+        reboot();
+        manager = await start();
+        if (kind.startsWith('redirected')) expect((await fs.stat(home)).isDirectory()).toBe(true);
+        else await expect(fs.stat(home)).rejects.toMatchObject({ code: 'ENOENT' });
+        expect(await fs.readFile(path.join(shared, names[0]), 'utf8')).toBe('synthetic ' + names[0]);
+        if (kind === 'canonical' || kind === 'redirected') expect(await fs.readFile(marker, 'utf8')).toBe('synthetic ' + names[1]);
+        else await expect(fs.lstat(marker)).rejects.toMatchObject({ code: 'ENOENT' });
+      });
+
     it('releases name and quota durably and retries only after a later boot of the original host', async () => {
       const { thread, home, root, archive } = await detachedFixture();
       for (let i = 2; i < MAX_THREADS; i++) await manager.createThread('filler-' + i, tmpDir);

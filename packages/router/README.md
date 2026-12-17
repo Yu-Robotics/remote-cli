@@ -6,6 +6,16 @@ From Router 1.6.205, public `/health` responses expose health and connection cou
 
 Rate-limited binding requests return HTTP 429 with `Retry-After`. Admission uses the direct socket peer and ignores `X-Forwarded-For`; devices behind a shared proxy or NAT share a peer budget. Unregistered connections have a fixed 30-second registration deadline that heartbeats cannot extend, a 16 KiB message limit, and limits of 64 pending connections per peer and 512 globally. Registered WebSocket messages have a 16 MiB limit, including cumulative fragmented messages. Existing monitoring should use the health status and connection count instead of the removed device list.
 
+From CLI 1.6.347, AGY threads and workers link the available login files
+in `~/.gemini/antigravity-cli/` before startup and when listing models in
+an existing profile. This includes `antigravity-oauth-token`,
+`antigravity-oauth-token-unified` and the `antigravity-oauth-token-unified-session`
+marker. AGY uses the marker to select unified login even when the credential
+is in the system keyring. If a thread has a local credential or a live link
+to another profile, the CLI leaves its login intact and adds no new login
+links. Check the selected account before reconciling divergent profiles.
+The default storage preference is unchanged.
+
 From CLI 1.6.210, managed workers receive fixed delegation instructions once per confirmed native conversation. Follow-up tasks keep their own objective, current workspace and checkpoint, external-link warnings, and required outputs. Fresh or unconfirmed contexts receive the full instructions again. Worker conversation reuse is preserved; this does not archive or delete sessions.
 
 From CLI 1.6.204, Claude Code model aliases show the alias name followed by the native resolved model ID, preserving provider prefixes. If the resolved ID is unavailable, the native display name is used. Direct model and Default labels, selection values, and other backends remain unchanged.
@@ -370,8 +380,20 @@ continuation in the same session, without replaying the original request or
 attachments. The Router displays the existing task progress and reply events;
 no new protocol capability is required for this completion barrier.
 
-From CLI 1.6.129, one request may accept multiple independent delegated tasks
-before collecting results, executing them in FIFO order with one active worker.
+From CLI 1.6.347, a coordinator can set `parallelReview: true` on each
+independent research or review task that makes no changes. In a non-Git
+directory, consecutive reviews can run together, up to 12 per request within
+the CLI-wide limit of 20 active slots. They use separate conversations in
+the same directory. All other tasks run alone, in order. A queued build,
+for example, waits for earlier reviews and holds back later ones.
+The coordinator includes the no-write instruction in each objective.
+Workers inherit OS permissions, so this instruction provides no filesystem
+protection. Keep builds, tests, submissions and edits exclusive. No user
+setting or Git initialization is required. When reviewers cite an unchanged
+file in the same request, matching private snapshots can be reused. The
+coordinator still needs to select attachments explicitly.
+
+Git workers can run concurrently in isolated worktrees under the same limits.
 Queued tasks are independently cancellable and have no started progress card.
 Their bounded status notices use the existing text channel, not a new wire phase;
 old Routers remain compatible and old CLIs keep their existing behavior. The
@@ -380,7 +402,7 @@ Other overlapping requests are rejected rather than globally queued. This does
 not add peer communication or modify native backends or Router execution.
 Sibling results are not explicitly forwarded; a reused same-backend lane retains
 its own earlier task context. Uncertain native startup or exit retains the occupied
-global slot until the local CLI restarts.
+global slot until safe exit is confirmed.
 
 From CLI 1.6.139, Git delegation has no fixed repository size or file-count
 limits during snapshots, artifact collection, or checkout verification. Git

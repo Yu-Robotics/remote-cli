@@ -719,8 +719,12 @@ but unavailable compatibility value. Discovery and launch use the same policy.
 keeps bounded diagnostic task records and marks queued/running work interrupted
 after restart without replaying it. From CLI 1.6.130, one request may accept
 multiple independent tasks. Git-backed tasks run in reusable per-lane worktrees
-with up to 20 occupied execution slots per CLI from 1.6.260 (up to 12 per Git request); non-Git shared directories
-remain code-enforced FIFO serial execution. The manager keeps the source lease
+with up to 20 occupied execution slots per CLI from 1.6.260 (up to 12 per request).
+From CLI 1.6.347, consecutive non-Git tasks explicitly declared as
+`parallelReview: true` can run together for independent, non-writing analysis.
+This declaration leaves inherited permissions unchanged. Each review receives
+the no-write instruction and uses a separate pool of worker conversations.
+All other non-Git tasks remain exclusive FIFO barriers. The manager keeps the source lease
 until the queue drains and confirms exit before releasing slots. Queued tasks have no execution
 timestamp or progress card and can be cancelled without constructing an executor.
 Their status is local tool JSON and existing notice text, never a new Router phase.

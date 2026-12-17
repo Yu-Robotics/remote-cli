@@ -60,7 +60,9 @@ const scope = manager.begin({
   try {
     const listed = await scope.invoke('remote_cli_list_backends', {}, 'list');
     assert.equal(listed.maxTasksPerRequest, DELEGATION_LIMITS.launches);
-    assert.equal(listed.scheduling, 'serial');
+    assert.equal(listed.scheduling, 'shared-directory');
+    assert.equal(listed.maxConcurrentChildren, DELEGATION_LIMITS.launches);
+    assert.match(listed.parallelReview, /non-writing/);
     assert.ok(listed.backends.some(item => item.backend === 'codex' && item.worker));
     await assert.rejects(scope.invoke('remote_cli_delegate', {
       backend: 'codex', objective: 'Synthetic export validation', exports: ['../outside'],

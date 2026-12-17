@@ -59,6 +59,8 @@ export interface DelegatedWorkerLane {
   /** Offline discard retires scheduling without claiming native context was cleared. */
   workspaceDiscarded?: boolean;
   pooled?: boolean;
+  /** Keep concurrent reviews separate from prior write-capable assignments. */
+  parallelReview?: true;
   /** Fixed worker instructions confirmed by a successful turn in this native context. */
   initializedPrompt?: { sessionId: string; workspaceKind: 'git' | 'shared' };
 }
@@ -180,6 +182,7 @@ function validateLane(value: unknown): value is DelegatedWorkerLane {
       && lane.initializedPrompt.sessionId.length <= 1024
       && ['git', 'shared'].includes(lane.initializedPrompt.workspaceKind)))
     && (lane.pooled === undefined || typeof lane.pooled === 'boolean')
+    && (lane.parallelReview === undefined || (lane.parallelReview === true && lane.pooled === true))
     && (lane.cleanupError === undefined || typeof lane.cleanupError === 'string');
 }
 
@@ -251,8 +254,9 @@ export class DelegatedWorkerSessionStore {
   }
 
   async acquire(identity: DelegatedWorkerLaneIdentity,
-    options: { pooled?: boolean; excluded?: ReadonlySet<string> } = {}): Promise<DelegatedWorkerLaneAcquireResult> {
+    options: { pooled?: boolean; parallelReview?: boolean; excluded?: ReadonlySet<string> } = {}): Promise<DelegatedWorkerLaneAcquireResult> {
     this.assertIdentity(identity);
+    const pooled = options.pooled === true || options.parallelReview === true;
     await this.initialize();
     return this.mutate(async () => {
       this.assertContextReady(identity.threadId, identity.workspaceGeneration);
@@ -265,12 +269,13 @@ export class DelegatedWorkerSessionStore {
       }
       const ready = (this.quarantinedRecords.size ? [] : [...this.lanes.values()])
         .filter(lane => lane.state === 'ready' && !lane.nativeDeleteRequested && !lane.contextRetired && !lane.workspaceDiscarded && !discarded.has(lane.id)
-          && sameIdentity(lane, identity) && !options.excluded?.has(lane.id))
+          && sameIdentity(lane, identity) && (lane.parallelReview === true) === (options.parallelReview === true)
+          && !options.excluded?.has(lane.id))
         .sort((a, b) => b.updatedAt - a.updatedAt);
 
-      // Shared-directory lanes keep the legacy single-ready invariant. Isolated
-      // worktree pools legitimately contain multiple ready conversations.
-      if (ready.length > 1 && !options.pooled) {
+      // Exclusive shared-directory tasks keep the legacy single-ready invariant.
+      // Worktrees and independent reviews each have a pool of conversations.
+      if (ready.length > 1 && !pooled) {
         for (const duplicate of ready) await this.writeAndRemember({ ...duplicate,
           state: 'dirty', cleanupPending: false, updatedAt: Date.now(),
           cleanupError: 'Multiple delegated worker lanes matched one identity.' });
@@ -284,7 +289,7 @@ export class DelegatedWorkerSessionStore {
           nativeHistoryExitUnconfirmed: ready[0].nativeHistoryExitUnconfirmed ||
             (!!ready[0].nativeSession || !!ready[0].nativeSessionHistory?.length)
               && ready[0].nativeGroupExitGeneration !== (ready[0].contextGeneration ?? 0),
-          contextGeneration: (ready[0].contextGeneration ?? 0) + 1, pooled: options.pooled === true };
+          contextGeneration: (ready[0].contextGeneration ?? 0) + 1, pooled };
         await this.writeAndRemember(lane);
         // The preparing record clears shutdown confirmation and advances the
         // group marker. Keep the original pair only for this exact acquisition.
@@ -303,7 +308,7 @@ export class DelegatedWorkerSessionStore {
         executorThreadId: workerLaneExecutorId(id),
         threadId: identity.threadId, backend: identity.backend,
         workingDirectory: identity.workingDirectory, workspaceGeneration: identity.workspaceGeneration,
-        pooled: options.pooled === true,
+        pooled, ...(options.parallelReview && { parallelReview: true }),
         state: 'preparing',
         createdAt: now,
         updatedAt: now,
@@ -779,7 +784,7 @@ export class DelegatedWorkerSessionStore {
     // the old pointer must not revive it or authorize deleting its replacement.
     // Legacy lanes have no mode; preserve them conservatively when ambiguous.
     const superseded = lane.pooled !== true && [...this.lanes.values()].some(other =>
-      other.id !== lane.id && sameIdentity(other, lane) && other.state !== 'dirty');
+      other.id !== lane.id && !other.parallelReview && sameIdentity(other, lane) && other.state !== 'dirty');
     const retired = superseded || recoveryHeld;
     await this.writeAndRemember({ ...pending, state: retired ? 'dirty' : 'ready', contextGeneration: current + 1,
       shutdownConfirmedGeneration: recoveryHeld ? current + 1 : undefined,

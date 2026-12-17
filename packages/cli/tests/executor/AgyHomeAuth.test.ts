@@ -2,14 +2,17 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
-import { execFile } from 'child_process';
+import { execFile, execFileSync } from 'child_process';
+import { createHash } from 'crypto';
 import { AgyExecutor } from '../../src/executor/AgyExecutor';
 import { kernelGate } from '../../src/delegation/OwnershipRuntime';
 import type { DirectoryGuard } from '../../src/security/DirectoryGuard';
 
 const fixture = vi.hoisted(() => ({ home: '' }));
+const unifiedToken = 'antigravity-oauth-token-unified';
+const unifiedMarker = 'antigravity-oauth-token-unified-session';
 vi.mock('child_process', async importOriginal => ({
-  ...await importOriginal<typeof import('child_process')>(), execFile: vi.fn(),
+  ...await importOriginal<typeof import('child_process')>(), execFile: vi.fn(), execFileSync: vi.fn(),
 }));
 vi.mock('os', async importOriginal => {
   const actual = await importOriginal<typeof import('os')>();
@@ -199,5 +202,194 @@ describe('AGY per-thread native authentication', () => {
     expect(fs.readFileSync(token, 'utf8')).toBe('synthetic local credential');
     expect(fs.readFileSync(masterToken, 'utf8')).toBe('synthetic shared credential');
     expect(warning).toHaveBeenCalledWith(expect.stringContaining('antigravity-oauth-token replaced its shared link'));
+  });
+
+  for (const worker of [false, true]) it(`links both unified entries in a fresh HOME without legacy credentials (worker=${worker})`, context => {
+    if (!requireFileSymlinks(() => context.skip())) return;
+    executor = new AgyExecutor({} as DirectoryGuard, {
+      threadId: worker ? 'synthetic-worker' : 'synthetic-thread', delegationWorker: worker, forceFileTokenStorage: true,
+    });
+    const masterUnified = path.join(masterCli, unifiedToken);
+    const masterSession = path.join(masterCli, unifiedMarker);
+    fs.writeFileSync(masterUnified, 'synthetic unified credential');
+    fs.writeFileSync(masterSession, 'synthetic unified session');
+    const cli = path.join((executor as unknown as { buildEnv(): NodeJS.ProcessEnv }).buildEnv().HOME!, '.gemini', 'antigravity-cli');
+
+    for (const [name, master] of [[unifiedToken, masterUnified], [unifiedMarker, masterSession]]) {
+      const linked = path.join(cli, name);
+      expect(fs.lstatSync(linked).isSymbolicLink()).toBe(true);
+      expect(fs.realpathSync(linked)).toBe(master);
+    }
+    expect(fs.existsSync(path.join(cli, 'antigravity-oauth-token'))).toBe(false);
+  });
+
+  it('links legacy and unified entries to their respective master files when they coexist', context => {
+    if (!requireFileSymlinks(() => context.skip())) return;
+    fs.writeFileSync(masterToken, 'synthetic legacy credential');
+    for (const name of [unifiedToken, unifiedMarker]) fs.writeFileSync(path.join(masterCli, name), `synthetic ${name}`);
+    const cli = threadCli();
+
+    for (const name of ['antigravity-oauth-token', unifiedToken, unifiedMarker]) {
+      expect(fs.lstatSync(path.join(cli, name)).isSymbolicLink()).toBe(true);
+      expect(fs.realpathSync(path.join(cli, name))).toBe(path.join(masterCli, name));
+      expect(fs.readFileSync(path.join(cli, name), 'utf8')).toBe(name === 'antigravity-oauth-token' ? 'synthetic legacy credential' : `synthetic ${name}`);
+    }
+  });
+
+  it('adopts unified entries on an existing HOME during a later catalog query', async context => {
+    if (!requireFileSymlinks(() => context.skip())) return;
+    fs.writeFileSync(masterToken, 'synthetic legacy credential');
+    const cli = threadCli();
+    expect(fs.realpathSync(path.join(cli, 'antigravity-oauth-token'))).toBe(masterToken);
+    const masterUnified = path.join(masterCli, unifiedToken);
+    const masterSession = path.join(masterCli, unifiedMarker);
+    fs.writeFileSync(masterUnified, 'synthetic later unified credential');
+    fs.writeFileSync(masterSession, 'synthetic later unified session');
+    vi.mocked(execFile).mockImplementation(((_command: string, args: string[], _options: any, callback: any) => {
+      expect(args).toEqual(['models']);
+      expect(fs.realpathSync(path.join(cli, unifiedToken))).toBe(masterUnified);
+      expect(fs.realpathSync(path.join(cli, unifiedMarker))).toBe(masterSession);
+      expect(fs.realpathSync(path.join(cli, 'antigravity-oauth-token'))).toBe(masterToken);
+      callback(null, 'synthetic-model\tSynthetic Model\n');
+    }) as any);
+
+    expect((await executor.listModels())[0].id).toBe('synthetic-model');
+  });
+
+  it('preserves regular thread-local unified replacements and every master copy', context => {
+    if (!requireFileSymlinks(() => context.skip())) return;
+    fs.writeFileSync(masterToken, 'synthetic legacy credential');
+    for (const name of [unifiedToken, unifiedMarker]) fs.writeFileSync(path.join(masterCli, name), `master ${name}`);
+    const cli = threadCli();
+    for (const name of [unifiedToken, unifiedMarker]) {
+      const linked = path.join(cli, name);
+      fs.unlinkSync(linked);
+      fs.writeFileSync(linked, `local ${name}`);
+    }
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+
+    threadCli();
+
+    for (const name of [unifiedToken, unifiedMarker]) {
+      expect(fs.lstatSync(path.join(cli, name)).isSymbolicLink()).toBe(false);
+      expect(fs.readFileSync(path.join(cli, name), 'utf8')).toBe(`local ${name}`);
+      expect(fs.readFileSync(path.join(masterCli, name), 'utf8')).toBe(`master ${name}`);
+    }
+    expect(fs.realpathSync(path.join(cli, 'antigravity-oauth-token'))).toBe(masterToken);
+  });
+
+  for (const local of ['antigravity-oauth-token', unifiedToken, unifiedMarker]) {
+    it(`does not mix a local ${local} login with another profile`, context => {
+      if (!requireFileSymlinks(() => context.skip())) return;
+      const cli = threadCli();
+      fs.writeFileSync(path.join(cli, local), 'synthetic private value');
+      for (const name of [unifiedToken, unifiedMarker]) fs.writeFileSync(path.join(masterCli, name), 'synthetic shared value');
+      const warning = vi.spyOn(console, 'warn').mockImplementation(() => {});
+
+      threadCli();
+
+      expect(fs.readdirSync(cli)).toEqual([local]);
+      expect(fs.readFileSync(path.join(cli, local), 'utf8')).toBe('synthetic private value');
+      expect(warning).toHaveBeenCalledWith(expect.stringContaining(local));
+      expect(JSON.stringify(warning.mock.calls)).not.toContain('synthetic private value');
+    });
+  }
+
+  it('does not mix a live link to another HOME with the current session marker', async context => {
+    if (!requireFileSymlinks(() => context.skip())) return;
+    const cli = threadCli();
+    const other = path.join(root, 'other', '.gemini', 'antigravity-cli', unifiedToken);
+    fs.mkdirSync(path.dirname(other), { recursive: true });
+    fs.writeFileSync(other, 'synthetic other credential');
+    fs.symlinkSync(other, path.join(cli, unifiedToken), 'file');
+    fs.writeFileSync(path.join(masterCli, unifiedMarker), '');
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    threadCli();
+    expect(fs.realpathSync(path.join(cli, unifiedToken))).toBe(other);
+    expect(fs.existsSync(path.join(cli, unifiedMarker))).toBe(false);
+  });
+
+  it('links the unified session marker even without any file-backed token', context => {
+    if (!requireFileSymlinks(() => context.skip())) return;
+    const marker = path.join(masterCli, unifiedMarker);
+    fs.writeFileSync(marker, '');
+    const cli = threadCli();
+
+    expect(fs.realpathSync(path.join(cli, unifiedMarker))).toBe(marker);
+    expect(fs.existsSync(path.join(cli, 'antigravity-oauth-token'))).toBe(false);
+    expect(fs.existsSync(path.join(cli, unifiedToken))).toBe(false);
+  });
+
+  it('never manufactures a marker and follows master rotation and a return to legacy login', context => {
+    if (!requireFileSymlinks(() => context.skip())) return;
+    const master = path.join(masterCli, unifiedToken);
+    const marker = path.join(masterCli, unifiedMarker);
+    fs.writeFileSync(master, 'synthetic credential');
+    const cli = threadCli();
+    expect(fs.realpathSync(path.join(cli, unifiedToken))).toBe(master);
+    expect(fs.existsSync(path.join(cli, unifiedMarker))).toBe(false);
+    fs.writeFileSync(marker, '');
+    threadCli();
+    expect(fs.realpathSync(path.join(cli, unifiedMarker))).toBe(marker);
+    fs.writeFileSync(master + '.new', 'synthetic replacement');
+    fs.renameSync(master + '.new', master);
+    expect(fs.readFileSync(path.join(cli, unifiedToken), 'utf8')).toBe('synthetic replacement');
+    fs.unlinkSync(marker);
+    fs.writeFileSync(masterToken, 'synthetic legacy');
+    threadCli();
+    expect(fs.existsSync(path.join(cli, unifiedMarker))).toBe(false);
+    expect(fs.lstatSync(path.join(cli, unifiedMarker)).isSymbolicLink()).toBe(true);
+    expect(fs.realpathSync(path.join(cli, path.basename(masterToken)))).toBe(masterToken);
+  });
+
+  it('repairs relocated unified files by exact name and rejects a cross-file target', context => {
+    if (!requireFileSymlinks(() => context.skip())) return;
+    const cli = threadCli();
+    const previous = path.join(root, 'old', '.gemini', 'antigravity-cli');
+    for (const name of [unifiedToken, unifiedMarker]) {
+      fs.writeFileSync(path.join(masterCli, name), 'synthetic');
+      fs.symlinkSync(path.join(previous, name), path.join(cli, name), 'file');
+    }
+    threadCli();
+    for (const name of [unifiedToken, unifiedMarker]) {
+      expect(fs.realpathSync(path.join(cli, name))).toBe(path.join(masterCli, name));
+    }
+    const marker = path.join(cli, unifiedMarker);
+    fs.unlinkSync(marker);
+    fs.symlinkSync(path.join(previous, unifiedToken), marker, 'file');
+    const original = fs.readlinkSync(marker);
+    expect(() => threadCli()).toThrow('original file store');
+    expect(fs.readlinkSync(marker)).toBe(original);
+    expect(fs.readdirSync(cli).filter(name => name.startsWith('.remote-cli-login-'))).toEqual([]);
+  });
+
+  it('repairs an existing HOME before probing a legacy checkpoint catalog', context => {
+    if (!requireFileSymlinks(() => context.skip())) return;
+    const cli = threadCli();
+    const home = path.dirname(path.dirname(cli));
+    for (const name of [unifiedToken, unifiedMarker]) fs.writeFileSync(path.join(masterCli, name), 'synthetic');
+    const configuration = createHash('sha256').update(JSON.stringify([
+      'synthetic-thread', home, process.cwd(), 'agy', 'previous-model', undefined, true,
+    ])).digest('hex');
+    vi.mocked(execFileSync).mockImplementationOnce(() => {
+      for (const name of [unifiedToken, unifiedMarker]) {
+        expect(fs.realpathSync(path.join(cli, name))).toBe(path.join(masterCli, name));
+      }
+      return 'previous-model\tPrevious Model\n';
+    });
+    expect(executor['matchesLegacyConfiguration'](configuration, { id: 'id', generation: 'generation', history: 'history' })).toBe(true);
+  });
+
+  it('refuses unified-only authentication links in a redirected catalog directory', async context => {
+    if (!requireFileSymlinks(() => context.skip())) return;
+    fs.writeFileSync(path.join(masterCli, unifiedToken), 'synthetic unified credential');
+    const gemini = path.join(fixture.home, '.remote-cli', 'agy-homes', 'synthetic-thread', '.gemini');
+    fs.mkdirSync(gemini, { recursive: true });
+    const redirect = path.join(root, 'other-directory');
+    fs.mkdirSync(redirect);
+    fs.symlinkSync(redirect, path.join(gemini, 'antigravity-cli'), 'junction');
+
+    await expect(executor.listModels()).rejects.toThrow('redirected thread HOME');
+    expect(fs.readdirSync(redirect)).toEqual([]);
   });
 });

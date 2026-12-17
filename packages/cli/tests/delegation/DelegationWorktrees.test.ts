@@ -230,9 +230,11 @@ describe('Git-aware delegated scheduling and lane reuse', { timeout: 30_000 }, (
   const awaitEntry = (name: string, entered: Promise<void>, operation: Promise<unknown>) => Promise.race([
     entered, operation.then(() => { throw new Error(`Fixture operation ended before entry: ${name}`); }),
   ]);
-  const acceptTask = async (scope: Scope, id: string, backend = 'codex'): Promise<DelegatedTaskResult> => {
+  const acceptTask = async (scope: Scope, id: string, backend = 'codex', parallelReview?: boolean): Promise<DelegatedTaskResult> => {
     assertAdmission(); observeTaskStates();
-    const accepting = trackCall(scope.invoke('remote_cli_delegate', { backend, objective: `Independent task ${id}` }, id) as Promise<DelegatedTaskResult>);
+    const accepting = trackCall(scope.invoke('remote_cli_delegate', {
+      backend, objective: `Independent task ${id}`, ...(parallelReview !== undefined && { parallelReview }),
+    }, id) as Promise<DelegatedTaskResult>);
     // A queued response does not own the task's lifetime. Track its actual scope
     // completion even when an execution waiter fails or teardown starts later.
     trackCall(scope.collectPendingResults());
@@ -1139,6 +1141,23 @@ describe('Git-aware delegated scheduling and lane reuse', { timeout: 30_000 }, (
       expect(parent.onProgress).toHaveBeenCalledWith(expect.objectContaining({ taskId: task.taskId, phase: 'succeeded', executionMetadata: task.executionMetadata }));
     }
   }, phaseBudget(13));
+
+  it('keeps Git worktrees isolated and concurrent regardless of the shared-directory review hint', async () => {
+    const scope = manager.begin(parent);
+    const first = await startExecuting(scope, 'normal');
+    const accepted = await gitPhase('accept review', () => acceptTask(scope, 'review', 'codex', true));
+    const review = await gitPhase('execute review', () => waitForExecution(scope, 'review', accepted));
+    expect(workers[0].cwd).not.toBe(workers[1].cwd);
+    for (const worker of workers) {
+      const prompt = vi.mocked(worker.executor.execute).mock.calls[0][0];
+      expect(prompt).toContain('owned Git worktree');
+      expect(prompt).not.toContain('non-writing review in a shared directory');
+      worker.finish({ success: true });
+    }
+    for (const task of [first, review]) {
+      expect((await result(scope, task.taskId, 'done-' + task.taskId)).artifact).toBeDefined();
+    }
+  }, phaseBudget(10));
 
   // Twelve independently bounded Git worker lifecycles share the request quota.
   it.each(['mixed', 'same-backend'] as const)('runs twelve isolated %s tasks concurrently within the cumulative request quota', async mode => {

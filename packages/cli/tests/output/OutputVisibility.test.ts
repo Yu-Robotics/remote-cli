@@ -217,6 +217,20 @@ describe('private worker capture and explicit publication', () => {
     expect(store.references()).toEqual([]);
   });
 
+  it('keeps matching parallel review citations private until explicit selection and refuses changed bytes', async () => {
+    const context = { ...workerContext(), parallelReview: true };
+    const sibling = { ...context, taskId: 'review-sibling' };
+    const [a, b] = await Promise.all([store.snapshot(filename(), context), store.snapshot(filename(), sibling)]);
+    expect(b.id).toBe(a.id);
+    expect(store.references()).toHaveLength(0);
+    await client.capture(links(filename()), { ...parentContext(), cwd: worker });
+    expect(store.references().map(ref => ref.id)).toEqual([a.id]);
+    expect(await read(a.id)).toBe('original worker bytes');
+    await fs.writeFile(filename(), 'changed worker bytes');
+    expect((await store.snapshot(filename(), sibling)).id).not.toBe(a.id);
+    await expect(store.snapshot(filename(), { ...parentContext(), cwd: worker })).rejects.toThrow('ambiguous');
+  });
+
   it('rejects multiple versions from one worker task instead of selecting the last path contents', async () => {
     await store.snapshot(filename(), workerContext());
     await fs.writeFile(filename(), 'different worker version');

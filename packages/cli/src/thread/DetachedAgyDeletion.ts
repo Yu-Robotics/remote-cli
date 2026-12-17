@@ -3,6 +3,7 @@ import { constants, promises as fs, type BigIntStats } from 'fs';
 import path from 'path';
 import { bootIdentity } from '../delegation/OwnershipRuntime';
 import { exclusiveLocalVolume } from './AgyDeletionVolume';
+import { AGY_LOGIN_FILES } from '../executor/agy/AgyHomeAuth';
 import { agyOwnershipReview, loadAgySessionPointer } from '../executor/agy/AgySessionSelection';
 
 export const threadUuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
@@ -223,9 +224,11 @@ async function inventory(root: string, id: string, ids: string[], initial: boole
   const archive = path.join(root, 'agy-sessions', id + '.json.detached-acp');
   const databases = new Set<string>();
   const conversations = path.join(home, '.gemini', 'antigravity-cli', 'conversations');
+  const loginLinks = new Set(AGY_LOGIN_FILES.map(name => path.join('.gemini', 'antigravity-cli', name)));
   const shared = new Set([
     ...['oauth_creds.json', 'google_accounts.json', 'settings.json', 'installation_id', 'trustedFolders.json', 'GEMINI.md', 'skills', 'config'].map(n => path.join('.gemini', n)),
-    ...['antigravity-oauth-token', 'settings.json', 'installation_id', 'bin', 'builtin', 'cache', 'updater'].map(n => path.join('.gemini', 'antigravity-cli', n)),
+    ...loginLinks,
+    ...['settings.json', 'installation_id', 'bin', 'builtin', 'cache', 'updater'].map(n => path.join('.gemini', 'antigravity-cli', n)),
   ]);
   async function walk(file: string, depth: number) {
     if (result.length >= limit || depth > 64 || await fs.realpath(path.dirname(file)) !== path.dirname(file)) uncertain();
@@ -234,8 +237,13 @@ async function inventory(root: string, id: string, ids: string[], initial: boole
     if (!depth && !info.isDirectory()) uncertain();
     const relative = path.relative(home, file);
     if (info.isSymbolicLink()) {
-      if (!shared.has(relative) || await fs.readlink(file) !== path.join(path.dirname(root), relative)
-        || inside(root, await fs.realpath(file))) uncertain();
+      const target = path.join(path.dirname(root), relative);
+      if (!shared.has(relative) || await fs.readlink(file) !== target) uncertain();
+      // Signing out can remove just the login file. Only the exact link in
+      // this HOME is unlinked, and the original store must still be canonical.
+      if (loginLinks.has(relative) && !await stat(target)) {
+        if (!await directory(path.dirname(target)) || inside(root, target)) uncertain();
+      } else if (inside(root, await fs.realpath(file))) uncertain();
     } else if (!info.isDirectory() && (!info.isFile() || info.nlink !== 1n)) uncertain();
     if (path.dirname(file) === conversations) {
       const match = /^([a-zA-Z0-9_-]+)\.db(?:-(?:wal|shm|journal))?$/.exec(path.basename(file));

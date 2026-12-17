@@ -11,7 +11,7 @@ import { OPAQUE_ID, OUTPUT_LIMITS, OutputReference, validReference } from './Pro
 import { SnapshotRecord, publicReference, validSnapshotRecord, visibleRecord, publicationFor, duplicateWorker, selectedWorker } from './OutputPublication';
 
 export interface VerifiedOutputExport { file: string; path: string; sha256: string; bytes: number; taskId: string }
-export interface SnapshotContext { expiresAt?: number; current?(): boolean; owner?: string; omitted?: boolean; exports?: VerifiedOutputExport[]; messageId: string; threadId: string; taskId: string; generation: number; cwd: string; source: OutputReference['source'] }
+export interface SnapshotContext { expiresAt?: number; current?(): boolean; owner?: string; omitted?: boolean; exports?: VerifiedOutputExport[]; messageId: string; threadId: string; taskId: string; generation: number; cwd: string; source: OutputReference['source']; parallelReview?: boolean }
 export interface OutputPolicy { allowedRoots?: string[]; maxBytes?: number }
 function inside(root: string, file: string): boolean {
   const relative = path.relative(root, file);

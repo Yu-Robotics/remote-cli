@@ -3045,9 +3045,9 @@ You can also use natural language commands to control Claude Code CLI.`,
           onVerifiedExports: exports => {
             for (const entry of exports) if (outputExports.size < 100) outputExports.set(entry.file, entry);
           },
-          onOutputFiles: this.outputFiles ? async (links, cwd, taskId, final) => {
+          onOutputFiles: this.outputFiles ? async (links, cwd, taskId, final, parallelReview) => {
             await this.outputFiles!.capture(links, { messageId, threadId, taskId, owner: openId,
-              generation: outputGeneration, cwd, source: 'worker' }, final);
+              generation: outputGeneration, cwd, source: 'worker', parallelReview }, final);
           } : undefined,
           isWorkspaceBusy: cwd => this.threadManager.listThreads().some(other => {
             if (other.id === threadId && isCurrent() || !this.threadPool.isThreadBusy(other.id)) return false;

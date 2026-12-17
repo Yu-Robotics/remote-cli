@@ -33,6 +33,7 @@ describe('private output publication contracts', () => {
     (v: any) => v.publication.worker.generation = -1, (v: any) => v.publication.worker.generation = 2,
     (v: any) => v.publication.worker.cwd = 'relative', (v: any) => v.publication.worker.file = 'relative',
     (v: any) => v.publication.worker.version = '', (v: any) => v.reference.messageId = 'foreign',
+    (v: any) => v.publication.worker.parallelReview = 'true',
     (v: any) => { v.publication.visible = true; v.publication.worker.owner = ''; },
     (v: any) => { v.publication.visible = true; delete v.publication.worker; },
   ])('rejects malformed publication receipts %#', mutate => {
@@ -54,6 +55,17 @@ describe('private output publication contracts', () => {
       expect(duplicateWorker(first, { ...first.publication, worker: { ...first.publication.worker!, [key]: value } })).toBe(false);
     }
     expect(duplicateWorker(first, { version: 1, visible: true })).toBe(false);
+  });
+
+  it('shares a review receipt only within the same authorized review scope and file version', () => {
+    const first = record();
+    first.publication.worker!.parallelReview = true;
+    const next = { ...first.publication.worker!, taskId: 'sibling' };
+    expect(duplicateWorker(first, { ...first.publication, worker: next })).toBe(true);
+    for (const change of [{ owner: 'other' }, { threadId: 'other' }, { messageId: 'other' }, { generation: 3 },
+      { cwd: path.dirname(cwd) }, { file: path.join(cwd, 'another.txt') }, { version: 'modified' }, { parallelReview: undefined }]) {
+      expect(duplicateWorker(first, { ...first.publication, worker: { ...next, ...change } })).toBe(false);
+    }
   });
 
   it('selects only scoped original paths or exact export provenance, never basenames', () => {
