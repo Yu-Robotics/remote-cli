@@ -2,7 +2,7 @@ import { SettingsPreviewFile } from '../settings/SettingsPreviewFile';
 import * as fs from 'fs';
 import os from 'os';
 import * as path from 'path';
-import { randomUUID } from 'crypto';
+import { createHash, randomUUID } from 'crypto';
 import { DirectoryGuard } from '../security/DirectoryGuard';
 import type { CodexSandboxConfig } from '../types/config';
 
@@ -20,7 +20,13 @@ export class CodexSandbox {
     if (defaults !== undefined) this.defaults = this.validate(defaults);
     if (threadId && !/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,99}$/.test(threadId)) throw new Error('Invalid thread ID for sandbox storage.');
     const id = encodeURIComponent(threadId || randomUUID());
-    this.temporaryDirectory = this.normalize(path.join(os.tmpdir(), 'remote-cli', id));
+    if (process.platform === 'linux') {
+      // A shared remote-cli parent in the system temp directory belongs to the first login to create it.
+      const key = createHash('sha256').update(JSON.stringify([process.geteuid!(), id])).digest('hex').slice(0, 32);
+      this.temporaryDirectory = path.join(this.normalize(os.tmpdir()), `remote-cli-${key}`);
+    } else {
+      this.temporaryDirectory = this.normalize(path.join(os.tmpdir(), 'remote-cli', id));
+    }
     if (threadId) {
       this.storePath = path.join(os.homedir(), '.remote-cli', 'codex-sandbox', `${id}.json`);
       if (fs.existsSync(this.storePath)) {
@@ -93,6 +99,16 @@ export class CodexSandbox {
     return path.join(fs.realpathSync(ancestor), ...suffix);
   }
 
+  private checkLinuxTemporaryDirectory(create: boolean): void {
+    if (create) fs.mkdirSync(this.temporaryDirectory, { recursive: true, mode: 0o700 });
+    const stat = fs.lstatSync(this.temporaryDirectory, { throwIfNoEntry: false });
+    if (!stat && !create) return;
+    if (!stat?.isDirectory() || stat.uid !== process.geteuid!() || (stat.mode & 0o077) !== 0
+      || fs.realpathSync(this.temporaryDirectory) !== this.temporaryDirectory) {
+      throw new Error('Unsafe Codex temporary directory. Use a private TMPDIR owned by the current user.');
+    }
+  }
+
   writableRoots(cwd: string, create = false): string[] {
     const config = this.getConfig();
     if (config?.mode !== 'workspace-write') return [];
@@ -107,8 +123,14 @@ export class CodexSandbox {
       if (this.normalize(root) !== root) throw new Error(`Authorized sandbox directory changed its symbolic-link target: ${root}`);
       directories.push(root);
     }
-    const roots = [...new Set(directories.map(directory => this.normalize(directory, cwd)))];
-    if (create) for (const root of roots) fs.mkdirSync(root, { recursive: true });
+    // Never turn a replacement symlink in shared temp space into a writable grant.
+    const privateTemp = process.platform === 'linux' ? this.temporaryDirectory : undefined;
+    if (privateTemp) this.checkLinuxTemporaryDirectory(create);
+    const roots = [...new Set(directories.map(directory =>
+      directory === privateTemp ? directory : this.normalize(directory, cwd)))];
+    if (create) for (const root of roots) {
+      if (root !== privateTemp) fs.mkdirSync(root, { recursive: true });
+    }
     return roots;
   }
 
@@ -132,7 +154,11 @@ export class CodexSandbox {
     if (!this.isRestricted()) return { sandbox: config.mode };
     // Native sandbox setup uses TMPDIR even in read-only mode. Creating its
     // private directory does not add it to the model's writable roots.
-    if (prepareDelegatedSession) fs.mkdirSync(this.temporaryDirectory, { recursive: true, mode: 0o700 });
+    if (process.platform === 'linux') {
+      if (config.mode === 'read-only') this.checkLinuxTemporaryDirectory(prepareDelegatedSession);
+    } else if (prepareDelegatedSession) {
+      fs.mkdirSync(this.temporaryDirectory, { recursive: true, mode: 0o700 });
+    }
     return {
       sandbox: config.mode,
       approvalPolicy: 'on-request',

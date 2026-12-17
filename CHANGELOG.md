@@ -13,6 +13,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 - Corrected deployment, protocol, security, backend-switching, and release instructions; marked superseded plans and test reports as historical.
 
+## [1.6.345] - 2026-12-17
+
+### Fixed
+- Derive new Linux device IDs from the full machine identity and effective UID so separate logins can bind and connect concurrently. Preserve saved Linux IDs during forced initialization and reuse existing keys for the same Router.
+- Give each Linux user and Codex thread a private sandbox temporary directory under the system temp root. Reject redirected, shared or foreign directories.
+
 ## [1.6.344] - 2026-12-17
 
 ### Fixed

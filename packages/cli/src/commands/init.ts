@@ -1,4 +1,5 @@
 import { ConfigManager } from '../config/ConfigManager';
+import { createHash } from 'crypto';
 import { machineId } from 'node-machine-id';
 import axios from 'axios';
 import ora from 'ora';
@@ -28,6 +29,28 @@ export interface InitCommandResult {
   deviceId?: string;
   error?: string;
   keyEnrollmentRequested?: boolean;
+}
+
+async function deviceIdForInit(config: ConfigManager): Promise<string> {
+  const platform = os.platform();
+  if (platform !== 'linux') return `dev_${platform}_${(await machineId()).slice(0, 12)}`;
+
+  // A new binding code must keep the ID that selects the existing device key.
+  if (config.has('deviceId')) {
+    const saved: unknown = config.get('deviceId');
+    if (typeof saved !== 'string' || !/^[a-zA-Z0-9_-]{1,200}$/.test(saved)) {
+      throw new Error('Invalid saved device ID. Check the local configuration before re-initializing.');
+    }
+    return saved;
+  }
+
+  const uid = process.geteuid?.();
+  if (uid === undefined || !Number.isSafeInteger(uid) || uid < 0) {
+    throw new Error('Cannot determine the effective Linux UID for device initialization.');
+  }
+  // Keep retries deterministic without putting the login name or UID on the wire.
+  const digest = createHash('sha256').update(`remote-cli-linux-user-v1\n${await machineId()}\n${uid}`).digest('hex');
+  return `dev_linux_u${digest.slice(0, 24)}`;
 }
 
 /**
@@ -61,11 +84,9 @@ export async function initCommand(
       };
     }
 
-    // Generate device ID from machine ID
     let deviceId: string;
     try {
-      const machine = await machineId();
-      deviceId = `dev_${os.platform()}_${machine.substring(0, 12)}`;
+      deviceId = await deviceIdForInit(config);
     } catch (error) {
       spinner.fail('Failed to generate device ID');
       return {

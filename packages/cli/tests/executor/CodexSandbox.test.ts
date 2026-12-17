@@ -24,6 +24,38 @@ describe('Codex sandbox policy', () => {
     await fs.rm(home, { recursive: true, force: true });
   });
 
+  it.runIf(process.platform === 'linux')('uses a private temporary directory per Linux user and thread even with a shared temp root', async () => {
+    const uid = process.geteuid!();
+    const config = { mode: 'workspace-write' as const, developmentDirectories: false };
+    const sandbox = new CodexSandbox(guard, config, 'same-thread');
+    const legacy = path.join(os.tmpdir(), 'remote-cli');
+    await fs.mkdir(os.tmpdir());
+    await fs.writeFile(legacy, 'unavailable to the second user');
+    const roots = sandbox.writableRoots(project, true);
+    expect(roots).toEqual([project, sandbox.temporaryDirectory]);
+    expect((await fs.stat(sandbox.temporaryDirectory)).mode & 0o777).toBe(0o700);
+    expect(new CodexSandbox(guard, config, 'same-thread').temporaryDirectory).toBe(sandbox.temporaryDirectory);
+    expect(new CodexSandbox(guard, config, 'another-thread').temporaryDirectory).not.toBe(sandbox.temporaryDirectory);
+    vi.spyOn(process, 'geteuid').mockReturnValue(uid + 1);
+    expect(new CodexSandbox(guard, config, 'same-thread').temporaryDirectory).not.toBe(sandbox.temporaryDirectory);
+    expect(() => sandbox.writableRoots(project, true)).toThrow('temporary directory');
+    expect(await fs.readFile(legacy, 'utf8')).toBe('unavailable to the second user');
+  });
+
+  it.runIf(process.platform === 'linux')('refuses a redirected or shared Linux temporary directory without granting its target', async () => {
+    const sandbox = new CodexSandbox(guard, { mode: 'workspace-write' }, 'test-thread');
+    await fs.mkdir(path.dirname(sandbox.temporaryDirectory), { recursive: true });
+    await fs.symlink(home, sandbox.temporaryDirectory);
+    expect(() => sandbox.turnOptions(project)).toThrow('temporary directory');
+    sandbox.configure({ mode: 'read-only' });
+    expect(() => sandbox.threadOptions(project, true)).toThrow('temporary directory');
+    await fs.unlink(sandbox.temporaryDirectory);
+    await fs.mkdir(sandbox.temporaryDirectory);
+    await fs.chmod(sandbox.temporaryDirectory, 0o755);
+    expect(() => sandbox.threadOptions(project, true)).toThrow('temporary directory');
+    expect((await fs.stat(sandbox.temporaryDirectory)).mode & 0o777).toBe(0o755);
+  });
+
   it('prepares a delegated read-only session without changing ordinary startup or granting model writes', async () => {
     const sandbox = new CodexSandbox(guard, { mode: 'read-only', networkAccess: false }, 'fresh-worker');
     await expect(fs.stat(sandbox.temporaryDirectory)).rejects.toMatchObject({ code: 'ENOENT' });

@@ -23,6 +23,11 @@ describe('explicit text-only init command', () => {
   let mockConfig: any;
   const mockMachineId = machineId as any;
   const mockAxios = axios as any;
+  const originalEuid = Object.getOwnPropertyDescriptor(process, 'geteuid');
+  function linuxUser(uid: number | undefined) {
+    vi.spyOn(os, 'platform').mockReturnValue('linux');
+    Object.defineProperty(process, 'geteuid', { configurable: true, value: uid === undefined ? undefined : () => uid });
+  }
 
   beforeEach(() => {
     vi.clearAllMocks();
@@ -42,13 +47,17 @@ describe('explicit text-only init command', () => {
 
   afterEach(() => {
     vi.restoreAllMocks();
+    vi.unstubAllEnvs();
+    if (originalEuid) Object.defineProperty(process, 'geteuid', originalEuid);
+    else delete process.geteuid;
     vi.clearAllMocks();
   });
 
   describe('first time initialization', () => {
-    it('registers and saves the machine-derived device ID and returns the Router binding code', async () => {
+    it.each(['darwin', 'win32', 'freebsd'] as const)('keeps machine-based IDs on %s', async platform => {
+      vi.spyOn(os, 'platform').mockReturnValue(platform);
       const serverUrl = 'https://router.example.com';
-      const deviceId = `dev_${os.platform()}_test-machine`;
+      const deviceId = `dev_${platform}_test-machine`;
       mockAxios.post.mockResolvedValue({
         data: {
           success: true,
@@ -64,6 +73,38 @@ describe('explicit text-only init command', () => {
       expect(result).toMatchObject({ success: true, deviceId, bindingCode: 'ABC-123-XYZ' });
       expect(mockConfig.set).toHaveBeenCalledWith('deviceId', deviceId);
       expect(mockConfig.set).toHaveBeenCalledWith('serverUrl', serverUrl);
+    });
+
+    it('separates Linux users, including root, and uses the full machine identity across retries', async () => {
+      const options = { withFiles: false, serverUrl: 'https://router.example.com' };
+      mockAxios.post.mockResolvedValue({ data: { success: true, bindingCode: 'ABC-123-XYZ' } });
+      linuxUser(0);
+      const first = await initCommand(options);
+      expect(first.deviceId).toMatch(/^dev_linux_u[a-f0-9]{24}$/);
+      expect(mockAxios.post.mock.calls[0][1]).toEqual({
+        deviceId: first.deviceId, deviceName: 'synthetic-device', platform: 'linux',
+      });
+      expect(mockConfig.set).toHaveBeenCalledWith('deviceId', first.deviceId);
+      vi.stubEnv('USER', 'different-login');
+      vi.stubEnv('LOGNAME', 'different-login');
+      expect((await initCommand(options)).deviceId).toBe(first.deviceId);
+      linuxUser(1001);
+      const second = await initCommand(options);
+      expect(second.success).toBe(true);
+      expect(second.deviceId).not.toBe(first.deviceId);
+      mockMachineId.mockResolvedValue('test-machine-id-67890');
+      const otherMachine = await initCommand(options);
+      expect(otherMachine.success).toBe(true);
+      expect(otherMachine.deviceId).not.toBe(second.deviceId);
+    });
+
+    it.each([undefined, -1, 1.5])('refuses to share a machine ID when the Linux UID is %s', async uid => {
+      linuxUser(uid);
+      const result = await initCommand({ withFiles: false, serverUrl: 'https://router.example.com' });
+      expect(result.success).toBe(false);
+      expect(result.error).toContain('UID');
+      expect(mockAxios.post).not.toHaveBeenCalled();
+      expect(mockConfig.set).not.toHaveBeenCalled();
     });
 
     it('should handle server connection errors', async () => {
@@ -94,9 +135,10 @@ describe('explicit text-only init command', () => {
       expect(mockAxios.post).not.toHaveBeenCalled();
     });
 
-    it('should allow force re-initialization', async () => {
+    it('preserves an existing Linux ID when requesting a new binding code with --force', async () => {
+      linuxUser(1001);
       mockConfig.has.mockReturnValue(true);
-      mockConfig.get.mockReturnValue('dev_existing_12345');
+      mockConfig.get.mockReturnValue('dev_linux_0123456789ab');
 
       mockAxios.post.mockResolvedValue({
         data: {
@@ -115,7 +157,20 @@ describe('explicit text-only init command', () => {
 
       expect(result.success).toBe(true);
       expect(result.bindingCode).toBe('NEW-123-ABC');
-      expect(mockAxios.post).toHaveBeenCalled();
+      expect(result.deviceId).toBe('dev_linux_0123456789ab');
+      expect(mockAxios.post.mock.calls[0][1].deviceId).toBe(result.deviceId);
+      expect(mockMachineId).not.toHaveBeenCalled();
+    });
+
+    it.each(['', 'invalid id', null, 23])('refuses an invalid saved Linux ID on --force (%s)', async deviceId => {
+      linuxUser(1001);
+      mockConfig.has.mockReturnValue(true);
+      mockConfig.get.mockReturnValue(deviceId);
+      const result = await initCommand({ withFiles: false, serverUrl: 'https://router.example.com', force: true });
+      expect(result.success).toBe(false);
+      expect(result.error).toContain('device ID');
+      expect(mockAxios.post).not.toHaveBeenCalled();
+      expect(mockConfig.set).not.toHaveBeenCalled();
     });
   });
 
