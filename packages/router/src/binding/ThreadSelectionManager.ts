@@ -37,6 +37,7 @@ export class ThreadSelectionManager {
   private nextIntent = 0;
   private readonly revisions = new Map<string, number>();
   private readonly switches = new Map<string, number>();
+  private readonly deliveries = new Map<number, { openId: string; hash: string }>();
   // Superseding a request cannot cancel a snapshot already admitted by the storage FIFO.
   private readonly saving = new Map<string, number>();
   private readonly epochs = new Map<string, string>();
@@ -64,13 +65,21 @@ export class ThreadSelectionManager {
       && (fence.savedRevision === undefined || fence.savedRevision === this.bindings.getSelectionRevision(fence.openId));
   }
 
-  beginIntent(openId: string, deviceId: string): SelectionFence {
-    const revision = this.reserveIntent(openId);
+  beginIntent(openId: string, deviceId: string, arrival?: number): SelectionFence {
+    const revision = this.reserveIntent(openId, arrival);
     return this.intent(openId, deviceId, revision);
   }
 
   /** Order arrivals without granting an unverified card any selection authority. */
   orderIntent(): number { return ++this.nextIntent; }
+
+  /** Order a delivered click before any asynchronous origin checks, without reserving a route. */
+  async withDelivery<T>(openId: string, hash: string | undefined, run: (arrival: number) => Promise<T>): Promise<T> {
+    const arrival = this.orderIntent();
+    if (hash) this.deliveries.set(arrival, { openId, hash });
+    try { return await run(arrival); }
+    finally { this.deliveries.delete(arrival); }
+  }
 
   reserveIntent(openId: string, revision = this.orderIntent()): number {
     if (revision > this.revision(openId)) {
@@ -158,10 +167,13 @@ export class ThreadSelectionManager {
     if (!allowed()) return 'stale';
     if ((await this.bindings.getDeviceBinding(fence.deviceId))?.openId !== fence.openId || !allowed()) return 'stale';
     try {
+      // A crash after this save must not leave an earlier, still-pending delivery free to win on retry.
+      const superseded = [...this.deliveries].filter(([order, item]) => order < fence.revision && item.openId === fence.openId)
+        .map(([, item]) => item.hash);
       const committed = await this.bindings.selectDeviceThread(fence.openId, fence.deviceId, threadId, allowed, () => {
         this.saving.set(fence.openId, fence.revision);
         onCommitAdmitted?.();
-      }, fence.switchEventHash);
+      }, fence.switchEventHash, superseded);
       return committed ? 'selected' : 'stale';
     } finally {
       if (this.saving.get(fence.openId) === fence.revision) this.saving.delete(fence.openId);

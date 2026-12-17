@@ -320,10 +320,35 @@ export class JsonStore {
       && Number.isSafeInteger(receipts[digest]) && receipts[digest] > Date.now();
   }
 
+  private withSwitchReceipts(current: StoreData, hash?: string, superseded: string[] = []): StoreData | undefined {
+    if (hash !== undefined && !THREAD_SWITCH_DIGEST.test(hash)) throw new Error('Invalid thread switch receipt.');
+    if (hash && this.hasThreadSwitchReceipt(hash)) return;
+    const now = Date.now();
+    const recent = Object.entries(current.threadSwitchReceipts ?? {}).filter(([key, expiry]) =>
+      THREAD_SWITCH_DIGEST.test(key) && Number.isSafeInteger(expiry) && expiry > now);
+    const receipts = new Map(recent);
+    for (const previous of superseded) {
+      if (THREAD_SWITCH_DIGEST.test(previous) && !receipts.has(previous)) receipts.set(previous, now + THREAD_SWITCH_RECEIPT_TTL_MS);
+    }
+    if (hash) receipts.set(hash, now + THREAD_SWITCH_RECEIPT_TTL_MS);
+    return { ...current, threadSwitchReceipts: Object.fromEntries([...receipts].slice(-THREAD_SWITCH_RECEIPT_LIMIT)) };
+  }
+
+  /** Consume a delivery once when it cannot be recorded as part of a selection commit. */
+  async consumeThreadDelivery(hash: string): Promise<boolean> {
+    let accepted = false;
+    await this.commitQueued(current => {
+      const stamped = this.withSwitchReceipts(current, hash);
+      accepted = !!stamped;
+      return stamped;
+    });
+    return accepted;
+  }
+
   /** Prompt, FIFO preference mutation against the latest committed binding state. */
   async setDeviceThreadSelection(openId: string, deviceId: string, threadId: string | null,
     options: { expectedThreadId?: string; requireActive?: boolean; activate?: boolean; guard?: () => boolean;
-      onCommitAdmitted?: () => void; switchEventHash?: string } = {}): Promise<boolean> {
+      onCommitAdmitted?: () => void; switchEventHash?: string; superseded?: string[] } = {}): Promise<boolean> {
     if (threadId !== null && (typeof threadId !== 'string' || threadId.length === 0 || threadId.length > 200)) {
       throw new Error('Invalid selected thread ID.');
     }
@@ -344,15 +369,10 @@ export class JsonStore {
       // Store only bounded, expiring digests, atomically with the verified selection.
       // A fresh click on the current target must also survive restart as a consumed event.
       const hash = options.switchEventHash;
-      if (hash !== undefined) {
-        if (!THREAD_SWITCH_DIGEST.test(hash)) throw new Error('Invalid thread switch receipt.');
-        if (this.hasThreadSwitchReceipt(hash)) { matches = false; return undefined; }
-        const now = Date.now();
-        const recent = Object.entries(current.threadSwitchReceipts ?? {}).filter(([key, expiry]) =>
-          THREAD_SWITCH_DIGEST.test(key) && Number.isSafeInteger(expiry) && expiry > now);
-        current = { ...current, threadSwitchReceipts: {
-          ...Object.fromEntries(recent.slice(1 - THREAD_SWITCH_RECEIPT_LIMIT)), [hash]: now + THREAD_SWITCH_RECEIPT_TTL_MS,
-        } };
+      if (hash !== undefined || options.superseded?.length) {
+        const stamped = this.withSwitchReceipts(current, hash, options.superseded);
+        if (!stamped) { matches = false; return undefined; }
+        current = stamped;
       } else if ((!options.activate || binding.activeDeviceId === deviceId) && (device.selectedThreadId === threadId
         || (threadId === null && !Object.hasOwn(device, 'selectedThreadId')))) return undefined;
       const devices = binding.devices.map(original => {

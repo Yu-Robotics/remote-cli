@@ -1417,7 +1417,7 @@ describe('RouterServer', () => {
       { id: 'default-id', name: 'default', status: 'idle' }, { id: 'thread-1', name: 'Thread 1', status: 'idle' },
     ] } }, 'device-1', socket);
     await selecting;
-    expect(mockBindingManager.selectDeviceThread).toHaveBeenCalledWith('user-1', 'device-1', 'thread-1', expect.any(Function), expect.any(Function), undefined);
+    expect(mockBindingManager.selectDeviceThread).toHaveBeenCalledWith('user-1', 'device-1', 'thread-1', expect.any(Function), expect.any(Function), undefined, []);
     mockBindingManager.getThreadSelection.mockReturnValue({ status: 'valid', threadId: 'thread-1' });
     expect(await onResolveActiveThread('user-1', 'device-1')).toEqual({ threadId: 'thread-1', threadName: 'Thread 1' });
   });
@@ -1428,7 +1428,7 @@ describe('RouterServer', () => {
     const create = vi.spyOn((server as any).threadManager, 'newThread').mockResolvedValue('Creating');
     await store.setCardThread('card-1', { threadId: 'thread-1', deviceId: 'device-1', openId: 'user-1', epoch: store.getCardThreadEpoch(), expiresAt: Date.now() + 1000 });
     expect(await mockFeishuHandler.onCardNewThread('user-1', 'card-1')).toBe('Creating');
-    expect(create).toHaveBeenCalledWith(lifetime, expect.any(Function));
+    expect(create).toHaveBeenCalledWith(lifetime, expect.any(Function), expect.any(Number));
     expect(create.mock.calls[0][1]()).toBe(true);
     await store.removeCardThread('card-1'); expect(create.mock.calls[0][1]()).toBe(false);
   });

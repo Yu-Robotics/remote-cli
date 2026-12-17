@@ -162,7 +162,7 @@ export class FeishuLongConnHandler {
   private messageChains: Map<string, string[]> = new Map();
   // Store thread switch card state for re-patching after thread switch.
   // Entries are cleaned up after THREAD_SWITCH_STATE_TTL_MS (1 day).
-  private threadSwitchCardState = new Map<string, { baseElements: any[]; threads: ThreadSummary[]; activeThreadId?: string; sourceDeviceId?: string; replyLabel?: string; replyThreadId?: string; remote?: any[]; createdAt: number }>();
+  private threadSwitchCardState = new Map<string, { baseElements: any[]; threads: ThreadSummary[]; activeThreadId?: string; sourceDeviceId?: string; replyLabel?: string; replyThreadId?: string; hasDeviceControls?: boolean; createdAt: number }>();
   private readonly THREAD_SWITCH_STATE_TTL_MS = 24 * 60 * 60 * 1000; // 1 day
   // Only Feishu delivery IDs identify retries. A fresh click on the same button remains valid.
   private readonly switchEvents = new Map<string, number>();
@@ -280,7 +280,7 @@ export class FeishuLongConnHandler {
    * Callback invoked when a user clicks the "+ New" thread button on a Feishu card.
    * RouterServer sets this directly after construction.
    */
-  onCardNewThread?: (openId: string, cardId: string) => Promise<void | string>;
+  onCardNewThread?: (openId: string, cardId: string, delivery?: string) => Promise<void | string>;
   /** Callback invoked when a user confirms or cancels a queued command. */
   onApprovalAction?: (openId: string, requestId: string, cardId: string, decision: string) => Promise<string>;
   onMaintenanceAction?: (openId: string, id: string, cardId: string, action: string, offset?: number) => Promise<string>;
@@ -2360,10 +2360,10 @@ Examples:
           baseElements: this.plainTextCards.get(messageId)?.has(lastChunkIndex) ? plainTextCard(baseElements) : baseElements,
           threads,
           activeThreadId, sourceDeviceId: source?.deviceId,
-          replyLabel, replyThreadId,
+          replyLabel, replyThreadId, hasDeviceControls: this.hasDeviceControls(threadSwitchElements),
           createdAt: Date.now(),
         });
-        if (adaptive) this.threadManager!.bindResponse(adaptive.token, lastCardId, controls =>
+        if (adaptive) await this.threadManager!.bindResponse(adaptive.token, lastCardId, controls =>
           this.patchAdaptiveControls(lastCardId, messageId, controls, reserveFiles), {
             nodes: this.cardNodeLimit(reserveFiles) - this.countTaggedNodes(baseElements, true),
             bytes: this.cardByteLimit(reserveFiles) - this.cardByteLength(baseElements) - 1,
@@ -2454,10 +2454,11 @@ Examples:
     ];
   }
 
-  /**
-   * Refresh thread switch buttons on a card after the active thread changes.
-   * Re-patches the card with updated button states (new active thread highlighted).
-   */
+  private hasDeviceControls(elements: any[]): boolean {
+    return elements.some(element => element.behaviors?.[0]?.value?.action === 'thread_manager'
+      || this.hasDeviceControls(element.columns ?? element.elements ?? []));
+  }
+
   private async patchAdaptiveControls(cardId: string, rootId: string, controls: any[], reserveFiles: boolean): Promise<void> {
     await this.withMessageLock(rootId, async () => {
       const state = this.threadSwitchCardState.get(cardId);
@@ -2469,6 +2470,7 @@ Examples:
       await this.sendCardRequest(content, async body => {
         const result = await this.patchAssistantCard(cardId, rootId, body);
         if (result?.code !== 0) throw new Error('Reply controls update was not confirmed. Reopen /thread.');
+        state.hasDeviceControls = this.hasDeviceControls(controls);
         this.workerContexts?.remember(cardId, rootId, body);
         return result;
       }, undefined, true, { operation: 'controls', cardId, rootId });
@@ -2477,18 +2479,18 @@ Examples:
 
   async refreshThreadSwitchButtons(cardMessageId: string, deviceId: string, newActiveThreadId?: string): Promise<boolean> {
     if (this.threadManager?.hasResponse(cardMessageId)) {
-      await this.threadManager.refreshResponse(cardMessageId);
-      return true;
+      return this.threadManager.refreshResponse(cardMessageId);
     }
     if (newActiveThreadId === undefined) { newActiveThreadId = deviceId; deviceId = this.store.getCardThread?.(cardMessageId)?.deviceId ?? ''; }
     const rootId = this.workerContexts?.rootFor(cardMessageId) ?? this.inlineFiles?.rootFor(cardMessageId) ?? cardMessageId;
     return this.withMessageLock(rootId, async () => {
       const state = this.threadSwitchCardState.get(cardMessageId);
-      if (!state) return false;
+      // Without the adaptive controller a local-only patch would erase visible remote buttons.
+      if (!state || state.hasDeviceControls) return false;
       const updatedElements = [
         ...state.baseElements,
         ...this.createThreadSwitchElements(state.threads, !state.sourceDeviceId || state.sourceDeviceId === deviceId ? newActiveThreadId : undefined,
-          state.replyLabel, state.remote, true, state.replyThreadId),
+          state.replyLabel, [], true, state.replyThreadId),
       ];
       const response = await this.sendCardRequest(JSON.stringify({ schema: '2.0', body: { elements: updatedElements } }), async content => {
         const result = await this.patchAssistantCard(cardMessageId, rootId, content);
@@ -2533,6 +2535,8 @@ Examples:
 
     if (!parsed || typeof parsed !== 'object') return;
     this.recordUserActivity(openId);
+    const switchEvent = () => typeof data.event_id === 'string' && data.event_id.length > 0 && data.event_id.length <= 200
+      ? createHash('sha256').update(JSON.stringify([openId, data.event_id])).digest('hex') : undefined;
     if (parsed.action === 'device_picker') {
       return this.devicePicker.callback(openId, data.context?.open_message_id, parsed);
     }
@@ -2541,7 +2545,7 @@ Examples:
       const current = this.threadManager.callbackCurrent(openId, data.context?.open_message_id, payload);
       const operation = parsed.action === 'thread_manager_open' ? this.threadManager.open(openId).then(() => 'Device manager opened.')
         : parsed.action === 'thread_remote' ? this.threadManager.shortcut(openId, payload.token, data.context?.open_message_id)
-        : this.threadManager.action(openId, data.context?.open_message_id, payload, data.action.form_value);
+        : this.threadManager.action(openId, data.context?.open_message_id, payload, data.action.form_value, switchEvent());
       try { return { toast: { type: 'info', content: await this.threadManager.acknowledge(openId, operation, current) } }; }
       catch (error) { return { toast: { type: 'error', content: error instanceof Error ? error.message : 'Reopen /thread.' } }; }
     }
@@ -2658,9 +2662,8 @@ Examples:
     if (parsed.action === 'switch_thread' && parsed.threadId) {
       const openMessageId = data?.context?.open_message_id;
       if (typeof openMessageId !== 'string') return { toast: { type: 'error', content: 'This thread card has expired. Run /thread list for a fresh card.' } };
-      let delivery: string | undefined;
-      if (typeof data.event_id === 'string' && data.event_id.length > 0 && data.event_id.length <= 200) {
-        delivery = createHash('sha256').update(JSON.stringify([openId, data.event_id])).digest('hex');
+      const delivery = switchEvent();
+      if (delivery) {
         const now = Date.now();
         if ((this.switchEvents.get(delivery) ?? 0) > now) {
           return { toast: { type: 'info', content: 'Switch request already received. Check /thread for the current selection.' } };
@@ -2693,7 +2696,7 @@ Examples:
       const openMessageId = data?.context?.open_message_id;
       if (typeof openMessageId !== 'string') return { toast: { type: 'error', content: 'This thread card has expired. Run /thread list for a fresh card.' } };
       try {
-        const operation = this.onCardNewThread?.(openId, openMessageId);
+        const operation = this.onCardNewThread?.(openId, openMessageId, switchEvent());
         if (this.threadManager && operation) return { toast: { type: 'info', content: await this.threadManager.acknowledge(openId, operation.then(result => result ?? 'New thread requested on the original device.'), this.sourceControlCurrent(openId, openMessageId)) } };
         await operation;
         return { toast: { type: 'info', content: 'Creating new thread...' } };

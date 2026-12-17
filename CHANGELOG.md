@@ -13,6 +13,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 - Corrected deployment, protocol, security, backend-switching, and release instructions; marked superseded plans and test reports as historical.
 
+## [1.6.346] - 2026-12-17
+
+### Fixed
+- Retain delivered manager and remote reply thread selections for up to seven days across Router restarts. Verify card ownership, binding lifetimes and the live target on every switch. Management and confirmation actions keep their shorter lifetime.
+- Keep visible selectors usable while refreshing or after failed verification. When a saved selection cannot be displayed on the original card, report the save separately and try to open a current thread list without replaying the switch.
+- Preserve remote buttons on retired multi-device reply cards. Ignore repeated switch and original reply New deliveries with a retained event ID and prevent late inventory results from completing a newer request.
+
 ## [1.6.345] - 2026-12-17
 
 ### Fixed

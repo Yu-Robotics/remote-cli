@@ -36,15 +36,19 @@ describe('JsonStore', () => {
       devices: [{ deviceId: 'device', deviceName: 'Laptop', boundAt: now, lastActiveAt: now, isActive: true }] });
     const first = 'a'.repeat(64);
     const second = 'b'.repeat(64);
-    const select = (hash: string) => store.setDeviceThreadSelection('owner', 'device', 'chosen', { switchEventHash: hash });
+    const prior = 'f'.repeat(64);
+    const select = (hash: string) => store.setDeviceThreadSelection('owner', 'device', 'chosen',
+      { switchEventHash: hash, superseded: hash === first ? [prior] : [] });
     await expect(select('invalid-event-id')).rejects.toThrow('Invalid thread switch receipt');
     vi.spyOn(fs, 'rename').mockRejectedValueOnce(new Error('Synthetic write failure'));
     await expect(select(first)).rejects.toThrow('Synthetic write failure');
     expect(store.hasThreadSwitchReceipt(first)).toBe(false);
+    expect(store.hasThreadSwitchReceipt(prior)).toBe(false);
     expect(store.getDeviceThreadSelection('owner', 'device')).toEqual({ status: 'none' });
     await select(first);
     const revision = store.getSelectionRevision('owner');
     expect(store.hasThreadSwitchReceipt(first)).toBe(true);
+    expect(store.hasThreadSwitchReceipt(prior)).toBe(true);
     vi.spyOn(Date, 'now').mockReturnValue(now + 3_601_000);
     expect(store.hasThreadSwitchReceipt(first)).toBe(false);
     await select(second);

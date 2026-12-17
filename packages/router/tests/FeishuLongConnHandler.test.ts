@@ -4393,7 +4393,7 @@ describe('FeishuLongConnHandler', () => {
 
       const result = await handler.handleCardAction(data);
 
-      expect(onCardNewThread).toHaveBeenCalledWith('ou_123', 'card_1');
+      expect(onCardNewThread).toHaveBeenCalledWith('ou_123', 'card_1', undefined);
       expect(result).toEqual({ toast: expect.objectContaining({ content: 'Creating new thread...' }) });
     });
 

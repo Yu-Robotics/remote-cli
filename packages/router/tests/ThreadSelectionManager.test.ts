@@ -41,6 +41,22 @@ describe('ThreadSelectionManager', () => {
     await fs.rm(home, { recursive: true, force: true });
   });
 
+  it('consumes only earlier pending deliveries for the same user on a verified switch', async () => {
+    const earlier = 'a'.repeat(64), other = 'b'.repeat(64), later = 'c'.repeat(64);
+    await selections.withDelivery('user-a', earlier, () => selections.withDelivery('user-b', other, async () => {
+      const fence = selections.beginSwitch('user-a', 'device-b');
+      await selections.withDelivery('user-a', later, async () => {
+        expect(await selections.select('user-a', 'device-b', 'chosen', undefined, fence)).toBe('selected');
+      });
+      selections.finishSwitch(fence);
+    }));
+    expect(store.hasThreadSwitchReceipt(earlier)).toBe(true);
+    expect(store.hasThreadSwitchReceipt(other)).toBe(false);
+    expect(store.hasThreadSwitchReceipt(later)).toBe(false);
+    await selections.select('user-a', 'device-a', 'next');
+    expect(store.hasThreadSwitchReceipt(later)).toBe(false);
+  });
+
   it('restores independent per-device selections after reconstruction and A-B-A switching', async () => {
     expect(await selections.select('user-a', 'device-a', 'thread-a', 'A')).toBe('selected');
     await bindings.switchActiveDevice('user-a', 'device-b');

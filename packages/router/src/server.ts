@@ -1,6 +1,7 @@
 import { UnifiedThreadManager } from './binding/UnifiedThreadManager';
 import { DevicePresentationStore } from './storage/DevicePresentationStore';
 import { DeviceThreadCatalogStore } from './storage/DeviceThreadCatalogStore';
+import { ThreadSelectionCards } from './storage/ThreadSelectionCards';
 import { executionKey } from './utils/ExecutionKey';
 import { scheduledResultIntro } from './utils/ScheduledResultCard';
 import { ScheduleCards } from './feishu/ScheduleCards';
@@ -163,6 +164,7 @@ export class RouterServer {
   private readonly CARD_THREAD_MAP_TTL_MS = CARD_THREAD_TTL_MS;
   private readonly display: DevicePresentationStore;
   private readonly catalogs: DeviceThreadCatalogStore;
+  private readonly selectionCards: ThreadSelectionCards;
   private readonly threadManager: UnifiedThreadManager;
   private readonly explicitThreadPeers = new Map<string, WebSocket>();
   private readonly deviceLabel = (owner: string, device: string) => {
@@ -200,6 +202,7 @@ export class RouterServer {
     const metadataRoot = path.dirname(config.getConfigPath() || path.join(os.homedir(), '.remote-cli-router', 'config.json'));
     this.display = new DevicePresentationStore(path.join(metadataRoot, 'device-presentation.json'), store.metadataAuthority);
     this.catalogs = new DeviceThreadCatalogStore(path.join(metadataRoot, 'device-thread-catalogs.json'), store.metadataAuthority);
+    this.selectionCards = new ThreadSelectionCards(path.join(metadataRoot, 'thread-selection-cards.json'), store);
     this.selections = new ThreadSelectionManager(this.bindingManager, {
       names: () => undefined,
       deviceLabel: (owner, device) => this.display.label(owner, device, 'plain'),
@@ -218,7 +221,7 @@ export class RouterServer {
     this.feishuLongConnHandler.setConnectionHub(this.connectionHub);
     this.feishuLongConnHandler.deviceLabel = this.deviceLabel;
     this.threadManager = new UnifiedThreadManager({ store, bindings: this.bindingManager, selections: this.selections,
-      display: this.display, catalog: this.catalogs, hub: this.connectionHub,
+      display: this.display, catalog: this.catalogs, hub: this.connectionHub, selectionCards: this.selectionCards,
       create: (owner, elements) => this.feishuLongConnHandler.sendTaskNotificationCard(owner, elements,
         { title: { tag: 'plain_text', content: 'Devices & threads' }, template: 'blue' }),
       patch: (card, elements) => this.feishuLongConnHandler.updateApprovalCard(card, elements,
@@ -546,36 +549,50 @@ export class RouterServer {
       if (switchEventHash && this.store.hasThreadSwitchReceipt(switchEventHash)) {
         return { notice: 'Switch request already received. Check /thread for the current selection.' };
       }
-      const arrival = this.selections.orderIntent();
-      const source = await this.requireCurrentCardDevice(cardId, openId);
-      const route = this.connectionHub.getRegisteredConnection(source.deviceId);
-      if (!route || !this.connectionHub.isBoundConnectionCurrent(route, openId, id => this.store.getUserByDeviceId(id))) throw new Error('The original device is offline.');
-      if (this.stopping || !this.canRequestInventory(openId)) throw new Error('Thread controls are busy. Retry shortly.');
-      if (!this.selections.isOwnershipCurrent(openId, source.deviceId, source.epoch)) throw new Error('The original device ownership changed. Reopen /thread.');
-      const fence = this.selections.beginSwitch(openId, source.deviceId, arrival);
-      if (switchEventHash) fence.switchEventHash = switchEventHash;
-      if (!this.selections.isCurrent(fence)) throw new Error('This selection was superseded. Use a fresh thread card.');
-      const messageId = randomUUID();
-      return new Promise<string | { notice: string }>((resolve, reject) => {
-        const fail = () => {
-          this.cancelThreadInventory(messageId,
-            new Error('Could not verify the target thread. Reconnect the device and retry /thread list.'));
-        };
-        const timer = setTimeout(fail, 2000);
-        timer.unref?.();
-        this.threadInventoryRequests.set(messageId, { openId, deviceId: source.deviceId, fence, timer, route,
-          selection: { cardId, threadId, resolve, reject } });
-        this.prepareInventoryCatalog(messageId);
-        void this.connectionHub.sendToDevice(source.deviceId, { type: 'status', messageId, timestamp: Date.now() })
-          .then(sent => { if (!sent) fail(); }, fail);
+      return this.selections.withDelivery(openId, switchEventHash, async arrival => {
+        const source = await this.requireCurrentCardDevice(cardId, openId);
+        const route = this.connectionHub.getRegisteredConnection(source.deviceId);
+        if (!route || !this.connectionHub.isBoundConnectionCurrent(route, openId, id => this.store.getUserByDeviceId(id))) throw new Error('The original device is offline.');
+        if (this.stopping || !this.canRequestInventory(openId)) throw new Error('Thread controls are busy. Retry shortly.');
+        if (!this.selections.isOwnershipCurrent(openId, source.deviceId, source.epoch)) throw new Error('The original device ownership changed. Reopen /thread.');
+        const fence = this.selections.beginSwitch(openId, source.deviceId, arrival);
+        if (switchEventHash) fence.switchEventHash = switchEventHash;
+        if (!this.selections.isCurrent(fence)) {
+          if (switchEventHash) await this.store.consumeThreadDelivery(switchEventHash);
+          throw new Error('This selection was superseded. Use a fresh thread card.');
+        }
+        const messageId = randomUUID();
+        return new Promise<string | { notice: string }>((resolve, reject) => {
+          const fail = () => {
+            this.cancelThreadInventory(messageId,
+              new Error('Could not verify the target thread. Reconnect the device and retry /thread list.'));
+          };
+          const timer = setTimeout(fail, 2000);
+          timer.unref?.();
+          this.threadInventoryRequests.set(messageId, { openId, deviceId: source.deviceId, fence, timer, route,
+            selection: { cardId, threadId, resolve, reject } });
+          this.prepareInventoryCatalog(messageId);
+          void this.connectionHub.sendToDevice(source.deviceId, { type: 'status', messageId, timestamp: Date.now() })
+            .then(sent => { if (!sent) fail(); }, fail);
+        }).catch(async error => {
+          if (switchEventHash && !this.selections.isCurrent(fence)) {
+            await this.store.consumeThreadDelivery(switchEventHash);
+          }
+          throw error;
+        });
       });
     };
 
-    this.feishuLongConnHandler.onCardNewThread = async (owner, card) => {
+    this.feishuLongConnHandler.onCardNewThread = async (owner, card, delivery) => {
+      const arrival = this.selections.orderIntent();
       const source = await this.requireCurrentCardDevice(card, owner);
       const entry = this.store.getCardThread(card);
+      // A repeated callback on the original reply must not create or select an extra thread.
+      if (delivery && !await this.store.consumeThreadDelivery(delivery)) {
+        return 'New thread request already received. Check /thread for the current selection.';
+      }
       return this.threadManager.newThread(this.store.getBindingLifetime(owner, source.deviceId, 'card')!,
-        () => this.cardOriginCurrent(card, entry));
+        () => this.cardOriginCurrent(card, entry), arrival);
     };
 
     this.feishuLongConnHandler.onQueueAction = async (openId, action, queueId, threadId, cardMessageId) => {
@@ -1660,6 +1677,7 @@ export class RouterServer {
     await this.display.initialize();
     await this.display.allocateBindings();
     await this.catalogs.initialize();
+    if (!await this.selectionCards.initialize()) console.error('Thread selection card recovery is unavailable. Live controls remain usable.');
     await this.fileTransfers.initialize();
     if (this.fileTransfers.enabled) {
       try { await this.outputTransfers.initialize(); this.outputsAvailable = true; }
@@ -1818,8 +1836,20 @@ export class RouterServer {
             else selection.resolve({ notice });
           } else {
             if (selected !== 'selected' || !current()) throw new Error('This selection was superseded or the device changed.');
-            const confirmation = refreshed === false ? 'Card refresh unconfirmed. Check /thread.' : `Confirmed at ${new Date().toISOString()}`;
-            selection.resolve(`${this.deviceLabel(pending.openId, pending.deviceId)} / ${target.name}. ${confirmation}`);
+            const label = `${this.deviceLabel(pending.openId, pending.deviceId)} / ${target.name}`;
+            if (refreshed !== true) {
+              const lifetime = this.store.getBindingLifetime(pending.openId, pending.deviceId, 'card');
+              if (lifetime && pending.route && current()) this.threadManager.rememberInventory(lifetime, pending.route, threads);
+              if (pending.catalog) {
+                await this.catalogs.accept(pending.catalog, threads).catch(() => false);
+                pending.catalog = undefined;
+              }
+              const notice = await this.threadManager.recoverSelection(pending.openId, `Saved target: ${label}.`,
+                () => current() && this.cardOriginCurrent(selection.cardId, entry));
+              selection.resolve({ notice });
+            } else {
+              selection.resolve(`${label}. Confirmed at ${new Date().toISOString()}`);
+            }
           }
         } catch (error) {
           this.selections.finishSwitch(pending.fence);
@@ -3184,6 +3214,7 @@ Directory: \`${escape(info.cwd)}\` · Remaining: ${info.remainingCount}</font>`;
     const metadataStopped = Promise.all([
       attempt('Error draining device presentation metadata', () => this.display.stop()),
       attempt('Error draining device thread catalogs', () => this.catalogs.stop()),
+      attempt('Error draining thread selection cards', () => this.selectionCards.stop()),
     ]);
 
     // Drain accepted binding writes before any slow card or transfer cleanup.

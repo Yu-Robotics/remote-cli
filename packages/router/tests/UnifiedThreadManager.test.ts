@@ -8,6 +8,7 @@ import { ThreadSelectionManager } from '../src/binding/ThreadSelectionManager';
 import { ConnectionHub } from '../src/websocket/ConnectionHub';
 import { DevicePresentationStore } from '../src/storage/DevicePresentationStore';
 import { DeviceThreadCatalogStore } from '../src/storage/DeviceThreadCatalogStore';
+import { selectionId, ThreadSelectionCards } from '../src/storage/ThreadSelectionCards';
 import { cardNodes } from '../src/binding/AdaptiveDeviceLayout';
 import { UnifiedThreadManager } from '../src/binding/UnifiedThreadManager';
 import { buttonRows } from '../src/feishu/ThreadButtonLayout';
@@ -21,6 +22,13 @@ describe('unified device and thread manager', () => {
   let root: string, store: JsonStore, bindings: BindingManager, selections: ThreadSelectionManager;
   let hub: ConnectionHub, display: DevicePresentationStore, catalog: DeviceThreadCatalogStore, manager: UnifiedThreadManager;
   let create: any, patch: any, notify: any, command: any, menu: any;
+  let selectionCards: ThreadSelectionCards;
+  const startManager = async () => {
+    selectionCards = new ThreadSelectionCards(path.join(root, 'selection.json'), store);
+    await selectionCards.initialize();
+    manager = new UnifiedThreadManager({ store, bindings, selections, hub, display, catalog, create, patch,
+      notify, command, menu, selectionCards, canDelete: () => true });
+  };
   const sockets = new Map<string, any>();
   beforeEach(async () => {
     root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'unified-manager-')));
@@ -35,10 +43,10 @@ describe('unified device and thread manager', () => {
     let sequence = 0;
     create = vi.fn(async () => `card-${++sequence}`); patch = vi.fn(async () => {}); notify = vi.fn(async () => {});
     command = vi.fn(async () => {}); menu = vi.fn(async () => {});
-    manager = new UnifiedThreadManager({ store, bindings, selections, hub, display, catalog, create, patch, notify, command, menu, canDelete: () => true });
+    await startManager();
   });
   afterEach(async () => {
-    await manager.stop(); hub.closeAllConnections(); sockets.clear(); vi.useRealTimers(); vi.restoreAllMocks();
+    await manager.stop(); await selectionCards.stop(); hub.closeAllConnections(); sockets.clear(); vi.useRealTimers(); vi.restoreAllMocks();
     await store.flush(); await fs.rm(root, { recursive: true, force: true });
   });
   function connect(id: string, automatic = true) {
@@ -128,6 +136,29 @@ describe('unified device and thread manager', () => {
     manager.disconnect('b'); manager.disconnect('c'); manager.disconnect('d'); manager.disconnect('e');
     expect((await settled).every(result => result.status === 'rejected')).toBe(true);
     expect(catalog.view('owner', 'a', hub.getRegisteredConnection('a')).threads).toBeUndefined();
+  });
+
+  it('does not complete a retry with the previous timed-out inventory on the same connection', async () => {
+    const socket = connect('a', false);
+    let release!: () => void, started!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const reconciling = new Promise<void>(resolve => { started = resolve; });
+    vi.spyOn(selections, 'observeCatalog').mockImplementationOnce(async () => {
+      started(); await gate; return 'none';
+    });
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const first = expect(manager.inventory('owner', 'a')).rejects.toThrow('timed out');
+    const reply = (index: number, items: typeof threads) => manager.response('a', socket as any,
+      { messageId: JSON.parse(socket.send.mock.calls[index][0]).messageId, status: { threads: items } });
+    const late = reply(0, threads);
+    await reconciling;
+    vi.advanceTimersByTime(2001);
+    await first;
+    const retry = manager.inventory('owner', 'a');
+    release(); await late;
+    expect(manager.activeProbes()).toBe(1);
+    await reply(1, [threads[0]]);
+    await expect(retry).resolves.toEqual([threads[0]]);
   });
 
   it('selects a remote exact thread atomically and keeps aliases/recents tied to their lifetimes', async () => {
@@ -373,6 +404,189 @@ describe('unified device and thread manager', () => {
     { tag: 'markdown', content: 'Reply from: A / default' },
     { tag: 'button', text: { tag: 'plain_text', content: '+ New' }, behaviors: [{ type: 'callback', value: { action: 'new_thread' } }] }];
 
+  it.each(['manager', 'reply'])('accepts the visible %s selector while the background patch is waiting for Feishu', async kind => {
+    connect('a'); connect('b'); await manager.inventory('owner', 'b'); await sourceCard();
+    let release!: () => void;
+    const blocked = new Promise<void>(resolve => { release = resolve; });
+    patch.mockImplementationOnce(() => blocked);
+    let target;
+    if (kind === 'manager') {
+      await manager.open('owner', 'b');
+      target = offered('select');
+    } else {
+      const controls = manager.responseControls('owner', 'a', sourceElements)!;
+      target = { cardId: 'source-card', payload: responseOffer(controls.token, 'select', 'b') };
+      await manager.bindResponse(controls.token, target.cardId, patch);
+    }
+    await vi.waitFor(() => expect(patch).toHaveBeenCalledTimes(1));
+    const operation = manager.action('owner', target.cardId, target.payload);
+    try {
+      await vi.waitFor(() => expect(store.getUserBinding('owner')?.activeDeviceId).toBe('b'));
+    } finally { release(); }
+    await expect(operation).resolves.toContain('Saved target: B');
+    expect(patch).toHaveBeenCalledTimes(2);
+    expect(JSON.stringify(patch.mock.calls.at(-1))).toContain('✓');
+  });
+
+  it('remembers newly delivered selectors even if New advances the revision and fails during a patch', async () => {
+    const socket = connect('b', false);
+    let release!: () => void;
+    patch.mockImplementationOnce(() => new Promise<void>(resolve => { release = resolve; }));
+    await manager.open('owner', 'b');
+    const card = [...(manager as any).cards.values()][0];
+    const add = offered('new');
+    await manager.response('b', socket as any, { messageId: JSON.parse(socket.send.mock.calls[0][0]).messageId, status: { threads } });
+    await vi.waitFor(() => expect(release).toBeDefined());
+    const select = actions(patch.mock.calls[0][1]).find(button => button.op === selectionId(card.token, binding('b'), 'project-id'));
+    expect(select).toBeDefined();
+    socket.readyState = 3;
+    try { await expect(manager.action('owner', card.cardId, add.payload)).rejects.toThrow('offline'); }
+    finally { socket.readyState = 1; release(); }
+    await card.patchTail;
+    expect(manager.callbackCurrent('owner', card.cardId, select)()).toBe(true);
+    await manager.stop(); await selectionCards.stop(); await startManager(); connect('b');
+    await expect(manager.action('owner', card.cardId, select)).resolves.toContain('Saved target: B / Project');
+    await expect(manager.action('owner', card.cardId, add.payload)).rejects.toThrow('expired');
+    expect(command).not.toHaveBeenCalled();
+  });
+
+  it('repaints a replacement list that was delivered after a newer selection', async () => {
+    connect('b'); await manager.inventory('owner', 'b');
+    await selections.select('owner', 'b', 'project-id');
+    let release!: () => void;
+    create.mockImplementationOnce(() => new Promise<string>(resolve => { release = () => resolve('late'); }));
+    const request = manager.recoverSelection('owner', 'Saved target: B / Project.', () => {
+      const selected = store.getDeviceThreadSelection('owner', 'b');
+      return selected.status === 'valid' && selected.threadId === 'project-id';
+    });
+    await vi.waitFor(() => expect(release).toBeDefined());
+    try {
+      expect(create.mock.calls[0][1][0].content).toContain('B / Project');
+      await selections.select('owner', 'b', 'default-id');
+    } finally { release(); }
+    await expect(request).resolves.not.toContain('Opened a fresh thread list');
+    expect(patch.mock.calls[0][0]).toBe('late');
+    expect(patch.mock.calls[0][1][0].content).toContain('B / default');
+    expect(patch).toHaveBeenCalledOnce();
+    expect(command).not.toHaveBeenCalled();
+  });
+
+  it('keeps sibling controls usable and permits an explicit retry after failed switch verification', async () => {
+    const socket = connect('b');
+    await manager.open('owner', 'b');
+    await vi.waitFor(() => expect(patch).toHaveBeenCalled());
+    const select = offered('select'), refresh = offered('refresh');
+    socket.readyState = 3;
+    await expect(manager.action('owner', select.cardId, select.payload)).rejects.toThrow('offline');
+    expect(manager.callbackCurrent('owner', refresh.cardId, refresh.payload)()).toBe(true);
+    socket.readyState = 1;
+    await expect(manager.action('owner', select.cardId, select.payload)).resolves.toContain('Saved target: B');
+    await expect(manager.action('owner', refresh.cardId, refresh.payload)).resolves.toContain('refreshed');
+  });
+
+  it('preserves the visible reply selectors when details open on another card', async () => {
+    connect('a'); const socket = connect('b', false);
+    const items = await inventory('b', 20);
+    await sourceCard();
+    const controls = manager.responseControls('owner', 'a', sourceElements)!;
+    const choice = responseOffer(controls.token, 'select', 'b');
+    const detail = responseOffer(controls.token, 'detail', 'b');
+    await manager.bindResponse(controls.token, 'source-card', patch);
+    await expect(manager.action('owner', 'source-card', detail)).resolves.toContain('Device details opened');
+    expect(manager.callbackCurrent('owner', 'source-card', choice)()).toBe(true);
+    const switching = manager.action('owner', 'source-card', choice);
+    await manager.response('b', socket as any, { messageId: JSON.parse(socket.send.mock.calls[0][0]).messageId,
+      status: { threads: items } });
+    await expect(switching).resolves.toContain('Saved target: B');
+    expect(store.getUserBinding('owner')?.activeDeviceId).toBe('b');
+  });
+
+  it('allows a visible selector after a failed New but does not revive an old management view', async () => {
+    connect('b'); await manager.open('owner', 'b');
+    await vi.waitFor(() => expect(patch).toHaveBeenCalled());
+    const choice = offered('select');
+    command.mockRejectedValueOnce(new Error('Synthetic command failure'));
+    await expect(click('new')).rejects.toThrow('Synthetic command failure');
+    await expect(manager.action('owner', choice.cardId, choice.payload)).resolves.toContain('Saved target: B');
+    await click('alias');
+    await expect(manager.action('owner', choice.cardId, choice.payload)).rejects.toThrow('expired');
+    await manager.stop(); await selectionCards.stop(); await startManager();
+    await expect(manager.action('owner', choice.cardId, choice.payload)).rejects.toThrow('expired');
+    expect(command).toHaveBeenCalledOnce();
+  });
+
+  it('ignores a superseded delivery after a newer click and accepts another deliberate click', async () => {
+    connect('b'); await manager.open('owner', 'b');
+    await vi.waitFor(() => expect(patch).toHaveBeenCalled());
+    const card = [...(manager as any).cards.values()][0];
+    const choose = (thread: string, hash: string) => {
+      const [op] = [...card.offers].find(([, offer]: any) => offer.op === 'select' && offer.threadId === thread)!;
+      return manager.action('owner', card.cardId, { token: card.token, op }, undefined, hash.repeat(64));
+    };
+    const first = choose('project-id', 'a');
+    expect(choose('project-id', 'a')).toBe(first);
+    const rejected = expect(first).rejects.toThrow('superseded');
+    await expect(choose('default-id', 'b')).resolves.toContain('Saved target: B / default');
+    await rejected;
+    expect(store.hasThreadSwitchReceipt('a'.repeat(64))).toBe(true);
+    await expect(choose('project-id', 'a')).resolves.toContain('already received');
+    expect(store.getDeviceThreadSelection('owner', 'b')).toMatchObject({ threadId: 'default-id' });
+    await expect(choose('project-id', 'c')).resolves.toContain('Saved target: B / Project');
+  });
+
+  it.each(['manager', 'reply'])('restores only ordinary selections on a %s after a restart and one hour', async kind => {
+    connect('a'); connect('b'); await manager.inventory('owner', 'b'); await sourceCard();
+    let cardId: string, select: any, createThread: any;
+    if (kind === 'reply') {
+      const controls = manager.responseControls('owner', 'a', sourceElements)!;
+      cardId = 'source-card';
+      await manager.bindResponse(controls.token, cardId, patch);
+      select = responseOffer(controls.token, 'select', 'b');
+      createThread = responseOffer(controls.token, 'new', 'b');
+    } else {
+      await manager.open('owner', 'b');
+      cardId = offered('select').cardId;
+      select = offered('select').payload;
+      createThread = offered('new').payload;
+    }
+    await manager.stop(); await selectionCards.stop();
+    vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 3600001);
+    await startManager();
+    const before = selections.capture('owner', 'a');
+    for (const invalid of [createThread, { ...select, op: 'other' }, { ...select, token: 'other' }]) {
+      await expect(manager.action('owner', cardId, invalid)).rejects.toThrow('expired');
+    }
+    await expect(manager.action('other', cardId, select)).rejects.toThrow('expired');
+    await expect(manager.action('owner', 'copy', select)).rejects.toThrow('expired');
+    expect(selections.isCurrent(before)).toBe(true);
+    const hash = 'a'.repeat(64);
+    const beforeRecovery = create.mock.calls.length;
+    await expect(manager.action('owner', cardId, select, undefined, hash)).resolves.toContain('Opened a fresh thread list');
+    expect(store.getUserBinding('owner')?.activeDeviceId).toBe('b');
+    expect(JSON.stringify(create.mock.calls.at(-1)[1])).toContain('✓');
+    await selections.select('owner', 'a', 'default-id');
+    await expect(manager.action('owner', cardId, select, undefined, hash)).resolves.toContain('already received');
+    expect(store.getUserBinding('owner')?.activeDeviceId).toBe('a');
+    expect(create.mock.calls).toHaveLength(beforeRecovery + 1);
+    expect(command).not.toHaveBeenCalled();
+  });
+
+  it('rechecks the original reply during a restored remote switch and rejects a revoked route', async () => {
+    connect('a'); connect('b'); await manager.inventory('owner', 'b'); await sourceCard();
+    const controls = manager.responseControls('owner', 'a', sourceElements)!;
+    const select = responseOffer(controls.token, 'select', 'b');
+    await manager.bindResponse(controls.token, 'source-card', patch);
+    await manager.stop(); await selectionCards.stop(); await startManager();
+    const socket = connect('b', false);
+    const pending = manager.action('owner', 'source-card', select).catch(error => error);
+    await vi.waitFor(() => expect(socket.send).toHaveBeenCalled());
+    await store.removeCardThread('source-card');
+    await manager.response('b', socket as any, { messageId: JSON.parse(socket.send.mock.calls.at(-1)[0]).messageId, status: { threads } });
+    expect(await pending).toBeInstanceOf(Error);
+    expect(store.getUserBinding('owner')?.activeDeviceId).toBe('a');
+    expect(create).not.toHaveBeenCalled();
+  });
+
   it('keeps response thread rows and one manager entry without redundant management offers', async () => {
     connect('a', false); connect('b', false); await inventory('b');
     const controls = manager.responseControls('owner', 'a', sourceElements)!;
@@ -602,7 +816,8 @@ describe('unified device and thread manager', () => {
     expect(store.getDeviceThreadSelection('owner', 'b')).toMatchObject({ threadId: 'default-id' });
     expect(store.getCardThread('source-card')).toMatchObject({ deviceId: 'a', threadId: 'default-id' });
     expect(JSON.stringify(update.mock.calls.at(-1))).toContain('Reply from: A');
-    await expect(manager.action('owner', 'source-card', select)).rejects.toThrow('expired');
+    // Selecting the same target again is an intentional refresh, even on the previous display.
+    await expect(manager.action('owner', 'source-card', select)).resolves.toContain('Saved target: B');
   });
 
   it('offers per-device New and coalesces double clicks on the original remote target', async () => {
@@ -700,7 +915,9 @@ describe('unified device and thread manager', () => {
     const update = vi.fn(async () => {}); manager.bindResponse(controls.token, 'source-card', update);
     await vi.waitFor(() => expect(update).toHaveBeenCalled());
     update.mockRejectedValueOnce(new Error('Unconfirmed patch'));
-    await expect(manager.action('owner', 'source-card', responseOffer(controls.token, 'select', 'b'))).rejects.toThrow('The change was already saved.');
+    await expect(manager.action('owner', 'source-card', responseOffer(controls.token, 'select', 'b')))
+      .resolves.toContain('The original card could not be refreshed. Opened a fresh thread list.');
+    expect(create).toHaveBeenCalledOnce();
     expect(manager.hasResponse('source-card')).toBe(false);
     // The durable selection succeeded; the presentation failure must not pretend it was rolled back.
     expect(store.getUserBinding('owner')?.activeDeviceId).toBe('b');
@@ -762,7 +979,9 @@ describe('unified device and thread manager', () => {
         if (op !== 'abort') await click(op === 'confirm-clear' ? 'clear' : 'delete');
       }
       patch.mockRejectedValueOnce(new Error('Card update was not confirmed. Retry the control.'));
-      await expect(click(op, { device_alias: 'Desk' })).rejects.toThrow('Do not repeat the action; reopen /thread to verify.');
+      const action = click(op, { device_alias: 'Desk' });
+      if (op === 'select') await expect(action).resolves.toContain('Opened a fresh thread list.');
+      else await expect(action).rejects.toThrow('Do not repeat the action; reopen /thread to verify.');
       if (op === 'select') expect(store.getUserBinding('owner')?.activeDeviceId).toBe('b');
       if (op === 'alias-save') expect(display.label('owner', 'b', 'plain')).toBe('Desk');
       if (['new', 'abort', 'confirm-clear', 'confirm-delete'].includes(op)) expect(command).toHaveBeenCalledOnce();

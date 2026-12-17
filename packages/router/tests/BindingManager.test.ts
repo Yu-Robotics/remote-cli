@@ -35,11 +35,13 @@ describe('BindingManager', () => {
   it('checks the switch receipt in the same transaction as the target, including concurrent redelivery', async () => {
     await bindingManager.bindUser('owner', 'device', 'Laptop');
     const digest = 'e'.repeat(64);
+    const previous = 'f'.repeat(64);
     const choose = (target: string) =>
-      bindingManager.selectDeviceThread('owner', 'device', target, () => true, undefined, digest);
+      bindingManager.selectDeviceThread('owner', 'device', target, () => true, undefined, digest, [previous]);
     expect(await Promise.all([choose('first'), choose('stale')])).toEqual([true, false]);
     expect(store.getDeviceThreadSelection('owner', 'device')).toEqual({ status: 'valid', threadId: 'first' });
     expect(store.hasThreadSwitchReceipt(digest)).toBe(true);
+    expect(store.hasThreadSwitchReceipt(previous)).toBe(true);
   });
 
   it('rejects queued card operations after the selected device is rebound to the same user', async () => {
