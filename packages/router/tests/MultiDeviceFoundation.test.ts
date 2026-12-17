@@ -39,27 +39,31 @@ describe('multi-device foundation durability and compatibility', () => {
     expect(store.getCardThreadEpoch('owner', 'device-b')).toBe(beforeEpoch);
   });
 
-  it.each(['switch', 'unbind', 'delete'] as const)('drains pending writes and immediately commits %s despite a long debounce', async action => {
+  it.each(['switch', 'unbind', 'last-unbind'] as const)('drains pending writes and immediately commits %s despite a long debounce', async action => {
     store = new JsonStore(file, 60_000); await store.initialize(); bindings = new BindingManager(store);
     const pending = store.setBindingCode('pending', { code: 'pending', deviceId: 'device-a', createdAt: Date.now(), expiresAt: Date.now() + 60_000 });
     if (action === 'switch') expect(await bindings.switchActiveDevice('owner', 'device-b')).toBe(true);
     else if (action === 'unbind') expect(await bindings.unbindDevice('owner', 'device-a')).toBe(true);
-    else await store.deleteUserBinding('owner');
+    else {
+      expect(await bindings.unbindDevice('owner', 'device-b')).toBe(true);
+      expect(await bindings.unbindDevice('owner', 'device-a')).toBe(true);
+    }
     await pending;
     const restored = new JsonStore(file, 0); await restored.initialize();
     expect(await restored.getBindingCode('pending')).toBeDefined();
     if (action === 'switch') expect(restored.getUserBinding('owner')?.activeDeviceId).toBe('device-b');
     else expect(restored.getUserByDeviceId('device-a')).toBeNull();
-    if (action === 'delete') expect(restored.getUserBinding('owner')).toBeNull();
+    if (action === 'last-unbind') expect(restored.getUserBinding('owner')).toBeNull();
     await restored.flush();
   });
 
-  it.each(['select', 'switch', 'unbind', 'delete'] as const)('preserves the entire authority snapshot when %s fails before replacement', async action => {
+  it.each(['select', 'switch', 'unbind', 'last-unbind'] as const)('preserves the entire authority snapshot when %s fails before replacement', async action => {
+    if (action === 'last-unbind') await bindings.unbindDevice('owner', 'device-b');
     const before = await fs.readFile(file, 'utf8');
     vi.spyOn(fs, 'rename').mockRejectedValueOnce(new Error('Synthetic rename failure'));
     const operation = action === 'select' ? bindings.selectDeviceThread('owner', 'device-b', 'new-thread')
       : action === 'switch' ? bindings.switchActiveDevice('owner', 'device-b')
-      : action === 'unbind' ? bindings.unbindDevice('owner', 'device-a') : store.deleteUserBinding('owner');
+      : bindings.unbindDevice('owner', 'device-a');
     await expect(operation).rejects.toThrow('Synthetic rename failure');
     expect(await fs.readFile(file, 'utf8')).toBe(before);
     expect((await bindings.getActiveDevice('owner'))?.deviceId).toBe('device-a');

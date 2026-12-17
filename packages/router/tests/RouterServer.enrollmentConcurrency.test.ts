@@ -99,7 +99,7 @@ describe('Router ownership and key enrollment concurrency', () => {
     await fs.rm(root, { recursive: true, force: true });
   });
 
-  it.each(['user', 'device'] as const)('revokes an in-flight automatic approval before %s unbind completes', async target => {
+  it('revokes an in-flight automatic approval before device unbind completes', async () => {
     const { key, payload } = await request();
     const gate = pauseInvalidation();
     const approving = track(router.automaticFileEnrollment.click(owner, card, payload));
@@ -107,8 +107,7 @@ describe('Router ownership and key enrollment concurrency', () => {
     const revoke = vi.fn(router.feishuLongConnHandler.onRevokeDevice!);
     router.feishuLongConnHandler.onRevokeDevice = revoke;
     const beforeUnbind = (deviceId: string) => router.feishuLongConnHandler.onRevokeDevice!(deviceId);
-    const unbinding = target === 'user' ? track(manual.unbindUser(owner, beforeUnbind))
-      : track(manual.unbindDevice(owner, device, beforeUnbind));
+    const unbinding = track(manual.unbindDevice(owner, device, beforeUnbind));
     // Let queued promise callbacks run while approval is paused after its epoch/auth checks.
     await new Promise<void>(resolve => setImmediate(resolve));
     expect(revoke).not.toHaveBeenCalled();

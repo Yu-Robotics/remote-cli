@@ -996,7 +996,7 @@ describe('RouterServer', () => {
       expect(JSON.parse(ws.send.mock.calls[0][0]).data.capabilities).toEqual({ streamingContext: true });
       await send(context);
       expect(mockFeishuHandler.updateStreamingMessage).toHaveBeenLastCalledWith(
-        'early-card', expect.any(Array), 'user-1', 'thread-9', '/workspace/project',
+        'early-card', expect.any(Array), 'user-1', 'thread-9', '/workspace/project', undefined, expect.any(Function),
       );
       expect(await mockFeishuHandler.setOnResolveThread.mock.calls[0][0]('early-card', 'user-1')).toMatchObject({ threadId: 'thread-1' });
       await send(context);
@@ -1006,7 +1006,7 @@ describe('RouterServer', () => {
       expect(mockFeishuHandler.updateStreamingMessage).toHaveBeenCalledTimes(2);
       await send({ type: 'stream', messageId: 'early-1', openId: 'user-1', streamType: 'tool_use', toolUse: { name: 'Read', id: 'read-1', input: {} } });
       for (const args of mockFeishuHandler.updateStreamingMessage.mock.calls) {
-        expect(args.slice(3)).toEqual(['thread-9', '/workspace/project']);
+        expect(args.slice(3)).toEqual(['thread-9', '/workspace/project', undefined, expect.any(Function)]);
       }
       await send({ type: 'response', messageId: 'early-1', openId: 'user-1', threadId: 'thread-1', success: true });
       expect(mockFeishuHandler.finalizeStreamingMessage.mock.calls.at(-1).slice(4, 6)).toEqual(['/workspace/project', 'thread-9']);
@@ -1034,7 +1034,7 @@ describe('RouterServer', () => {
       await send(context);
       await send({ type: 'stream', messageId: 'other-1', openId: 'user-1', chunk: 'Other reply' });
       expect(mockFeishuHandler.updateStreamingMessage).toHaveBeenLastCalledWith(
-        'other-card', expect.any(Array), 'user-1', 'thread-2', undefined,
+        'other-card', expect.any(Array), 'user-1', 'thread-2', undefined, undefined, expect.any(Function),
       );
     });
 
@@ -1192,7 +1192,7 @@ describe('RouterServer', () => {
       const finished = send({ type: 'response', messageId: 'queued-1', openId: 'user-1', success: true });
       await send({ type: 'stream', messageId: 'other-task', openId: 'user-1', chunk: 'Independent output' });
       expect(mockFeishuHandler.updateStreamingMessage).toHaveBeenCalledWith(
-        'other-card', expect.any(Array), 'user-1', undefined, undefined,
+        'other-card', expect.any(Array), 'user-1', undefined, undefined, undefined, expect.any(Function),
       );
       expect(mockFeishuHandler.finalizeStreamingMessage).not.toHaveBeenCalled();
       release('execution-card');
@@ -1337,7 +1337,7 @@ describe('RouterServer', () => {
       await send(started);
       await send({ type: 'stream', messageId: 'queued-1', openId: 'user-1', chunk: 'Visible output' });
       expect(mockFeishuHandler.updateStreamingMessage).toHaveBeenCalledWith(
-        'receipt-card', expect.any(Array), 'user-1', 'thread-2', '/workspace/project',
+        'receipt-card', expect.any(Array), 'user-1', 'thread-2', '/workspace/project', undefined, expect.any(Function),
       );
       expect(mockFeishuHandler.markQueueCardStarted).not.toHaveBeenCalled();
     });
@@ -2159,7 +2159,7 @@ describe('RouterServer', () => {
 
     expect(mockFeishuHandler.updateStreamingMessage).toHaveBeenLastCalledWith(
       'f1', [{ tag: 'markdown', content: 'Visible answer' }, { tag: 'hr' },
-        { tag: 'markdown', content: expect.stringMatching(/reasoning.*filtered/i) }], 'u1', undefined, undefined,
+        { tag: 'markdown', content: expect.stringMatching(/reasoning.*filtered/i) }], 'u1', undefined, undefined, undefined, expect.any(Function),
     );
     expect(JSON.stringify(mockFeishuHandler.updateStreamingMessage.mock.calls)).not.toContain('ENCRYPTED_REASONING');
   });

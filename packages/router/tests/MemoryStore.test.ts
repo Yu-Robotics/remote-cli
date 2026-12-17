@@ -152,32 +152,47 @@ describe('MemoryStore', () => {
       expect(store.getUserByDeviceId('dev_2')).toBe(openId);
     });
 
-    it('should delete user binding and device mappings', () => {
+    it('should unbind devices individually and remove an empty user binding', () => {
       const openId = 'ou_user_123';
       const binding = {
         openId,
-        devices: [{
-          deviceId: 'dev_1',
-          deviceName: 'Test-Device',
-          boundAt: Date.now(),
-          lastActiveAt: Date.now(),
-          isActive: true
-        }],
+        devices: [
+          {
+            deviceId: 'dev_1',
+            deviceName: 'Device-1',
+            boundAt: Date.now(),
+            lastActiveAt: Date.now(),
+            isActive: true
+          },
+          {
+            deviceId: 'dev_2',
+            deviceName: 'Device-2',
+            boundAt: Date.now(),
+            lastActiveAt: Date.now(),
+            isActive: false
+          }
+        ],
         activeDeviceId: 'dev_1',
         createdAt: Date.now(),
         updatedAt: Date.now()
       };
 
       store.setUserBinding(openId, binding);
-      store.deleteUserBinding(openId);
+      expect(store.unbindDevice(openId, 'dev_1')).toBe(true);
 
-      expect(store.getUserBinding(openId)).toBeNull();
       expect(store.getUserByDeviceId('dev_1')).toBeNull();
+      expect(store.getUserByDeviceId('dev_2')).toBe(openId);
+      expect(store.getUserBinding(openId)).toMatchObject({ activeDeviceId: 'dev_2' });
+      expect(store.getUserBinding(openId)?.devices).toHaveLength(1);
+      expect(store.getUserBinding(openId)?.devices[0].isActive).toBe(true);
+
+      expect(store.unbindDevice(openId, 'dev_2')).toBe(true);
+      expect(store.getUserBinding(openId)).toBeNull();
+      expect(store.getUserByDeviceId('dev_2')).toBeNull();
     });
 
-    it('should handle delete of non-existent user', () => {
-      // Should not throw
-      expect(() => store.deleteUserBinding('ou_nonexistent')).not.toThrow();
+    it('should return false when unbinding a missing device or user', () => {
+      expect(store.unbindDevice('ou_nonexistent', 'dev_1')).toBe(false);
     });
   });
 

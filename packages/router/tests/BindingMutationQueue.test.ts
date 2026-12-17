@@ -64,7 +64,7 @@ describe('binding mutation queues shared by store identity', () => {
         events.push('approval-end');
       }));
     await entered.promise;
-    const removal = track(second.unbindUser('synthetic-owner', async () => { events.push('revoke'); }));
+    const removal = track(second.unbindDevice('synthetic-owner', 'synthetic-device', async () => { events.push('revoke'); }));
     await new Promise<void>(resolve => setImmediate(resolve));
     expect(events).toEqual(['approval-start']);
     release.resolve();
@@ -73,10 +73,27 @@ describe('binding mutation queues shared by store identity', () => {
     expect(await first.getDeviceBinding('synthetic-device')).toBeNull();
   });
 
+  it('does not revoke a new binding while a previous device confirmation waits in the queue', async () => {
+    const epoch = first.getCardThreadEpoch('synthetic-owner', 'synthetic-device');
+    const entered = deferred(), release = gate();
+    const removal = track(first.unbindDevice('synthetic-owner', 'synthetic-device', async () => {
+      entered.resolve(); await release.promise;
+    }, epoch));
+    await entered.promise;
+    const rebound = track(second.bindUser('synthetic-owner', 'synthetic-device', 'Replacement'));
+    const revoke = vi.fn(async () => {});
+    const stale = track(first.unbindDevice('synthetic-owner', 'synthetic-device', revoke, epoch));
+    release.resolve();
+    await Promise.all([removal, rebound]);
+    expect(await stale).toBe(false);
+    expect(revoke).not.toHaveBeenCalled();
+    expect(await second.getDeviceBinding('synthetic-device')).toMatchObject({ openId: 'synthetic-owner' });
+  });
+
   it('checks a queued approval against the epoch after unbind and same-owner rebind', async () => {
     const epoch = first.getCardThreadEpoch('synthetic-owner', 'synthetic-device');
     const entered = deferred(), release = gate();
-    const removal = track(first.unbindUser('synthetic-owner', async () => {
+    const removal = track(first.unbindDevice('synthetic-owner', 'synthetic-device', async () => {
       entered.resolve(); await release.promise;
     }));
     await entered.promise;

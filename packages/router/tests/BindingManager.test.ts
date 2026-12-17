@@ -285,19 +285,23 @@ describe('BindingManager', () => {
   });
 
   describe('unbindDevice', () => {
-    it('should unbind a specific device', async () => {
+    it('should unbind a specific device and preserve the other device and schedule epoch', async () => {
       const openId = 'ou_test_user';
       await bindingManager.bindUser(openId, 'dev_1', 'Device-1');
       await bindingManager.bindUser(openId, 'dev_2', 'Device-2');
+      const remainingSchedule = bindingManager.getCardThreadEpoch(openId, 'dev_1', 'schedule');
 
       // Unbind second device
       const result = await bindingManager.unbindDevice(openId, 'dev_2');
       expect(result).toBe(true);
 
-      // Verify device removed
+      // Verify only the selected device was removed
       const binding = await bindingManager.getUserBinding(openId);
       expect(binding?.devices.length).toBe(1);
       expect(binding?.devices[0].deviceId).toBe('dev_1');
+      expect(await bindingManager.getDeviceBinding('dev_2')).toBeNull();
+      expect(await bindingManager.getDeviceBinding('dev_1')).toMatchObject({ openId });
+      expect(bindingManager.getCardThreadEpoch(openId, 'dev_1', 'schedule')).toBe(remainingSchedule);
     });
 
     it('should promote first device when active device is unbound', async () => {
@@ -360,33 +364,6 @@ describe('BindingManager', () => {
       expect(binding2?.openId).toBe(openId);
       expect(binding1?.devices.some(d => d.deviceId === 'dev_1')).toBe(true);
       expect(binding2?.devices.some(d => d.deviceId === 'dev_2')).toBe(true);
-    });
-  });
-
-  describe('unbindUser', () => {
-    it('should successfully unbind all user devices', async () => {
-      const openId = 'ou_test_user';
-      await bindingManager.bindUser(openId, 'dev_1', 'Device-1');
-      await bindingManager.bindUser(openId, 'dev_2', 'Device-2');
-
-      await bindingManager.unbindUser(openId);
-
-      // Verify user binding is removed
-      const userBinding = await bindingManager.getUserBinding(openId);
-      expect(userBinding).toBeNull();
-
-      // Verify device bindings are also removed
-      const deviceBinding1 = await bindingManager.getDeviceBinding('dev_1');
-      const deviceBinding2 = await bindingManager.getDeviceBinding('dev_2');
-      expect(deviceBinding1).toBeNull();
-      expect(deviceBinding2).toBeNull();
-    });
-
-    it('should ignore unbound user', async () => {
-      const openId = 'ou_unbound_user';
-
-      // Should not throw error
-      await expect(bindingManager.unbindUser(openId)).resolves.not.toThrow();
     });
   });
 

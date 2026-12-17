@@ -86,20 +86,23 @@ export class MemoryStore {
     return this.deviceToUserMap.get(deviceId) || null;
   }
 
-  /**
-   * Delete user binding
-   * @param openId Feishu user open_id
-   */
-  deleteUserBinding(openId: string): void {
+  /** Remove one device and promote a replacement active device when needed. */
+  unbindDevice(openId: string, deviceId: string): boolean {
     const binding = this.userBindings.get(openId);
-    if (binding) {
-      this.userBindings.delete(openId);
-
-      // Remove all device mappings
-      for (const device of binding.devices) {
-        this.deviceToUserMap.delete(device.deviceId);
+    const deviceIndex = binding?.devices.findIndex(device => device.deviceId === deviceId) ?? -1;
+    if (!binding || deviceIndex < 0) return false;
+    const devices = binding.devices.filter(device => device.deviceId !== deviceId).map(device => ({ ...device }));
+    if (this.deviceToUserMap.get(deviceId) === openId) this.deviceToUserMap.delete(deviceId);
+    if (devices.length === 0) this.userBindings.delete(openId);
+    else {
+      let activeDeviceId = binding.activeDeviceId;
+      if (activeDeviceId === deviceId) {
+        devices[0] = { ...devices[0], isActive: true };
+        activeDeviceId = devices[0].deviceId;
       }
+      this.userBindings.set(openId, { ...binding, devices, activeDeviceId, updatedAt: Date.now() });
     }
+    return true;
   }
 
   /**

@@ -1,3 +1,5 @@
+import { randomUUID } from 'crypto';
+
 /** Only these fixed prefixes can be dispatched by a command card. */
 interface Choice {
   id?: string;
@@ -9,6 +11,8 @@ interface Choice {
 
 const choice = (command: string, label: string, input?: Choice['input'], confirm?: string): Choice =>
   ({ command, label, input, confirm });
+const unbindChoice = choice('/device unbind', 'Unbind one device', 'Device ID or index');
+type Selection = Choice & { unbind?: { deviceId: string; token: string; expires: number } };
 
 const groups = {
   Workspace: [
@@ -66,8 +70,7 @@ const groups = {
   ],
   Devices: [
     choice('/device list', 'My devices'), choice('/thread', 'Threads'),
-    choice('/device unbind', 'Unbind one device', 'Device ID or index'), choice('/bind', 'Bind device', 'Binding code'),
-    choice('/unbind', 'Unbind all devices', undefined, 'Remove all your device bindings?'),
+    unbindChoice, choice('/bind', 'Bind device', 'Binding code'),
   ],
   'Help and tips': [
     choice('/help', 'Command reference'), choice('/tips next', 'Read next tip'), choice('/tips list', 'Browse topics'),
@@ -121,12 +124,26 @@ export const commandMenuHeader = { template: 'blue', title: plain('Remote CLI co
 
 export class CommandMenu {
   private path: Page[] = [];
-  private selected?: Choice;
+  private selected?: Selection;
+  private closed = false;
   private revision = 0;
   private pendingView: Promise<void> = Promise.resolve();
   private readonly pendingReads = new Set<string>();
 
-  constructor(private readonly target: string, private readonly devices: ReadonlyArray<{ deviceId: string; deviceName: string }> = []) {}
+  constructor(private readonly target: string, private readonly devices: ReadonlyArray<{ deviceId: string; deviceName: string }> = [],
+    private readonly unbindOnly?: { index?: number }) {
+    if (unbindOnly) this.selected = unbindOnly.index === undefined ? unbindChoice : this.reviewUnbind(unbindOnly.index);
+  }
+
+  private reviewUnbind(index: number): Selection {
+    const device = this.devices[index];
+    if (!device?.deviceId || /\s/.test(device.deviceId)) throw new Error('Select a device from this menu.');
+    return {
+      command: unbindChoice.command, label: 'Confirm device removal',
+      confirm: `Unbind ${device.deviceName} (${index + 1})? Scheduled tasks on this device will stop. Rebinding will not resume them.`,
+      unbind: { deviceId: device.deviceId, token: randomUUID(), expires: Date.now() + 5 * 60_000 },
+    };
+  }
 
   private entries(): MenuEntry[] {
     const page = this.path.at(-1);
@@ -149,12 +166,14 @@ export class CommandMenu {
   }
 
   render(): any[] {
+    if (this.closed) return [{ tag: 'div', text: plain('This card is closed. Use /unbind or /skills to start again.') }];
     const elements: any[] = [{ tag: 'div', text: plain(this.target) }];
     if (this.selected) {
-      const { label, command, confirm, input } = this.selected;
+      const { label, command, confirm, input, unbind } = this.selected;
       elements.push({ tag: 'div', text: plain(label + '  ' + command.trim()) });
       if (confirm) elements.push({ tag: 'div', text: plain(confirm) });
-      const run = this.button(input ? 'Submit' : 'Confirm', 'run', undefined, true);
+      const run = unbind ? this.button('Unbind this device', 'confirm_unbind', unbind.token, true)
+        : this.button(isDevicePicker(command) ? 'Review' : input ? 'Submit' : 'Confirm', 'run', undefined, true);
       if (input) {
         const field = (name: string, hint: string) => ({ tag: 'input', name, label: plain(hint), placeholder: plain(hint), required: true });
         const fields: any[] = [field('argument', input)];
@@ -171,7 +190,7 @@ export class CommandMenu {
         if (isScheduleCreation(command)) fields.push(field('prompt', 'Task to run'));
         elements.push({ tag: 'form', name: 'command_parameters', elements: [...fields, run] });
       } else elements.push(run);
-      elements.push(this.button('Back', 'back'));
+      elements.push(this.button(this.unbindOnly || unbind ? 'Cancel' : 'Back', 'back'));
       return elements;
     }
     elements.push({ tag: 'markdown', content: '**' + (this.path.map(page => page.title).join(' › ') || 'Quick access') + '**' });
@@ -188,6 +207,7 @@ export class CommandMenu {
     update: (elements: any[]) => Promise<void>, execute: (command: string) => Promise<void>): Promise<string> {
     // Serialize card patches, including a click received while Feishu is acknowledging the previous patch.
     const change = this.pendingView.then(async () => {
+      if (this.closed) throw new Error('This card is closed. Use /unbind or /skills to start again.');
       if (!Number.isSafeInteger(action.rev) || action.rev! < 0 || action.rev! > this.revision) throw new Error('Invalid menu control.');
       if (action.rev !== this.revision) {
         await update(this.render());
@@ -212,23 +232,34 @@ export class CommandMenu {
           if (item.choice.input || item.choice.confirm) this.selected = item.choice;
           else command = item.choice.command;
         }
+      } else if (this.selected?.unbind) {
+        const pending = this.selected.unbind;
+        if (action.op !== 'confirm_unbind' || action.value !== pending.token || Date.now() >= pending.expires) {
+          throw new Error('Invalid or expired confirmation. Use /unbind to start again.');
+        }
+        command = unbindChoice.command + ' ' + pending.deviceId;
+        this.selected = undefined;
       } else if (action.op === 'run' && this.selected) {
         if (isDevicePicker(this.selected.command)) {
           const selected = (form as { argument?: unknown } | null)?.argument;
-          const device = typeof selected === 'string' && /^(0|[1-9]\d*)$/.test(selected) ? this.devices[Number(selected)] : undefined;
-          if (!device || /\s/.test(device.deviceId)) throw new Error('Select a device from this menu.');
-          command = this.selected.command + ' ' + device.deviceId;
-        } else command = buildCommand(this.selected, form);
-        this.selected = undefined;
+          if (typeof selected !== 'string' || !/^(0|[1-9]\d*)$/.test(selected)) throw new Error('Select a device from this menu.');
+          this.selected = this.reviewUnbind(Number(selected));
+        } else {
+          command = buildCommand(this.selected, form);
+          this.selected = undefined;
+        }
       } else throw new Error('This command is unavailable.');
       if (action.op === 'choose' && command && repeatableViews.has(command)) {
         if (this.pendingReads.has(command)) return { notice: 'This view is already opening.' };
         this.pendingReads.add(command);
         return { command, read: true };
       }
+      // Never offer the pre-removal device snapshot again after a confirmation.
+      this.closed = (!!this.unbindOnly && !this.selected) || action.op === 'confirm_unbind';
       this.revision++;
       try { await update(this.render()); }
       catch {
+        this.closed = false;
         this.path = previous.path;
         this.selected = previous.selected;
         this.revision--;

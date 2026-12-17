@@ -207,6 +207,35 @@ function renderFiles(files: DiffFile[], statusTitle: string): FeishuCardElement[
   return panels;
 }
 
+function copyableDiffLines(element: FeishuCardElement): string[] | undefined {
+  if (element?.tag !== 'markdown' || typeof element.content !== 'string') return undefined;
+  const match = /^\*\*Copyable diff preview(?: \(partial\))?\*\*\n(`{3,})diff\n([\s\S]*)\n\1$/.exec(element.content);
+  return match?.[2].split('\n');
+}
+
+/** Remove generated colored duplicates while preserving their exact copyable previews. */
+export function stripRedundantDiffColors(elements: FeishuCardElement[]): FeishuCardElement[] {
+  let changed = false;
+  const result: FeishuCardElement[] = [];
+  for (const [index, element] of elements.entries()) {
+    const lines = copyableDiffLines(elements[index + 1]);
+    if (lines && element?.tag === 'markdown' && element.content === lines.map(coloredLine).join('\n')) {
+      changed = true;
+      continue;
+    }
+    if (Array.isArray(element?.elements)) {
+      const nested = stripRedundantDiffColors(element.elements);
+      if (nested !== element.elements) {
+        result.push({ ...element, elements: nested });
+        changed = true;
+        continue;
+      }
+    }
+    result.push(element);
+  }
+  return changed ? result : elements;
+}
+
 export function createDiffPanels(diff: string, title: string, fallbackPath = 'Changes'): FeishuCardElement[] {
   return renderFiles(parseFiles(diff, fallbackPath), title);
 }

@@ -360,6 +360,8 @@ text, and retains that format for later updates and thread-button refreshes.
 Other cards keep their normal formatting. Older CLIs remain compatible;
 this fallback requires only a Router upgrade.
 
+Router 1.6.348 keeps the usual response card limits. When Feishu rejects a page with `230099` and `ErrCode 200800`, the Router first tries to split that page. If needed, it removes duplicate diff coloring while keeping the copyable preview, then simplifies the formatting. If earlier details still fail, it tries to send the final answer on a separate card with a notice about the omitted details.
+
 Router 1.6.92 requires successful recovery-notice delivery before acknowledging
 reuse of a surviving card. A failed update can retry within the same recovery
 round without duplicating the notice. Update-failure logs correlate affected cards using pseudonymous identifiers
@@ -1121,7 +1123,9 @@ Send `/device` or `/device list` to open a Device settings card on desktop or mo
 
 Device-list controls expire after one hour or a Router restart; changed ownership, revocation or an external device/thread selection requires reopening `/device`. Unknown or expired old controls cannot grant a new target. Slow updates acknowledge pending work; unconfirmed card updates require checking a fresh `/device` card. Card creation failure retains the text list and `/thread` guidance.
 
-Typed `/device <index|id>` and `/device switch <index|id>` remain compatibility fallbacks, including selection of offline devices. `/device unbind` and scoped `/skills` retain their behavior; **Devices / Your devices / Unbind one device** still resolves a displayed name to its original device ID. **Devices / Threads** opens the unified manager. This Router-only UI change requires no CLI upgrade, changes no authentication or storage schema, and does not migrate tasks, files or sessions. Switching preserves original reply routes.
+Typed `/device <index|id>` and `/device switch <index|id>` remain compatibility fallbacks, including selection of offline devices. **Devices / Threads** opens the unified manager. This Router-only UI change requires no CLI upgrade, changes no authentication or storage schema, and does not migrate tasks, files or sessions. Switching preserves original reply routes.
+
+**Upgrade the Router to 1.6.348 before using `/unbind`.** Older Routers immediately remove every binding for your account, even for `/unbind 2`. The updated Router removes the bulk action and rejects arguments to `/unbind`. Open `/unbind` or **Devices / Your devices / Unbind one device** in `/skills` to choose a device by name. You can also use `/device unbind 2` for device number 2 or supply its full ID. Check the device name and confirm within five minutes. Unbinding stops that device's scheduled tasks. Rebinding does not resume them. Other devices keep their bindings and schedules.
 
 ## Unified devices and threads
 

@@ -554,12 +554,13 @@ remote-cli stop
 | `/cd [dir]` | Browse directories as a card, or change directory directly with a path |
 | `/backend` | Open backend settings; click a backend to switch immediately, defaulting to Current thread |
 | `/bind <码>` | 绑定新设备 |
-| `/unbind` | 解绑所有设备 |
+| `/unbind` | Choose one device to review on Router 1.6.348 or later. Earlier Routers immediately unbind every device. |
+| `/device unbind <index-or-id>` | Review one device by its number or full ID and confirm on the card |
 | `/device` | 列出绑定设备及其连接状态，或切换设备 |
 
 In Feishu, send `/skills` to open the command card. Quick access opens controls for directories, models, backends, queues, files, and schedules. Select `/schedule` and then `list` to view schedules, `cron` to fill out a recurring task, or `cleanup` then `review` to inspect legacy schedules. Parent buttons open submenus. Back returns one level. Device, thread, queue, and other multi-part commands follow the same pattern. Choose **Settings / Installed backend skills** or send `/skills list` for the backend skill list. The Slides entry requires a backend that provides a `/slides` extension.
 
-Choose **Devices / Threads** to select a device and thread together. **Devices / Your devices / Unbind one device** retains the name-based device picker for unbinding. **Settings / Delegated workers** includes per-backend context reset, **Workspace / Saved sessions** includes browsing and confirmation, and **Help and tips** includes topics and subscription controls. Session operations use the tokens shown by the original session list or confirmation.
+Choose **Devices / Threads** to select a device and thread together. **Devices / Your devices / Unbind one device** lets you choose a device by name and confirm its removal. **Settings / Delegated workers** includes per-backend context reset, **Workspace / Saved sessions** includes browsing and confirmation, and **Help and tips** includes topics and subscription controls. Session operations use the tokens shown by the original session list or confirmation.
 
 A Feishu bot menu that sends `/skills` opens the same card. For an event-based menu, subscribe to `application.bot.menu_v6` and use the event key `skills`. Enable `card.action.trigger` for card controls.
 
@@ -2162,6 +2163,8 @@ From CLI 1.6.165, Pi connection and detach confirmations exclude simultaneous se
 
 Streaming response cards and every continuation card keep their thread heading visible while text and tools are still arriving. With both CLI and Router 1.6.113 or newer, the CLI sends the actual thread name and working directory before backend output starts. A newly created card may briefly show `Resolving thread...` until the CLI confirms the context. This uses an optional negotiated capability: older peers remain compatible, but an older CLI may only supply the thread name in its final response.
 
+Router 1.6.348 keeps the usual response card limits. When Feishu rejects a page with `230099` and `ErrCode 200800`, the Router first tries to split that page. If needed, it removes duplicate diff coloring while keeping the copyable preview, then simplifies the formatting. If earlier details still fail, it tries to send the final answer on a separate card with a notice about the omitted details.
+
 ### Backend 切换
 
 Backend 选择同时支持全局模式和按线程模式：
@@ -2642,7 +2645,7 @@ Rate-limited binding requests return HTTP 429 with `Retry-After`. Admission uses
 - 每台设备基于机器硬件生成**唯一 ID**
 - 绑定码**5 分钟后过期**
 - 每个用户只能控制**自己绑定的设备**
-- 随时解绑：在飞书中发送 `/unbind`
+- On Router 1.6.348 or later, use `/unbind` in Feishu to choose one device, review the warning and confirm.
 
 ## 常见已知行为
 
@@ -3087,7 +3090,9 @@ Send `/device` or `/device list` to open a Device settings card on desktop or mo
 
 Device-list controls expire after one hour or a Router restart; changed ownership, revocation or an external device/thread selection requires reopening `/device`. Unknown or expired old controls cannot grant a new target. Slow updates acknowledge pending work; unconfirmed card updates require checking a fresh `/device` card. Card creation failure retains the text list and `/thread` guidance.
 
-Typed `/device <index|id>` and `/device switch <index|id>` remain compatibility fallbacks, including selection of offline devices. `/device unbind` and scoped `/skills` retain their behavior; **Devices / Your devices / Unbind one device** still resolves a displayed name to its original device ID. **Devices / Threads** opens the unified manager. This Router-only UI change requires no CLI upgrade, changes no authentication or storage schema, and does not migrate tasks, files or sessions. Switching preserves original reply routes.
+Typed `/device <index|id>` and `/device switch <index|id>` remain compatibility fallbacks, including selection of offline devices. **Devices / Threads** opens the unified manager. This Router-only UI change requires no CLI upgrade, changes no authentication or storage schema, and does not migrate tasks, files or sessions. Switching preserves original reply routes.
+
+**Upgrade the Router to 1.6.348 before using `/unbind`.** Older Routers immediately remove every binding for your account, even for `/unbind 2`. The updated Router removes the bulk action and rejects arguments to `/unbind`. Open `/unbind` or **Devices / Your devices / Unbind one device** in `/skills` to choose a device by name. You can also use `/device unbind 2` for device number 2 or supply its full ID. Check the device name and confirm within five minutes. Unbinding stops that device's scheduled tasks. Rebinding does not resume them. Other devices keep their bindings and schedules.
 
 ## Unified devices and threads
 

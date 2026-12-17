@@ -90,16 +90,52 @@ describe('Router durable selected-thread integration', () => {
     return { server, store, feishu, bindings: (server as any).bindingManager };
   }
 
-  async function startLegacy(server: RouterServer, deviceId = 'device-a'): Promise<SyntheticSocket> {
+  async function startLegacy(server: RouterServer, deviceId = 'device-a', capabilities?: Record<string, boolean>): Promise<SyntheticSocket> {
     const http = createHttpServer();
     httpServers.push(http);
     (server as any).setupWebSocket(http);
     const socket = new SyntheticSocket();
     sockets.push(socket);
     (server as any).wss.emit('connection', socket, { socket: { remoteAddress: 'synthetic' } });
-    await socket.receive({ type: MessageType.BINDING_REQUEST, data: { deviceId } });
+    await socket.receive({ type: MessageType.BINDING_REQUEST, data: { deviceId, capabilities } });
     return socket;
   }
+
+  it.each([true, false])('acknowledges a rejected history only after the separate final answer is confirmed (%s)', async delivered => {
+    const context = await createRouter();
+    await context.bindings.bindUser('user-a', 'device-a', 'Laptop');
+    const socket = await startLegacy(context.server, 'device-a', { taskRecovery: true });
+    const { feishu } = context;
+    const error = { code: 230099, msg: 'ext=ErrCode: 200800; ErrMsg: rejected' };
+    const patch = vi.fn().mockResolvedValue(error);
+    const create = vi.fn().mockResolvedValue(delivered ? { code: 0, data: { message_id: 'answer-card' } } : error);
+    feishu.client = { im: { message: { patch, create } } };
+    feishu.finalizeStreamingMessage.mockImplementation(FeishuLongConnHandler.prototype.finalizeStreamingMessage);
+    await feishu.onStartStreaming('card-task', 'user-a', 'root-card', 'device-a', 'default-id');
+    const stream = (context.server as any).streamingMessages.get(executionKey('device-a', 'card-task'));
+    stream.elements = [{ tag: 'collapsible_panel', element_id: 'tc_1',
+      elements: [{ tag: 'markdown', content: 'Earlier tool history' }] }];
+    stream.currentTextContent = 'Original final answer';
+    const response = { type: 'response', messageId: 'card-task', openId: 'user-a', threadId: 'default-id',
+      success: true, output: 'Unfiltered backend transcript' };
+    await socket.receive(response);
+    const receipts = () => socket.sent.filter(item => item.type === 'task_result_ack' && item.messageId === 'card-task');
+    expect(receipts()).toHaveLength(delivered ? 1 : 0);
+    expect(create).toHaveBeenCalledOnce();
+    const content = create.mock.calls[0][0].data.content;
+    expect(content).toContain('Original final answer');
+    expect(content).not.toMatch(/Earlier tool history|Unfiltered backend transcript|Task status recovered/);
+    expect(feishu.sendMessage).not.toHaveBeenCalled();
+    if (delivered) {
+      expect(await (context.server as any).resolveCardThread('answer-card', 'user-a'))
+        .toEqual({ threadId: 'default-id', deviceId: 'device-a' });
+      await socket.receive(response);
+      expect(receipts()).toHaveLength(2);
+      expect(create).toHaveBeenCalledOnce();
+    } else {
+      expect((context.server as any).isCompletedTask('card-task', 'device-a')).toBe(false);
+    }
+  });
 
   it.each(['/device switch device-b', '/device 2'])('preserves legacy typed switching and original reply routes with %s', async command => {
     const context = await createRouter();
@@ -1088,10 +1124,10 @@ describe('Router durable selected-thread integration', () => {
     expect(JSON.parse(await fs.readFile(storePath, 'utf8')).userBindings['user-a'].devices[0].selectedThreadId).toBe('next');
   });
 
-  it.each(['switch', 'unbind', 'unbind-all', 'revoke', 'enroll'])('keeps %s invalidation across Router recreation', async action => {
+  it.each(['switch', 'unbind', 'unbind-last', 'revoke', 'enroll'])('keeps %s invalidation across Router recreation', async action => {
     const first = await createRouter();
     await first.bindings.bindUser('user-a', 'device-a', 'A');
-    await first.bindings.bindUser('user-a', 'device-b', 'B');
+    if (action !== 'unbind-last') await first.bindings.bindUser('user-a', 'device-b', 'B');
     await register(first, 'old-card');
     const lateFence = (first.server as any).selections.capture('user-a', 'device-a');
     if (action === 'switch') {
@@ -1102,8 +1138,7 @@ describe('Router durable selected-thread integration', () => {
       const { publicKey } = generateKeyPairSync('ed25519');
       await first.feishu.onApproveDeviceKey('user-a', 'device-a', publicKey.export({ type: 'spki', format: 'pem' }).toString());
     } else {
-      if (action === 'unbind') await first.bindings.unbindDevice('user-a', 'device-a');
-      else await first.bindings.unbindUser('user-a');
+      await first.bindings.unbindDevice('user-a', 'device-a');
       await first.bindings.bindUser('user-a', 'device-a', 'A');
       await first.bindings.switchActiveDevice('user-a', 'device-a');
     }
@@ -1578,6 +1613,66 @@ describe('Router durable selected-thread integration', () => {
     expect(context.store.getUserBinding('user-a').activeDeviceId).toBe('device-a');
   });
 
+  function unbindCard(context: Awaited<ReturnType<typeof createRouter>>) {
+    const cardId = 'unbind-card';
+    let elements: any[] = [];
+    const api = context.feishu.client.im.message;
+    vi.spyOn(api, 'create').mockImplementation(async ({ data }: any) => {
+      elements = JSON.parse(data.content).body.elements;
+      return { code: 0, data: { message_id: cardId } };
+    });
+    vi.spyOn(api, 'patch').mockImplementation(async ({ data }: any) => {
+      elements = JSON.parse(data.content).body.elements;
+      return { code: 0 };
+    });
+    return async (label: string, argument?: string) => {
+      const fields = elements.flatMap(item => item.tag === 'form' ? item.elements : item);
+      const value = fields.find(item => item.text?.content === label).behaviors[0].value;
+      return context.feishu.handleCardAction({ operator: { open_id: 'user-a' }, context: { open_message_id: cardId },
+        action: { value, form_value: argument === undefined ? undefined : { argument } } });
+    };
+  }
+
+  it.each([0, 1])('keeps the other device and its schedules when confirming only device %i', async index => {
+    const context = await createRouter();
+    const ids = ['device-a', 'device-b'];
+    const target = ids[index], kept = ids[1 - index];
+    for (const id of ids) await context.bindings.bindUser('user-a', id, 'Laptop');
+    const epoch = context.store.getCardThreadEpoch('user-a', kept, 'schedule');
+    expect(epoch).toBeTruthy();
+    const revoke = vi.spyOn(context.feishu, 'onRevokeDevice');
+    const press = unbindCard(context);
+    for (const command of ['/unbind 2', '/unbind all', '/unbindall', '/device unbind 2 1']) await text(context, command);
+    expect(context.feishu.client.im.message.create).not.toHaveBeenCalled();
+    await text(context, '/unbind');
+    await press('Review', String(index));
+    expect(revoke).not.toHaveBeenCalled();
+    expect(context.store.getUserBinding('user-a')?.devices).toHaveLength(2);
+    await press('Unbind this device');
+    expect(revoke.mock.calls).toEqual([[target]]);
+    const restored = await createRouter();
+    expect(restored.store.getUserByDeviceId(target)).toBeNull();
+    expect(restored.store.getCardThreadEpoch('user-a', target, 'schedule')).toBe('');
+    expect(restored.store.getUserBinding('user-a')).toMatchObject({
+      activeDeviceId: kept, devices: [{ deviceId: kept, isActive: true }],
+    });
+    expect(restored.store.getUserByDeviceId(kept)).toBe('user-a');
+    expect(restored.store.getCardThreadEpoch('user-a', kept, 'schedule')).toBe(epoch);
+  });
+
+  it('never revokes a replacement binding using the old device confirmation', async () => {
+    const context = await createRouter();
+    await context.bindings.bindUser('user-a', 'device-a', 'Desktop');
+    const press = unbindCard(context);
+    await text(context, '/device unbind 1');
+    const revoke = vi.spyOn(context.feishu, 'onRevokeDevice');
+    await context.bindings.unbindDevice('user-a', 'device-a');
+    await context.bindings.bindUser('user-a', 'device-a', 'Desktop');
+    expect(await press('Unbind this device')).toMatchObject({ toast: { type: 'error' } });
+    expect(revoke).not.toHaveBeenCalled();
+    expect(context.store.getUserByDeviceId('device-a')).toBe('user-a');
+  });
+
   it('uses stable alias selectors and removes metadata only after durable unbind', async () => {
     const context = await createRouter();
     await context.bindings.bindUser('user-a', 'device-a', 'Device');
@@ -1592,7 +1687,10 @@ describe('Router durable selected-thread integration', () => {
     expect(context.store.getCardThreadEpoch('user-a', 'device-a')).toBe(epoch);
     await text(context, `/device alias-clear ${suffix}`);
     expect(display.label('user-a', 'device-a')).toContain(suffix);
+    const press = unbindCard(context);
     await text(context, '/device unbind device-a');
+    expect(display.get('user-a', 'device-a')).toBeDefined();
+    await press('Unbind this device');
     expect(display.get('user-a', 'device-a')).toBeUndefined();
     expect(context.store.getUserByDeviceId('device-a')).toBeNull();
   });

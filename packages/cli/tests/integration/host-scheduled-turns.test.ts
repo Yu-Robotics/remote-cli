@@ -350,7 +350,7 @@ async function fixture(root: string, backend: Backend, executorFactory?: Executo
         expect(store.getCardThreadEpoch(openId, deviceId, 'schedule')).toBe(scheduleEpoch);
       },
       droppedAcks, resultAttempts, dropScheduleAcks: (drop: boolean) => { loseScheduleAcks = drop; },
-      rebind: async () => { await store.deleteUserBinding(openId); await bind(otherOwner); },
+      rebind: async () => { expect(await store.unbindDevice(openId, deviceId)).toBe(true); await bind(otherOwner); },
       get ws() { return client!; },
       holdReply: () => (replyGate = latch()),
       replaceSelection: (replacement: string) => writeFile(selection(thread.id), replacement),

@@ -483,20 +483,6 @@ export class JsonStore {
     return removed;
   }
 
-  async deleteUserBinding(openId: string): Promise<void> {
-    await this.commitQueued(current => {
-      const binding = current.userBindings[openId];
-      if (!binding) return undefined;
-      const deviceToUserMap = { ...current.deviceToUserMap };
-      for (const device of binding.devices) {
-        if (deviceToUserMap[device.deviceId] === openId) delete deviceToUserMap[device.deviceId];
-      }
-      const userBindings = { ...current.userBindings };
-      delete userBindings[openId];
-      return this.withCardThreads({ ...current, userBindings, deviceToUserMap });
-    });
-  }
-
   private withCardThreads(current: StoreData, invalidate?: Set<string>): StoreData {
     return { ...current, cardThreads: reconcileCardThreads(current.cardThreads, current.userBindings,
       current.deviceToUserMap, invalidate) };

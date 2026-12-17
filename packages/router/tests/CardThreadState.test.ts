@@ -83,14 +83,14 @@ describe('durable card associations', () => {
     expect((await reload(filename)).getCardThread('late-card')).toBeUndefined();
   });
 
-  it.each(['unbind', 'unbind-all', 'revoke'])('persists %s invalidation independently of Router callbacks', async action => {
+  it.each(['unbind', 'revoke'])('persists %s invalidation independently of Router callbacks', async action => {
     await bindings.bindUser('user-a', 'device-b', 'B');
+    const remainingSchedule = store.getCardThreadEpoch('user-a', 'device-b', 'schedule');
     const old = entry();
     await store.setCardThread('card-a', old);
     if (action === 'revoke') await store.invalidateDeviceCards('device-a');
     else {
-      if (action === 'unbind') await bindings.unbindDevice('user-a', 'device-a');
-      else await bindings.unbindUser('user-a');
+      await bindings.unbindDevice('user-a', 'device-a');
       await bindings.bindUser('user-a', 'device-a', 'A');
     }
     await store.setCardThread('late-card', old);
@@ -98,6 +98,8 @@ describe('durable card associations', () => {
     expect(loaded.getCardThread('card-a')).toBeUndefined();
     expect(loaded.getCardThread('late-card')).toBeUndefined();
     expect(loaded.getCardThreadEpoch('user-a', 'device-a')).not.toBe(old.epoch);
+    expect(loaded.getUserByDeviceId('device-b')).toBe('user-a');
+    expect(loaded.getCardThreadEpoch('user-a', 'device-b', 'schedule')).toBe(remainingSchedule);
   });
 
   it('preserves original cards and both epochs through A-B-A selection and restart', async () => {

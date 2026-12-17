@@ -89,7 +89,52 @@ describe('Feishu command menu', () => {
     expect(picker).toMatchObject({ tag: 'select_static', options: [{ text: { content: 'Laptop (1)' }, value: '0' }] });
     await expect(click(3, 'run', undefined, { argument: '2-other' })).rejects.toThrow();
     await click(3, 'run', undefined, { argument: '0' });
+    expect(run).not.toHaveBeenCalled();
+    expect(JSON.stringify(menu.render())).toContain('Unbind Laptop (1)? Scheduled tasks on this device will stop.');
+    const confirm = menu.render().find(item => item.text?.content === 'Unbind this device').behaviors[0].value;
+    await expect(click(4, 'run', undefined, { argument: '0' })).rejects.toThrow('Invalid or expired');
+    await expect(click(4, 'confirm_unbind', 'wrong')).rejects.toThrow('Invalid or expired');
+    await expect(click(3, confirm.op, confirm.value)).resolves.toContain('refreshed');
+    expect(run).not.toHaveBeenCalled();
+    await click(confirm.rev, confirm.op, confirm.value, { argument: '2-other' });
+    await expect(click(confirm.rev, confirm.op, confirm.value)).rejects.toThrow('closed');
     expect(run.mock.calls).toEqual([['/device unbind 2-original']]);
+  });
+
+  it('removes the all-devices action from the Devices menu and rejects old controls', async () => {
+    const { menu, click, run } = fixture();
+    await click(0, 'group', 'Devices');
+    expect(JSON.stringify(menu.render())).not.toMatch(/Unbind all|\/unbind/);
+    await expect(click(1, 'choose', '/unbind')).rejects.toThrow('Choose an available command');
+    await expect(click(1, 'run')).rejects.toThrow('unavailable');
+    expect(run).not.toHaveBeenCalled();
+  });
+
+  it('expires a device confirmation after five minutes and closes the standalone card on cancel', async () => {
+    vi.useFakeTimers();
+    try {
+      const menu = new CommandMenu('Devices', [{ deviceName: 'Laptop', deviceId: 'device-a' }], { index: 0 });
+      const { update, run } = fixture();
+      const confirm = menu.render().find(item => item.text?.content === 'Unbind this device').behaviors[0].value;
+      vi.advanceTimersByTime(5 * 60_000);
+      await expect(menu.click(confirm, undefined, update, run)).rejects.toThrow('expired');
+      await menu.click({ rev: 0, op: 'back' }, undefined, update, run);
+      await expect(menu.click(confirm, undefined, update, run)).rejects.toThrow('closed');
+      expect(run).not.toHaveBeenCalled();
+    } finally { vi.useRealTimers(); }
+  });
+
+  it('requires a successful card update and consumes a confirmation once across concurrent clicks', async () => {
+    const { update, run } = fixture();
+    const menu = new CommandMenu('Devices', [{ deviceName: 'Laptop', deviceId: 'device-a' }], {});
+    await menu.click({ rev: 0, op: 'run' }, { argument: '0' }, update, run);
+    const confirm = menu.render().find(item => item.text?.content === 'Unbind this device').behaviors[0].value;
+    update.mockRejectedValueOnce(new Error('patch failed'));
+    await expect(menu.click(confirm, undefined, update, run)).rejects.toThrow('Could not update');
+    expect(run).not.toHaveBeenCalled();
+    const attempts = await Promise.allSettled([menu.click(confirm, undefined, update, run), menu.click(confirm, undefined, update, run)]);
+    expect(attempts.map(a => a.status)).toEqual(['fulfilled', 'rejected']);
+    expect(run.mock.calls).toEqual([['/device unbind device-a']]);
   });
 
   it('offers Threads instead of Switch device and rejects stale switch choices', async () => {

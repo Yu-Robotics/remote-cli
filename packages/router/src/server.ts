@@ -2029,7 +2029,8 @@ export class RouterServer {
         openId,
         streamData.threadName,
         streamData.cwd,
-        ...(streamData.activity ? [streamData.activity] as const : [])
+        streamData.activity,
+        () => this.canDispatchStreamOutput(messageId, streamData)
       );
     } while (streamData.updatePending);
   }
@@ -2414,7 +2415,7 @@ export class RouterServer {
         streamData.elements,
         openId,
         streamData.threadName,
-        streamData.cwd
+        streamData.cwd, undefined, () => this.canDispatchStreamOutput(messageId, streamData)
       );
       streamData.hasUpdated = true;
     }
@@ -2452,7 +2453,7 @@ export class RouterServer {
         streamData.elements,
         openId,
         streamData.threadName,
-        streamData.cwd
+        streamData.cwd, undefined, () => this.canDispatchStreamOutput(messageId, streamData)
       );
       streamData.hasUpdated = true;
     }
@@ -2653,7 +2654,8 @@ export class RouterServer {
         if (previous.currentTextContent.trim()) elements.push(...this.renderCurrentText(previous));
         const textLength = previous.currentTextContent.length;
         const updated = await this.feishuLongConnHandler.updateStreamingMessage(
-          previous.feishuMessageId!, elements, openId, previous.threadName, previous.cwd
+          previous.feishuMessageId!, elements, openId, previous.threadName, previous.cwd, undefined,
+          async () => isCurrent() && await this.canDispatchStreamOutput(messageId, previous)
         );
         if (!updated || !isCurrent() || this.streamingMessages.get(executionKey(deviceId, messageId)) !== previous) return false;
         // Keep the staged recovery notice on failure so the same round can retry
@@ -2969,6 +2971,7 @@ Directory: \`${escape(info.cwd)}\` · Remaining: ${info.remainingCount}</font>`;
       const { feishuMessageId, openId } = streamData;
 
       if (feishuMessageId) {
+        const current = deliveryCurrent ?? (() => this.canDispatchStreamOutput(messageId, streamData));
         if (streamData.queueStarted?.source === 'schedule') {
           // Scheduled results have no live stream. Replace the body on retry after a failed PATCH.
           streamData.elements = streamData.elements.filter(element =>
@@ -3035,7 +3038,7 @@ Directory: \`${escape(info.cwd)}\` · Remaining: ${info.remainingCount}</font>`;
             queueConfirmation,
             executionMetadata,
             true,
-            { current: deliveryCurrent, onDelivered: (ids, queueCard) =>
+            { current, onDelivered: (ids, queueCard) =>
               this.registerDeliveredThreadCards(messageId, streamData, ids, queueCard, queueConfirmation) }
           );
           if (finalized === false) throw new Error('Failed to finalize task card');
@@ -3058,7 +3061,7 @@ Directory: \`${escape(info.cwd)}\` · Remaining: ${info.remainingCount}</font>`;
             queueConfirmation,
             executionMetadata,
             false,
-            { current: deliveryCurrent, ...(skippedBeforeAdmission && { skippedBeforeAdmission: true }),
+            { current, ...(skippedBeforeAdmission && { skippedBeforeAdmission: true }),
               onDelivered: (ids, queueCard) =>
               this.registerDeliveredThreadCards(messageId, streamData, ids, queueCard, queueConfirmation) }
           );

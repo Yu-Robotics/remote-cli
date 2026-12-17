@@ -2,7 +2,7 @@ import { constants, promises as fs } from 'fs';
 import path from 'path';
 
 const events = new Set([
-  'card_task_bound', 'card_attempt', 'card_delivery', 'card_failure_summary', 'card_hash_skips',
+  'card_task_bound', 'card_attempt', 'card_delivery', 'card_failure_summary', 'card_hash_skips', 'card_content_recovery',
   'task_result_received', 'task_finalization_started', 'task_finalization_waiting',
   'task_finalization_failed', 'task_finalization_skipped', 'task_finalization_complete',
   'result_ack_send', 'task_resume_received', 'task_resume_failed', 'resume_card_created',
@@ -10,6 +10,7 @@ const events = new Set([
   'socket_close', 'socket_error', 'socket_heartbeat_timeout', 'registered_socket_removed',
 ]);
 const values = {
+  action: ['split', 'copy', 'text', 'isolate'],
   operation: ['create', 'update', 'finalize', 'tail-clear', 'controls'],
   status: ['success', 'failure', 'unknown'],
   state: ['running', 'completed', 'failed'],

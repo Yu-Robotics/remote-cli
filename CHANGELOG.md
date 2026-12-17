@@ -13,6 +13,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 - Corrected deployment, protocol, security, backend-switching, and release instructions; marked superseded plans and test reports as historical.
 
+## [1.6.348] - 2026-12-18
+
+### Changed
+- Remove account-wide unbinding from Router commands, the Feishu menu and binding storage. On the updated Router, `/unbind` opens a single-device picker. Reject trailing arguments and obsolete bulk commands locally.
+- Require confirmation for one device from the picker, `/skills` or `/device unbind <index-or-id>`. Show the device and scheduling consequences, bind the five-minute confirmation to the original device and binding, and preserve other devices and their schedules.
+
+### Fixed
+- Preserve normal assistant card limits. On explicit Feishu `230099` with `ErrCode 200800`, split only the rejected page, remove redundant colored diff previews and simplify text as needed. If earlier details remain undeliverable, try a separate final answer with an omission notice and retain reply routing and controls.
+
 ## [1.6.347] - 2026-12-17
 
 ### Changed

@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
-import { createDiffPanels, createEditPanels, createWritePanels } from '../src/utils/DiffFormatter';
-import { createToolResultElement } from '../src/utils/ToolFormatter';
+import { createDiffPanels, createEditPanels, createWritePanels, stripRedundantDiffColors } from '../src/utils/DiffFormatter';
+import { createToolCallElement, createToolResultElement, createToolUseElement } from '../src/utils/ToolFormatter';
+import { prepareTableElements } from '../src/utils/CardTables';
 
 function preview(panel: any): string {
   return panel.elements.find((element: any) => element.content?.startsWith('**Copyable diff preview'))?.content ?? '';
@@ -111,5 +112,83 @@ describe('DiffFormatter', () => {
     const empty = createWritePanels({ file_path: 'cleared.txt', content: '' }, 'Write')![0];
     expect(empty.elements[0].content).toContain('Written content is empty');
     expect(JSON.stringify(empty)).not.toContain('No textual changes');
+  });
+
+  it('removes only duplicate colored lines while preserving identities and the input panels', () => {
+    const panel = createDiffPanels('--- a/src/app.ts\n+++ b/src/app.ts\n@@ -1 +1 @@\n-old\n+new', 'Updated')[0];
+    const unrelated: any = { tag: 'button', text: { tag: 'plain_text', content: 'Keep me' } };
+    const input = [panel, unrelated];
+    const file = panel.elements[0], colored = panel.elements[1], copyable = panel.elements[2];
+
+    const result = stripRedundantDiffColors(input);
+
+    expect(result).not.toBe(input);
+    expect(result[0]).not.toBe(panel);
+    expect(result[0].elements).toEqual([file, copyable]);
+    expect(result[0].elements[0]).toBe(file);
+    expect(result[0].elements[1]).toBe(copyable);
+    expect(result[0].elements).not.toBe(panel.elements);
+    expect(result[0].header).toBe(panel.header);
+    expect(result[1]).toBe(unrelated);
+    expect(panel.elements).toEqual([file, colored, copyable]);
+  });
+
+  it('returns the input by reference for user text or mismatched previews', () => {
+    const userPanel: any = { tag: 'collapsible_panel', elements: [
+      { tag: 'markdown', content: '**File:** user-supplied text' },
+      { tag: 'markdown', content: "<font color='red'>user-authored formatting</font>" },
+      { tag: 'markdown', content: '**Copyable diff preview**\n```diff\n+different content\n```' },
+    ] };
+    const input = [userPanel, { tag: 'markdown', content: '-old\n+new' }];
+
+    expect(stripRedundantDiffColors(input)).toBe(input);
+    expect(userPanel.elements).toHaveLength(3);
+  });
+
+  it('preserves partial copyable previews after removing their colored duplicate', () => {
+    const lines = [...Array.from({ length: 300 }, (_, i) => `-old${i}`), ...Array.from({ length: 300 }, (_, i) => `+new${i}`)];
+    const panel = createDiffPanels(`--- a/large.ts\n+++ b/large.ts\n@@ -1,300 +1,300 @@\n${lines.join('\n')}`, 'Updated')[0];
+    expect(preview(panel)).toContain('(partial)');
+    const file = panel.elements[0], copyable = panel.elements[2];
+
+    const result = stripRedundantDiffColors([panel]);
+
+    expect(result[0].elements).toEqual([file, copyable]);
+    expect(preview(result[0])).toBe(preview(panel));
+    expect(preview(result[0])).toContain('-old0\n-old1');
+  });
+
+  it('works through normal preparation and merged tc_* tool panels without adding metadata', () => {
+    const inputElements = createToolUseElement({ name: 'Edit', id: 'change-1', input: {
+      file_path: '/project/app.ts', old_string: 'const before = 1;', new_string: 'const after = 2;',
+    } });
+    const resultElements = createToolResultElement({ tool_use_id: 'change-1', content: 'Changes applied', is_error: false,
+      diff: '--- a/app.ts\n+++ b/app.ts\n@@ -1 +1 @@\n-const before = 1;\n+const after = 2;' });
+    const merged = createToolCallElement({ elementIndex: 7, name: 'Edit', id: 'change-1', inputElements, resultElements, isError: false });
+    const prepared = prepareTableElements([merged]);
+
+    const result = stripRedundantDiffColors(prepared);
+
+    expect(result[0].element_id).toBe('tc_7');
+    expect(Object.keys(result[0]).sort()).toEqual(Object.keys(merged).sort());
+    expect(result[0].elements.filter((element: any) => element.content?.startsWith('**Copyable diff preview'))).toHaveLength(2);
+    expect(result[0].elements.some((element: any) => element.content?.startsWith('<font'))).toBe(false);
+    expect(JSON.stringify(result)).toContain('Changes applied');
+    expect(JSON.stringify(result)).toContain('**Input**');
+    expect(JSON.stringify(result)).toContain('**Result**');
+    expect(merged.elements.some((element: any) => element.content?.startsWith('<font'))).toBe(true);
+  });
+
+  it('limits duplicate removal to the number of matching generated previews', () => {
+    const panel = createDiffPanels('--- a/a.ts\n+++ b/a.ts\n@@ -1 +1 @@\n-old\n+new', 'Updated')[0];
+    const generated = panel.elements[1], copyable = panel.elements[2];
+    const userDuplicate = { tag: 'markdown', content: generated.content };
+
+    const result = stripRedundantDiffColors([userDuplicate, generated, copyable, userDuplicate]);
+
+    expect(result).toEqual([userDuplicate, copyable, userDuplicate]);
+    expect(result[0]).toBe(userDuplicate);
+    expect(result[1]).toBe(copyable);
+    expect(result[2]).toBe(userDuplicate);
   });
 });

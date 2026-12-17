@@ -185,7 +185,6 @@ describe('FeishuLongConnHandler', () => {
       consumeAgyConfirmation: vi.fn(),
       bindUser: vi.fn(),
       getUserBinding: vi.fn(),
-      unbindUser: vi.fn(),
       getUserDevices: vi.fn().mockResolvedValue([]),
       getCardThreadEpoch: vi.fn().mockReturnValue('binding'),
       getSelectionRevision: vi.fn().mockReturnValue(0),
@@ -1259,9 +1258,31 @@ describe('FeishuLongConnHandler', () => {
       expect(JSON.stringify(elements)).toContain('switch_thread');
     });
 
-    it('identifies a rejected continuation and retries it on a later update without duplicating cards', async () => {
-      mockClient.im.message.patch.mockResolvedValue({});
-      mockClient.im.message.create.mockResolvedValue({ data: { message_id: 'continuation' } });
+    it('keeps a healthy six-figure byte payload intact and bisects it only on rejection', async () => {
+      const content = 'x'.repeat(150_000);
+      const elements = [createMarkdownElement(content)];
+      mockClient.im.message.patch.mockResolvedValue({ code: 0 });
+      expect(await handler.updateStreamingMessage('healthy', elements, 'user')).toBe(true);
+      expect(mockClient.im.message.patch).toHaveBeenCalledOnce();
+      expect(mockClient.im.message.patch.mock.lastCall[0].data.content).toContain(content);
+      expect(mockClient.im.message.create).not.toHaveBeenCalled();
+      mockClient.im.message.patch.mockResolvedValueOnce({ code: 230099, msg: 'ErrCode: 200800' });
+      mockClient.im.message.create.mockResolvedValue({ code: 0, data: { message_id: 'right' } });
+      expect(await handler.updateStreamingMessage('rejected', elements, 'user')).toBe(true);
+      for (const method of [mockClient.im.message.patch, mockClient.im.message.create]) {
+        const payload = method.mock.lastCall[0].data.content;
+        expect(payload).toContain('x'.repeat(75_000));
+        expect(Buffer.byteLength(payload)).toBeLessThan(76_000);
+      }
+      expect(await handler.updateStreamingMessage('rejected', elements, 'user')).toBe(true);
+      expect(mockClient.im.message.patch).toHaveBeenCalledTimes(3);
+      expect(mockClient.im.message.create).toHaveBeenCalledOnce();
+    });
+
+    it('splits only a rejected continuation and keeps the accepted reflow on later updates', async () => {
+      mockClient.im.message.patch.mockResolvedValue({ code: 0 });
+      mockClient.im.message.create.mockResolvedValueOnce({ code: 0, data: { message_id: 'continuation' } })
+        .mockResolvedValueOnce({ code: 0, data: { message_id: 'extra' } });
       const elements = Array.from({ length: 190 }, (_, index) => ({ tag: 'markdown', content: `Line ${index}` }));
       expect(await handler.updateStreamingMessage('root', elements, 'user')).toBe(true);
       mockClient.im.message.patch.mockClear();
@@ -1270,18 +1291,137 @@ describe('FeishuLongConnHandler', () => {
         code: 230099, msg: 'Failed to create card content, ext=ErrCode: 200800; ErrMsg: create universal card fail;', log_id: 'trace-1',
       } } });
 
-      expect(await handler.updateStreamingMessage('root', elements, 'user')).toBe(false);
-      expect(mockClient.im.message.patch).toHaveBeenCalledOnce();
+      expect(await handler.updateStreamingMessage('root', elements, 'user')).toBe(true);
+      expect(mockClient.im.message.patch).toHaveBeenCalledTimes(2);
       expect(console.info).toHaveBeenCalledWith('[DeliveryDiagnostics]', expect.objectContaining({
         operation: 'update', index: 1, status: 'failure', apiCode: 230099, subCode: 200800, traceId: 'trace-1',
       }));
       expect(JSON.stringify(vi.mocked(console.info).mock.calls)).not.toContain('Later private output');
       expect(await handler.updateStreamingMessage('root', elements, 'user')).toBe(true);
       expect(mockClient.im.message.patch).toHaveBeenCalledTimes(2);
-      expect(mockClient.im.message.create).toHaveBeenCalledOnce();
+      expect(mockClient.im.message.create).toHaveBeenCalledTimes(2);
+      const before = JSON.parse(mockClient.im.message.patch.mock.calls[0][0].data.content).body.elements;
+      const after = [mockClient.im.message.patch, mockClient.im.message.create]
+        .flatMap(method => JSON.parse(method.mock.lastCall[0].data.content).body.elements);
+      const lines = (items: any[]) => items.filter(item => /^(Line |Later )/.test(item.content));
+      expect(lines(after)).toEqual(lines(before));
       expect(mockClient.im.message.patch.mock.calls.every(([request]) => request.path.message_id === 'continuation')).toBe(true);
       expect(await handler.updateStreamingMessage('root', elements, 'user')).toBe(true);
       expect(mockClient.im.message.patch).toHaveBeenCalledTimes(2);
+    });
+
+
+    const rejection = { code: 230099, msg: 'ext=ErrCode: 200800; ErrMsg: rejected' };
+
+    it('splits an explicitly rejected create without resending accepted history', async () => {
+      mockClient.im.message.patch.mockResolvedValue({ code: 0 });
+      mockClient.im.message.create.mockResolvedValueOnce(rejection)
+        .mockResolvedValueOnce({ code: 0, data: { message_id: 'left' } })
+        .mockResolvedValueOnce({ code: 0, data: { message_id: 'right' } });
+      const elements = Array.from({ length: 200 }, (_, index) => createMarkdownElement('Item ' + index));
+      const onDelivered = vi.fn();
+      expect(await handler.finalizeStreamingMessage('root', elements, undefined, 'user', undefined,
+        'default', undefined, undefined, undefined, undefined, true, { onDelivered })).toBe(true);
+      expect(mockClient.im.message.patch).toHaveBeenCalledOnce();
+      expect(mockClient.im.message.create).toHaveBeenCalledTimes(3);
+      expect(onDelivered).toHaveBeenCalledWith(['root', 'left', 'right']);
+      const actual = [mockClient.im.message.patch.mock.calls[0], ...mockClient.im.message.create.mock.calls.slice(1)]
+        .flatMap(([request]) => JSON.parse(request.data.content).body.elements)
+        .filter(item => item.content?.startsWith('Item '));
+      expect(actual).toEqual(elements);
+    });
+
+    it('clears moved tool owners before reusing a shifted continuation', async () => {
+      const cards = new Map<string, string>();
+      const write = (id: string, content: string) => {
+        cards.set(id, content);
+        return { code: 0, data: { message_id: id } };
+      };
+      mockClient.im.message.patch.mockImplementation(async ({ path, data }) => write(path.message_id, data.content));
+      mockClient.im.message.create.mockImplementation(async ({ data }) => write('page-' + cards.size, data.content));
+      const elements = Array.from({ length: 66 }, (_, index) => createToolCallElement({
+        name: 'Read', id: 'read-' + index, elementIndex: index, inputElements: [createMarkdownElement('Input ' + index)],
+      }));
+      expect(await handler.updateStreamingMessage('root', elements, 'user')).toBe(true);
+      expect(cards.size).toBeGreaterThan(1);
+      const before = cards.size;
+      mockClient.im.message.patch.mockRejectedValueOnce({ response: { status: 400, data: rejection } });
+      elements[0] = createToolCallElement({ name: 'Edit', elementIndex: 0, inputElements: [createMarkdownElement('Edit')] });
+      expect(await handler.updateStreamingMessage('root', elements, 'user')).toBe(true);
+      expect(cards.size).toBe(before + 1);
+      const ids = [...cards.values()].flatMap(content => JSON.parse(content).body.elements)
+        .map(item => item.element_id).filter(id => id?.startsWith('tc_'));
+      expect(ids).toEqual(elements.map(item => item.element_id));
+      const calls = mockClient.im.message.patch.mock.calls.length;
+      expect(await handler.updateStreamingMessage('root', elements, 'user')).toBe(true);
+      expect(mockClient.im.message.patch).toHaveBeenCalledTimes(calls);
+    });
+
+    it('isolates the answer with its exact queue, file parent and refreshable thread controls', async () => {
+      const bind = vi.fn();
+      handler.inlineFiles = { bind, remember: vi.fn(), rootFor: () => 'root',
+        write: (_id: string, _root: string, content: string, send: (content: string) => Promise<any>) => send(content) } as any;
+      mockClient.im.message.patch.mockResolvedValue(rejection);
+      mockClient.im.message.create.mockResolvedValue({ code: 0, data: { message_id: 'answer' } });
+      const onDelivered = vi.fn();
+      const threads = [{ id: 'thread', name: 'default', status: 'idle' as const }];
+      const queue = { id: 'queue', threadId: 'thread', threadName: 'default', backend: 'codex',
+        preview: 'Continue', cwd: os.tmpdir(), pendingCount: 1, expiresAt: Date.now() + 60000 };
+      const elements = [createToolCallElement({ name: 'Read', elementIndex: 1 }), createMarkdownElement('The final answer')];
+      expect(await handler.finalizeStreamingMessage('root', elements, undefined, 'user', undefined,
+        'default', threads, 'thread', queue, undefined, true, { onDelivered })).toBe(true);
+      expect(mockClient.im.message.patch).toHaveBeenCalledTimes(3);
+      expect(mockClient.im.message.create).toHaveBeenCalledOnce();
+      const content = mockClient.im.message.create.mock.lastCall[0].data.content;
+      expect(content).toContain('earlier details');
+      expect(content).toContain('The final answer');
+      expect(content).not.toContain('tc_1');
+      expect(content).toContain('queue_confirm');
+      expect(content).toContain('switch_thread');
+      expect(onDelivered).toHaveBeenCalledWith(['root', 'answer'], 'answer');
+      expect(bind).toHaveBeenCalledWith('root', 'answer');
+      mockClient.im.message.patch.mockResolvedValue({ code: 0 });
+      expect(await handler.refreshThreadSwitchButtons('answer', 'thread')).toBe(true);
+      const updated = mockClient.im.message.patch.mock.lastCall[0].data.content;
+      expect(updated.match(/switch_thread/g)).toEqual(content.match(/switch_thread/g));
+      expect(updated).toContain('The final answer');
+    });
+
+    it('stops after a lost route and never reflows a bare menu', async () => {
+      let owned = true;
+      const onDelivered = vi.fn();
+      mockClient.im.message.patch.mockImplementation(async () => { owned = false; return rejection; });
+      const elements = [createMarkdownElement('One'), createMarkdownElement('Two')];
+      expect(await handler.finalizeStreamingMessage('root', elements, undefined, 'user', undefined,
+        undefined, undefined, undefined, undefined, undefined, true, { current: async () => owned, onDelivered })).toBe(false);
+      expect(mockClient.im.message.patch).toHaveBeenCalledOnce();
+      expect(await handler.finalizeStreamingMessage('menu', elements, undefined, 'user', undefined,
+        undefined, undefined, undefined, undefined, undefined, true, { bare: true, onDelivered })).toBe(false);
+      expect(mockClient.im.message.patch).toHaveBeenCalledTimes(2);
+      expect(mockClient.im.message.create).not.toHaveBeenCalled();
+      expect(onDelivered).not.toHaveBeenCalled();
+    });
+
+    it.each(['patch', 'create'])('requires an explicit success receipt for a recovery %s', async method => {
+      mockClient.im.message.patch.mockResolvedValueOnce(rejection).mockResolvedValue(method === 'patch' ? {} : { code: 0 });
+      mockClient.im.message.create.mockResolvedValue({ data: { message_id: 'unconfirmed' } });
+      const elements = [createMarkdownElement('One'), createMarkdownElement('Two')];
+      const onDelivered = vi.fn();
+      expect(await handler.finalizeStreamingMessage('root', elements, undefined, 'user', undefined,
+        undefined, undefined, undefined, undefined, undefined, true, { onDelivered })).toBe(false);
+      expect(mockClient.im.message.create).toHaveBeenCalledTimes(method === 'patch' ? 0 : 1);
+      expect(onDelivered).not.toHaveBeenCalled();
+    });
+
+    it('does not retry an ambiguous continuation create or report its delivery', async () => {
+      mockClient.im.message.patch.mockResolvedValue({ code: 0 });
+      mockClient.im.message.create.mockRejectedValue({ response: { status: 503, data: rejection } });
+      const elements = Array.from({ length: 190 }, (_, index) => createMarkdownElement('Body ' + index));
+      const onDelivered = vi.fn();
+      expect(await handler.finalizeStreamingMessage('root', elements, undefined, 'user', undefined,
+        undefined, undefined, undefined, undefined, undefined, true, { onDelivered })).toBe(false);
+      expect(mockClient.im.message.create).toHaveBeenCalledOnce();
+      expect(onDelivered).not.toHaveBeenCalled();
     });
 
     it('keeps an independent reply formatted after a Markdown fallback', async () => {
@@ -3319,7 +3459,7 @@ describe('FeishuLongConnHandler', () => {
     it('refuses a stale interactive machine menu action without exposing its arguments', async () => {
       const sensitive = 'synthetic-sensitive-argument';
       (handler as any).commandMenus.set('stale-menu', {
-        openId: 'owner', expires: Date.now() + 60_000, topLevel: false, deviceEpochs: new Map(),
+        openId: 'owner', expires: Date.now() + 60_000, topLevel: false, devices: new Map(),
         menu: { click: async (_action: unknown, _form: unknown, _update: unknown, execute: (command: string) => Promise<void>) => {
           await execute('/SeArCh ' + sensitive);
         } },
@@ -3605,10 +3745,19 @@ describe('FeishuLongConnHandler', () => {
       expect(spy).toHaveBeenCalledWith('ou_123', 'msg_1', '/status', '/status', 'thread-2', 'Thread 2', undefined, false);
     });
 
-    it('should route /unbind command', async () => {
-      const spy = vi.spyOn(handler as any, 'handleUnbindCommand').mockResolvedValue(undefined);
-      await (handler as any).handleCommand('ou_123', 'msg_1', '/unbind');
-      expect(spy).toHaveBeenCalledWith('ou_123', 'msg_1');
+    it.each(['/unbind 2', '/unbind all', '/UNBIND ALL', '/unbind 2 1', '/unbindall', '/UNBINDALL 2',
+      '/unbind\nall', '/device unbind all', '/device unbind 1 2', '/device unbind 2oops', '/device unbind -1',
+      '/device unbind 0', '/device unbind 3', '/device unbind 1.5'])('rejects %s locally without unbinding', async command => {
+      mockBindingManager.getUserBinding.mockResolvedValue({ devices: [{ deviceId: 'first' }, { deviceId: 'second' }] });
+      const pass = vi.spyOn(handler as any, 'handleSlashCommandPassthrough').mockResolvedValue(undefined);
+      const reply = vi.spyOn(handler as any, 'replyToMessage').mockResolvedValue(undefined);
+      handler.onRevokeDevice = vi.fn();
+      await (handler as any).handleCommand('owner', 'msg', command);
+      expect(reply).toHaveBeenCalledWith('msg', expect.stringContaining('/unbind'));
+      expect(mockClient.im.message.create).not.toHaveBeenCalled();
+      expect(mockBindingManager.unbindDevice).not.toHaveBeenCalled();
+      expect(handler.onRevokeDevice).not.toHaveBeenCalled();
+      expect(pass).not.toHaveBeenCalled();
     });
 
     it('should route /device command', async () => {
@@ -3691,33 +3840,104 @@ describe('FeishuLongConnHandler', () => {
     });
   });
 
-  describe('handleUnbindCommand', () => {
-    it('should unbind all devices', async () => {
-      mockBindingManager.getUserBinding.mockResolvedValue({ devices: [{}, {}] });
-      const replySpy = vi.spyOn(handler as any, 'replyToMessage').mockResolvedValue(undefined);
-
-      await (handler as any).handleUnbindCommand('ou_123', 'msg_1');
-
-      expect(mockBindingManager.unbindUser).toHaveBeenCalledWith('ou_123', expect.any(Function));
-      expect(replySpy).toHaveBeenCalledWith('msg_1', expect.stringContaining('Successfully unbound 2 device(s)'));
+  describe('single-device unbinding', () => {
+    const devices = [{ deviceId: '2-original', deviceName: 'Laptop' }, { deviceId: 'second', deviceName: 'Studio' }];
+    const control = (call: any, label: string) => JSON.parse(call[0].data.content).body.elements
+      .find((element: any) => element.text?.content === label).behaviors[0].value;
+    const click = (value: unknown, openId = 'owner', cardId = 'card') => handler.handleCardAction({
+      operator: { open_id: openId }, context: { open_message_id: cardId }, action: { value },
+    });
+    beforeEach(() => {
+      mockBindingManager.getUserBinding.mockResolvedValue({ devices });
+      mockBindingManager.unbindDevice.mockResolvedValue(true);
+      mockClient.im.message.create.mockResolvedValue({ code: 0, data: { message_id: 'card' } });
+      mockClient.im.message.patch.mockResolvedValue({ code: 0 });
+      vi.spyOn(handler as any, 'replyToMessage').mockResolvedValue(undefined);
     });
 
-    it('should handle not bound case', async () => {
-      mockBindingManager.getUserBinding.mockResolvedValue(null);
-      const replySpy = vi.spyOn(handler as any, 'replyToMessage').mockResolvedValue(undefined);
-
-      await (handler as any).handleUnbindCommand('ou_123', 'msg_1');
-
-      expect(replySpy).toHaveBeenCalledWith('msg_1', expect.stringContaining('not bound a device'));
+    it.each(['/unbind 2', '/UnbindAll', '/unbind all'])('rejects a quoted rich-text %s locally', async value => {
+      handler.setOnResolveThread(async () => ({ deviceId: 'second', threadId: 'thread-a' }));
+      const pass = vi.spyOn(handler as any, 'handleSlashCommandPassthrough');
+      await (handler as any).handleMessageEvent({ sender: { sender_id: { open_id: 'owner' } },
+        message: { message_id: 'post', parent_id: 'parent', message_type: 'post',
+          content: JSON.stringify({ content: [[{ tag: 'text', text: value }]] }) } });
+      expect((handler as any).replyToMessage).toHaveBeenCalledWith('post', expect.stringContaining('No devices were unbound'));
+      expect(pass).not.toHaveBeenCalled();
+      expect(mockBindingManager.unbindDevice).not.toHaveBeenCalled();
     });
 
-    it('should handle errors', async () => {
-      mockBindingManager.getUserBinding.mockRejectedValue(new Error('DB Error'));
-      const replySpy = vi.spyOn(handler as any, 'replyToMessage').mockResolvedValue(undefined);
+    it.each(['/unbind', '/device unbind'])('offers a picker and can be cancelled without effects for %s', async command => {
+      await (handler as any).handleCommand('owner', 'msg', command);
+      const card = mockClient.im.message.create.mock.calls[0];
+      expect(card[0].data.content).toContain('Choose a device');
+      expect(card[0].data.content).not.toContain('confirm_unbind');
+      await click(control(card, 'Cancel'));
+      expect(mockBindingManager.unbindDevice).not.toHaveBeenCalled();
+    });
 
-      await (handler as any).handleUnbindCommand('ou_123', 'msg_1');
+    it.each([['2-original', 'Laptop', '2-original'], ['2', 'Studio', 'second'], ['second', 'Studio', 'second']])(
+      'reviews %s and requires the exact card, owner and original binding before removal', async (arg, label, id) => {
+        await (handler as any).handleCommand('owner', 'msg', '/device unbind ' + arg);
+        const card = mockClient.im.message.create.mock.calls[0];
+        expect(card[0].data.content).toContain('Unbind ' + label);
+        expect(card[0].data.content).toContain('Scheduled tasks on this device will stop');
+        const confirm = control(card, 'Unbind this device');
+        expect(await click(confirm, 'foreign')).toMatchObject({ toast: { type: 'error' } });
+        expect(await click(confirm, 'owner', 'foreign')).toMatchObject({ toast: { type: 'error' } });
+        expect(mockBindingManager.unbindDevice).not.toHaveBeenCalled();
+        mockBindingManager.getUserBinding.mockResolvedValue({ devices: [...devices].reverse() });
+        await click(confirm);
+        expect(mockBindingManager.unbindDevice).toHaveBeenCalledWith('owner', id, expect.any(Function), 'binding');
+        expect((handler as any).replyToMessage).toHaveBeenCalledWith('card', expect.stringContaining('has been unbound'));
+        await click(confirm);
+        expect(mockBindingManager.unbindDevice).toHaveBeenCalledOnce();
+      });
 
-      expect(replySpy).toHaveBeenCalledWith('msg_1', expect.stringContaining('Unbinding failed'));
+    it('does not guess between an exact numeric ID and an index', async () => {
+      mockBindingManager.getUserBinding.mockResolvedValue({ devices: [{ ...devices[0], deviceId: '2' }, devices[1]] });
+      await (handler as any).handleCommand('owner', 'msg', '/device unbind 2');
+      expect((handler as any).replyToMessage).toHaveBeenCalledWith('msg', expect.stringContaining('choose by name'));
+      expect(mockClient.im.message.create).not.toHaveBeenCalled();
+      expect(mockBindingManager.unbindDevice).not.toHaveBeenCalled();
+    });
+
+    it('does not fall back to unbinding on an unavailable or empty picker', async () => {
+      mockBindingManager.getUserBinding.mockResolvedValueOnce(null).mockResolvedValueOnce({ devices: [] });
+      for (const message of ['unbound', 'empty']) await (handler as any).handleCommand('owner', message, '/unbind');
+      expect(mockClient.im.message.create).not.toHaveBeenCalled();
+      mockClient.im.message.create.mockRejectedValueOnce(new Error('delivery error'));
+      await (handler as any).handleCommand('owner', 'msg', '/device unbind 1');
+      expect((handler as any).replyToMessage).toHaveBeenCalledWith('msg', expect.stringContaining('No devices were unbound'));
+      expect(mockBindingManager.unbindDevice).not.toHaveBeenCalled();
+    });
+
+    it('rejects a changed target at the serialized ownership check', async () => {
+      mockBindingManager.unbindDevice.mockResolvedValue(false);
+      handler.onAfterUnbind = vi.fn();
+      await (handler as any).handleCommand('owner', 'msg', '/device unbind 1');
+      const confirm = control(mockClient.im.message.create.mock.calls[0], 'Unbind this device');
+      expect(await click(confirm)).toMatchObject({ toast: { type: 'error', content: expect.stringContaining('binding changed') } });
+      expect(handler.onAfterUnbind).not.toHaveBeenCalled();
+      expect((handler as any).replyToMessage).not.toHaveBeenCalled();
+    });
+
+    it('fails closed when an old device name was loaded before its new binding', async () => {
+      mockBindingManager.getUserBinding.mockResolvedValueOnce({ devices: [{ ...devices[1], boundAt: 1 }] })
+        .mockResolvedValueOnce({ devices: [{ ...devices[1], boundAt: 2 }] });
+      await (handler as any).handleCommand('owner', 'msg', '/device unbind 1');
+      const confirm = control(mockClient.im.message.create.mock.calls[0], 'Unbind this device');
+      expect(await click(confirm)).toMatchObject({ toast: { type: 'error', content: expect.stringContaining('binding changed') } });
+      expect(mockBindingManager.unbindDevice).not.toHaveBeenCalled();
+    });
+
+    it('reports an uncertain removal without forwarding storage errors or replaying it', async () => {
+      mockBindingManager.unbindDevice.mockRejectedValueOnce(new Error('synthetic internal details'));
+      await (handler as any).handleCommand('owner', 'msg', '/device unbind 1');
+      const confirm = control(mockClient.im.message.create.mock.calls[0], 'Unbind this device');
+      expect(await click(confirm)).toEqual({ toast: { type: 'error',
+        content: 'Could not confirm device removal. Check /device before retrying.' } });
+      await click(confirm);
+      expect(mockBindingManager.unbindDevice).toHaveBeenCalledOnce();
     });
   });
 
@@ -3769,15 +3989,6 @@ describe('FeishuLongConnHandler', () => {
       const replySpy = vi.spyOn(handler as any, 'replyToMessage').mockResolvedValue(undefined);
 
       await (handler as any).handleDeviceCommand('ou_123', 'msg_1', ['switch']);
-
-      expect(replySpy).toHaveBeenCalledWith('msg_1', expect.stringContaining('Please provide device ID or index'));
-    });
-
-    it('should show error for unbind without args', async () => {
-      mockBindingManager.getUserBinding.mockResolvedValue({ devices: [] });
-      const replySpy = vi.spyOn(handler as any, 'replyToMessage').mockResolvedValue(undefined);
-
-      await (handler as any).handleDeviceCommand('ou_123', 'msg_1', ['unbind']);
 
       expect(replySpy).toHaveBeenCalledWith('msg_1', expect.stringContaining('Please provide device ID or index'));
     });
@@ -3902,29 +4113,6 @@ describe('FeishuLongConnHandler', () => {
     });
   });
 
-  describe('handleDeviceUnbind', () => {
-    it('should unbind specific device', async () => {
-      const binding = { devices: [{ deviceId: 'd1', deviceName: 'D1', isActive: false }] };
-      mockBindingManager.getUserBinding.mockResolvedValue(binding);
-      mockBindingManager.unbindDevice.mockResolvedValue(true);
-      const replySpy = vi.spyOn(handler as any, 'replyToMessage').mockResolvedValue(undefined);
-
-      await (handler as any).handleDeviceUnbind('ou_123', 'msg_1', 'd1');
-
-      expect(mockBindingManager.unbindDevice).toHaveBeenCalledWith('ou_123', 'd1', expect.any(Function));
-      expect(replySpy).toHaveBeenCalledWith('msg_1', expect.stringContaining('has been unbound'));
-    });
-
-    it('should handle errors', async () => {
-      mockBindingManager.getUserBinding.mockRejectedValue(new Error('DB Error'));
-      const replySpy = vi.spyOn(handler as any, 'replyToMessage').mockResolvedValue(undefined);
-
-      await (handler as any).handleDeviceUnbind('ou_123', 'msg_1', 'd1');
-
-      expect(replySpy).toHaveBeenCalledWith('msg_1', expect.stringContaining('Failed to unbind device'));
-    });
-  });
-
   describe('handleHelpCommand', () => {
     it('acknowledges a slow command before the callback deadline and reports a late failure', async () => {
       vi.useFakeTimers();
@@ -4027,17 +4215,21 @@ describe('FeishuLongConnHandler', () => {
       mockBindingManager.getCardThreadEpoch.mockReturnValue('original-binding');
       mockClient.im.message.create.mockResolvedValue({ code: 0, data: { message_id: 'menu' } });
       mockClient.im.message.patch.mockResolvedValue({ code: 0 });
-      const unbind = vi.spyOn(handler as any, 'handleDeviceUnbind').mockResolvedValue(undefined);
+      const unbind = vi.spyOn(handler as any, 'unbindConfirmedDevice').mockResolvedValue(undefined);
       await (handler as any).openCommandMenu('owner');
       const click = (rev: number, op: string, value?: string, form?: any) => (handler as any).clickCommandMenu('owner', 'menu', { rev, op, value }, form);
       await click(0, 'group', 'Devices'); await click(1, 'choose', '/device'); await click(2, 'choose', '/device unbind');
-      if (revoked) mockBindingManager.getCardThreadEpoch.mockReturnValue('replacement-binding');
+      await click(3, 'run', undefined, { argument: '0' });
+      expect(unbind).not.toHaveBeenCalled();
+      const review = JSON.parse(mockClient.im.message.patch.mock.calls.at(-1)[0].data.content);
+      const confirm = review.body.elements.find((item: any) => item.text?.content === 'Unbind this device').behaviors[0].value;
       if (revoked) {
-        await expect(click(3, 'run', undefined, { argument: '0' })).rejects.toThrow('Device binding changed');
+        mockBindingManager.getCardThreadEpoch.mockReturnValue('replacement-binding');
+        await expect(click(confirm.rev, confirm.op, confirm.value)).rejects.toThrow('Device binding changed');
         expect(unbind).not.toHaveBeenCalled();
       } else {
-        await click(3, 'run', undefined, { argument: '0' });
-        expect(unbind).toHaveBeenCalledWith('owner', 'menu', '2-original', { devices: [device] }, 'original-binding');
+        await click(confirm.rev, confirm.op, confirm.value);
+        expect(unbind).toHaveBeenCalledWith('owner', 'menu', device, 'original-binding');
       }
     });
 
@@ -4046,6 +4238,8 @@ describe('FeishuLongConnHandler', () => {
       await (handler as any).handleHelpCommand('ou_123', 'msg_1');
       expect(replySpy).toHaveBeenCalledWith('msg_1', expect.stringContaining('Feishu Remote Control Help'));
       const helpMessage = replySpy.mock.calls.at(-1)?.[1] as string;
+      expect(helpMessage).toContain('/unbind - Choose one device');
+      expect(helpMessage).not.toMatch(/Unbind all|\/unbind all/i);
       expect(helpMessage).toContain('/delegation [on|off]');
       expect(helpMessage).toContain('/goal [objective|pause|resume|clear]');
       expect(helpMessage).toContain('/schedule - Manage one-shot and cron tasks in this thread');

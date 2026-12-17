@@ -333,7 +333,7 @@ describe('ConcurrentRouting - Integration Tests', () => {
   });
 
   describe('Edge Cases - Race Conditions', () => {
-    it('should handle user unbind during active message routing', async () => {
+    it('should handle device unbind during active message routing', async () => {
       // Setup user
       const user = await setupUserWithDevices('user_001', ['dev_001']);
       const connections = registerDeviceConnections([user.activeDeviceId]);
@@ -345,10 +345,10 @@ describe('ConcurrentRouting - Integration Tests', () => {
         timestamp: Date.now(),
       };
 
-      // Concurrently send message and unbind user
+      // Concurrently send message and unbind device
       const [sent] = await Promise.all([
         connectionHub.sendToDevice(user.activeDeviceId, message),
-        bindingManager.unbindUser(user.openId),
+        bindingManager.unbindDevice(user.openId, user.activeDeviceId),
       ]);
       expect(sent).toBe(true);
       expect(connections.get(user.activeDeviceId).send.mock.calls).toEqual([[JSON.stringify(message)]]);

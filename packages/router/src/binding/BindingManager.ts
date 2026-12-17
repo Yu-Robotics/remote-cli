@@ -281,16 +281,6 @@ export class BindingManager {
     return openId ? this.store.getUserBinding(openId) : null;
   }
 
-  async unbindUser(openId: string, beforeUnbind?: (deviceId: string) => Promise<void>): Promise<void> {
-    return this.mutate(async () => {
-      const binding = this.store.getUserBinding(openId);
-      if (!binding) return;
-      for (const device of binding.devices) this.assertOwnership(device.deviceId, openId);
-      if (beforeUnbind) for (const device of binding.devices) await beforeUnbind(device.deviceId);
-      await this.store.deleteUserBinding(openId);
-    });
-  }
-
   async updateLastActive(openId: string): Promise<void> {
     return this.mutate(() => this.store.updateLastActive(openId));
   }

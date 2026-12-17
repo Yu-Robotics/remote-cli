@@ -23,6 +23,8 @@ describe('Router delivery journal', () => {
     const task = taskCorrelation('private-message');
     const stop = startDeliveryJournal(directory);
     deliveryEvent('private-event', { task });
+    deliveryEvent('card_content_recovery', { card: task, action: 'split', index: 1, count: 1, body: 'private-preview' });
+    deliveryEvent('card_content_recovery', { action: 'private-action' });
     deliveryEvent('card_delivery', { task, card: 'private-card', operation: 'finalize', status: 'failure',
       apiCode: 123, traceId: 'private-trace', payload: { text: 'private-content' }, category: 'private-error' });
     deliveryEvent('task_finalization_failed', { task, stage: 'card', elapsedMs: 5001, reason: 'private-reason' });
@@ -34,6 +36,8 @@ describe('Router delivery journal', () => {
     const raw = await fs.readFile(file, 'utf8');
     expect(raw).not.toContain('private');
     expect(raw.trim().split('\n').map(line => JSON.parse(line))).toEqual([
+      { at: expect.any(Number), event: 'card_content_recovery', card: task, action: 'split', index: 1, count: 1 },
+      { at: expect.any(Number), event: 'card_content_recovery' },
       { at: expect.any(Number), event: 'card_delivery', task, operation: 'finalize', status: 'failure', apiCode: 123 },
       { at: expect.any(Number), event: 'task_finalization_failed', task, stage: 'card', elapsedMs: 5001 },
       { at: expect.any(Number), event: 'resume_ack_send', task, success: true, acceptedLocally: true },

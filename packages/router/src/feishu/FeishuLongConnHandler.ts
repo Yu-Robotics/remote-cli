@@ -3,18 +3,19 @@ import { buttonRows, packButtonRuns, threadButtonLabel, threadsForQuickSwitch, n
 import { cardNodes } from '../binding/AdaptiveDeviceLayout';
 import { UnifiedThreadManager, managerOpener } from '../binding/UnifiedThreadManager';
 import { cardSourceLabel, deviceSourceElement, escapeCardSource, type CardDeviceLabel } from '../utils/CardSource';
+import { CardReflow, CardReflowState, isCardContentRejection, nextPage, previousPage } from '../utils/CardReflow';
 import { prepareScheduledResult } from '../utils/ScheduledResultCard';
 import type { ScheduleCards } from './ScheduleCards';
 import type { InlineFileCards } from '../output/InlineFileCards';
 import { ASSISTANT_FOOTER_ID, THREAD_CONTROLS_ID } from '../output/InlineFileCards';
 import { OutputApiRejection } from '../output/OutputTransfers';
-import { CardDeliveryDiagnostics, type CardDiagnosticContext, deliveryEvent, safeCardError, safeSdkLogger } from '../utils/DeliveryDiagnostics';
+import { CardDeliveryDiagnostics, type CardDiagnosticContext, deliveryEvent, safeCardError, safeSdkLogger, taskCorrelation } from '../utils/DeliveryDiagnostics';
 import * as lark from '@larksuiteoapi/node-sdk';
 import { v4 as uuidv4 } from 'uuid';
 import { BindingManager, type DeviceEnrollmentBoundary } from '../binding/BindingManager';
 import { ConnectionHub } from '../websocket/ConnectionHub';
 import { MAX_THREADS, MessageType, ThreadSummary, Attachment, QueueConfirmationInfo, canSteerQueue, QUEUE_STEER_ID_PREFIX } from '../types';
-import type { ExecutionMetadata, ActivityProgressInfo } from '../types';
+import type { DeviceBinding, ExecutionMetadata, ActivityProgressInfo } from '../types';
 import { ACTIVITY_ELEMENT_ID, ACTIVITY_TEXT_LIMIT, createActivityElement, parseActivityProgress } from '../utils/ActivityProgress';
 import { TOOL_CALL_ELEMENT_PREFIX } from '../utils/ToolFormatter';
 import { createExecutionMetadataElement } from '../utils/ExecutionMetadata';
@@ -47,6 +48,14 @@ export interface FeishuLongConnHandlerConfig {
   store: JsonStore;
 }
 
+interface MenuContext {
+  deviceId?: string;
+  threadId?: string;
+  threadName?: string;
+  fence?: SelectionFence;
+  topLevel: boolean;
+}
+
 interface ActivityShellState {
   activity: ActivityProgressInfo;
   /** Only the delivered active tail needs a snapshot for migration/surplus cleanup. */
@@ -57,6 +66,10 @@ interface ActivityShellState {
 interface ToolPageRemainder {
   ids: Set<string>;
   elements: any[];
+}
+
+class PageRejection {
+  constructor(readonly index: number, readonly cleanup = false) {}
 }
 
 interface CardDeliveryOptions {
@@ -160,6 +173,7 @@ export class FeishuLongConnHandler {
   private readonly CARD_SIZE_BUFFER = 100000; // Safety buffer: use 2.9MB instead of 3MB
   // Track message chains: messageId -> [messageId1, messageId2, ...]
   private messageChains: Map<string, string[]> = new Map();
+  private readonly cardReflows = new WeakMap<string[], CardReflowState>();
   // Store thread switch card state for re-patching after thread switch.
   // Entries are cleaned up after THREAD_SWITCH_STATE_TTL_MS (1 day).
   private threadSwitchCardState = new Map<string, { baseElements: any[]; threads: ThreadSummary[]; activeThreadId?: string; sourceDeviceId?: string; replyLabel?: string; replyThreadId?: string; hasDeviceControls?: boolean; createdAt: number }>();
@@ -186,9 +200,8 @@ export class FeishuLongConnHandler {
   // Pattern to match tool use separator lines
   private readonly TOOL_USE_PATTERN = /─+ TOOL USE ─+/;
   private readonly TOOL_SEPARATOR_PATTERN = /─{20,}/;
-  private readonly commandMenus = new Map<string, {
-    openId: string; deviceId?: string; threadId?: string; threadName?: string; fence?: SelectionFence;
-    menu: CommandMenu; expires: number; topLevel: boolean; deviceEpochs: Map<string, string>;
+  private readonly commandMenus = new Map<string, MenuContext & {
+    openId: string; menu: CommandMenu; expires: number; devices: Map<string, { epoch: string; boundAt: number }>;
   }>();
 
   constructor(config: FeishuLongConnHandlerConfig) {
@@ -405,7 +418,7 @@ export class FeishuLongConnHandler {
         return;
       }
       const localControl = message.message_type !== 'image'
-        && /^\/(?:thread(?:\s+list)?$|(?:help|tips|bind|unbind|device)(?:\s|$))/i.test(commandText);
+        && /^\/(?:thread(?:\s+list)?$|(?:help|tips|bind|unbind(?:all)?|device)(?:\s|$))/i.test(commandText);
       if (!localControl && received?.switchPending) {
         await this.replyToMessage(messageId, SWITCH_PENDING);
         return;
@@ -575,7 +588,12 @@ export class FeishuLongConnHandler {
         break;
 
       case '/unbind':
-        await this.handleUnbindCommand(openId, messageId);
+      case '/unbindall':
+        if (command === '/unbind' && parts.length === 1) {
+          await this.handleDeviceCommand(openId, messageId, ['unbind']);
+        } else {
+          await this.replyToMessage(messageId, 'No devices were unbound. Use /unbind to choose one device or /device unbind <index|id> to review it.');
+        }
         break;
 
       case '/device':
@@ -772,40 +790,13 @@ export class FeishuLongConnHandler {
   }
 
   /**
-   * Handle unbind command
-   * Usage: /unbind or /unbind all (unbind all devices)
-   * For unbinding specific device, use /device unbind <device-id>
-   */
-  private async handleUnbindCommand(openId: string, messageId: string): Promise<void> {
-    try {
-      const binding = await this.bindingManager.getUserBinding(openId);
-      if (!binding) {
-        await this.replyToMessage(messageId, '❌ You have not bound a device yet');
-        return;
-      }
-
-      // Unbind all devices; key revocation shares the ownership mutation queue.
-      const deviceCount = binding.devices.length;
-      await this.bindingManager.unbindUser(openId, async deviceId => { await this.onRevokeDevice?.(deviceId); });
-      await this.onAfterUnbind?.();
-      await this.replyToMessage(
-        messageId,
-        `✅ Successfully unbound ${deviceCount} device(s)`
-      );
-    } catch (error) {
-      console.error('Error handling unbind command:', error);
-      await this.replyToMessage(messageId, '❌ Unbinding failed, please try again later');
-    }
-  }
-
-  /**
    * Handle device command
    * Usage:
    *   /device - List all bound devices (same as /device list)
    *   /device list - List all bound devices
    *   /device switch <device-id|index> - Switch active device (by ID or index number)
    *   /device <device-id|index> - Quick switch to device (by ID or index number)
-   *   /device unbind <device-id|index> - Unbind a specific device (by ID or index number)
+   *   /device unbind [device-id|index] - Review one device before unbinding
    */
   private async handleDeviceCommand(openId: string, messageId: string, args: string[], rawContent?: string): Promise<void> {
     try {
@@ -853,11 +844,11 @@ export class FeishuLongConnHandler {
           break;
 
         case 'unbind':
-          if (args.length < 2) {
-            await this.replyToMessage(messageId, '❌ Please provide device ID or index, format: /device unbind <device-id-or-index>');
+          if (args.length > 2 || args[1]?.toLowerCase() === 'all') {
+            await this.replyToMessage(messageId, 'Choose exactly one device with /unbind or /device unbind <index|id>.');
             return;
           }
-          await this.handleDeviceUnbind(openId, messageId, args[1], binding);
+          await this.openUnbindMenu(openId, messageId, binding.devices, args[1]);
           break;
 
         default:
@@ -978,70 +969,50 @@ export class FeishuLongConnHandler {
     }
   }
 
-  /**
-   * Handle /device unbind <device-id-or-index>
-   */
-  private async handleDeviceUnbind(openId: string, messageId: string, identifier: string, binding?: any, expectedEpoch?: string): Promise<void> {
+  private async openUnbindMenu(openId: string, messageId: string, devices: DeviceBinding[], selector?: string): Promise<void> {
+    if (!devices.length) {
+      await this.replyToMessage(messageId, 'No devices are bound.');
+      return;
+    }
+    let index: number | undefined;
+    if (selector !== undefined) {
+      const exact = devices.findIndex(device => device.deviceId === selector);
+      const position = /^[1-9]\d*$/.test(selector) ? Number(selector) - 1 : -1;
+      if (exact >= 0 && devices[position] && position !== exact) {
+        await this.replyToMessage(messageId, 'That ID also matches a different device number. Use /unbind to choose by name.');
+        return;
+      }
+      index = exact >= 0 ? exact : position;
+      if (!devices[index]) {
+        await this.replyToMessage(messageId, 'Device not found. Use /unbind to choose a device.');
+        return;
+      }
+    }
     try {
-      // Get binding if not provided
-      const userBinding = binding || await this.bindingManager.getUserBinding(openId);
-      if (!userBinding) {
-        await this.replyToMessage(messageId, '❌ You have not bound a device yet');
-        return;
-      }
-
-      // Resolve identifier to device ID
-      const deviceId = expectedEpoch !== undefined ? identifier
-        : this.resolveDeviceIdentifier(identifier, userBinding);
-
-      if (!deviceId) {
-        await this.replyToMessage(
-          messageId,
-          `❌ Device "${identifier}" not found. Use /device to see available devices and their indices.`
-        );
-        return;
-      }
-
-      const device = userBinding.devices.find((d: any) => d.deviceId === deviceId);
-      if (!device) {
-        await this.replyToMessage(messageId, '❌ Device not found');
-        return;
-      }
-
-      const wasActive = device.isActive;
-      const revoke = async (id: string) => { await this.onRevokeDevice?.(id); };
-      const result = expectedEpoch === undefined ? await this.bindingManager.unbindDevice(openId, deviceId, revoke)
-        : await this.bindingManager.unbindDevice(openId, deviceId, revoke, expectedEpoch);
-      if (result) await this.onAfterUnbind?.();
-
-      if (!result) {
-        await this.replyToMessage(messageId, '❌ Failed to unbind device');
-        return;
-      }
-
-      let responseMessage = `✅ Device **${(this.deviceLabel ? this.sourceLabel(openId, device.deviceId) : cardSourceLabel(openId, device.deviceId, () => device.deviceName))}** has been unbound`;
-      if (expectedEpoch !== undefined) responseMessage += '\nOpen /skills for a fresh device menu.';
-
-      // If we unbound the active device, inform about the new active device
-      if (wasActive) {
-        const newActiveDevice = await this.bindingManager.getActiveDevice(openId);
-        if (newActiveDevice) {
-          responseMessage += `\n\n📱 New active device: **${this.sourceLabel(openId, newActiveDevice.deviceId)}**`;
-        } else {
-          responseMessage += `\n\n⚠️ No devices remaining. Use /bind to add a new device.`;
-        }
-      }
-
-      await this.replyToMessage(messageId, responseMessage);
-    } catch (error) {
-      console.error('Error unbinding device:', error);
-      await this.replyToMessage(messageId, '❌ Failed to unbind device, please try again later');
+      await this.sendCommandMenu(openId, messageId, devices, { topLevel: true }, { index });
+    } catch {
+      await this.replyToMessage(messageId, 'Could not open the confirmation card. No devices were unbound. Retry /unbind.');
     }
   }
 
-  /**
-   * Handle help command
-   */
+  /** Only a confirmed menu action may reach this point. Never resolve the ID as an index again. */
+  private async unbindConfirmedDevice(openId: string, cardId: string, device: DeviceBinding, epoch: string): Promise<void> {
+    const label = cardSourceLabel(openId, device.deviceId, this.deviceLabel ?? (() => device.deviceName));
+    const removed = await this.bindingManager.unbindDevice(openId, device.deviceId,
+      async id => { await this.onRevokeDevice?.(id); }, epoch).catch(() => {
+        throw new Error('Could not confirm device removal. Check /device before retrying.');
+      });
+    if (!removed) throw new Error('Device binding changed. Reopen /unbind.');
+    await this.onAfterUnbind?.();
+    let response = `✅ Device **${escapeCardSource(label)}** has been unbound.`;
+    if (device.isActive) {
+      const next = await this.bindingManager.getActiveDevice(openId);
+      response += next ? `\n\n📱 New active device: **${escapeCardSource(this.sourceLabel(openId, next.deviceId))}**`
+        : '\n\n⚠️ No devices remaining. Use /bind to add a new device.';
+    }
+    await this.replyToMessage(cardId, response);
+  }
+
   private async openCommandMenu(openId: string, messageId?: string, threadId?: string, threadName?: string,
     sourceDeviceId?: string, topLevel = true, eventId?: string): Promise<void> {
     try {
@@ -1062,22 +1033,33 @@ export class FeishuLongConnHandler {
         threadId = selected?.threadId;
         threadName = selected?.threadName;
       }
-      const deviceEpochs = new Map(devices.map(item => [item.deviceId, this.bindingManager.getCardThreadEpoch(openId, item.deviceId)]));
-      const menu = new CommandMenu(device ? this.sourceLabel(openId, device.deviceId) + ' / ' + (threadName || threadId || 'default') : 'No device bound', devices.map(d => ({ ...d, deviceName: this.sourceLabel(openId, d.deviceId) })));
-      const result = await this.client.im.message.create({ params: { receive_id_type: 'open_id' },
-        data: { receive_id: openId, msg_type: 'interactive', uuid: eventId || messageId
-          ? createHash('sha256').update(JSON.stringify([openId, eventId || messageId])).digest('hex').slice(0, 40) : uuidv4(),
-          content: JSON.stringify({ schema: '2.0', header: commandMenuHeader, body: { elements: menu.render() } }) } });
-      const cardId = result?.data?.message_id;
-      if (result.code || !cardId) throw new Error('Menu delivery failed.');
-      if (this.commandMenus.has(cardId)) return;
-      if (this.commandMenus.size >= 1000) this.commandMenus.delete(this.commandMenus.keys().next().value!);
-      this.commandMenus.set(cardId, { openId, deviceId, threadId, threadName, fence, menu, topLevel, deviceEpochs, expires: Date.now() + 3_600_000 });
+      await this.sendCommandMenu(openId, eventId || messageId, devices, { deviceId, threadId, threadName, fence, topLevel });
     } catch {
       const fallback = 'Could not open the command menu. Use /help for commands or /skills list for backend skills.';
       if (messageId) await this.replyToMessage(messageId, fallback);
       else await this.sendMessage(openId, fallback);
     }
+  }
+
+  private async sendCommandMenu(openId: string, requestId: string | undefined, devices: DeviceBinding[], context: MenuContext,
+    unbindOnly?: { index?: number }): Promise<void> {
+    const { deviceId, threadName, threadId } = context;
+    const targets = new Map(devices.map(item => [item.deviceId, {
+      epoch: this.bindingManager.getCardThreadEpoch(openId, item.deviceId), boundAt: item.boundAt,
+    }]));
+    const target = unbindOnly ? 'Device settings' : deviceId
+      ? this.sourceLabel(openId, deviceId) + ' / ' + (threadName || threadId || 'default') : 'No device bound';
+    const menu = new CommandMenu(target, devices.map(d => ({ deviceId: d.deviceId,
+      deviceName: cardSourceLabel(openId, d.deviceId, this.deviceLabel ?? (() => d.deviceName)) })), unbindOnly);
+    const result = await this.client.im.message.create({ params: { receive_id_type: 'open_id' },
+      data: { receive_id: openId, msg_type: 'interactive', uuid: requestId
+        ? createHash('sha256').update(JSON.stringify([openId, requestId])).digest('hex').slice(0, 40) : uuidv4(),
+        content: JSON.stringify({ schema: '2.0', header: commandMenuHeader, body: { elements: menu.render() } }) } });
+    const cardId = result?.data?.message_id;
+    if (result.code || !cardId) throw new Error('Menu delivery failed.');
+    if (this.commandMenus.has(cardId)) return;
+    if (this.commandMenus.size >= 1000) this.commandMenus.delete(this.commandMenus.keys().next().value!);
+    this.commandMenus.set(cardId, { ...context, openId, menu, devices: targets, expires: Date.now() + 3_600_000 });
   }
 
   private async clickCommandMenu(openId: string, cardId: string, action: { rev?: number; op?: string; value?: string },
@@ -1101,14 +1083,21 @@ export class FeishuLongConnHandler {
       if (command === '/device' && (operation === 'switch' || operation === 'unbind')) {
         const binding = await this.bindingManager.getUserBinding(openId);
         validate();
-        const epoch = state.deviceEpochs.get(target);
-        if (!binding || !epoch || this.bindingManager.getCardThreadEpoch(openId, target) !== epoch
-          || !binding.devices.some(device => device.deviceId === target)) throw new Error('Device binding changed. Reopen /skills.');
-        if (operation === 'switch') await this.handleDeviceSwitch(openId, cardId, target, binding, epoch);
-        else await this.handleDeviceUnbind(openId, cardId, target, binding, epoch);
+        const offered = state.devices.get(target);
+        const device = binding?.devices.find(item => item.deviceId === target);
+        if (!device || !offered?.epoch || device.boundAt !== offered.boundAt
+          || this.bindingManager.getCardThreadEpoch(openId, target) !== offered.epoch) {
+          throw new Error('Device binding changed. Reopen /skills.');
+        }
+        if (operation === 'switch') await this.handleDeviceSwitch(openId, cardId, target, binding, offered.epoch);
+        else {
+          if (action.op !== 'confirm_unbind') throw new Error('Use /unbind and confirm one device.');
+          this.commandMenus.delete(cardId);
+          await this.unbindConfirmedDevice(openId, cardId, device, offered.epoch);
+        }
         return;
       }
-      if (['/bind', '/device', '/unbind', '/tips', '/help'].includes(command)) {
+      if (['/bind', '/device', '/tips', '/help'].includes(command)) {
         await this.handleCommand(openId, cardId, content);
         return;
       }
@@ -1130,13 +1119,13 @@ export class FeishuLongConnHandler {
 
 Device management commands:
 /bind <binding-code> - Bind a new device
-/unbind - Unbind all devices
+/unbind - Choose one device to review before unbinding
 /device - List all your devices and their connection status
 /device list - List all your devices and their connection status
 /thread - Select a device and thread for future messages
 /device switch <device-id-or-index> - Switch active device (typed fallback)
 /device <device-id-or-index> - Switch active device (typed fallback)
-/device unbind <device-id-or-index> - Unbind a specific device
+/device unbind <device-id-or-index> - Review and confirm unbinding one device. Its scheduled tasks will stop.
 /help - Show help information
 /tips - Browse illustrated tips and manage subscriptions or mute
 
@@ -1645,8 +1634,7 @@ Examples:
     // Keep the same space for activity before the first snapshot, during updates and after completion.
     const reserveActivity = continuationHeaderElements.length > 0 || !!activityTail;
     const continuationIndicatorSize = this.cardByteLength([...continuationHeaderElements,
-      { tag: 'markdown', content: '\n\n_➡️ Continued in next message..._' },
-      { tag: 'markdown', content: '_⬅️ Continued from previous message..._\n\n' },
+      nextPage(), previousPage(),
       ...(reserveActivity ? [ACTIVITY_RESERVE] : [])]);
     // Earlier pages never host Files. Changing the attachment journal must not change
     // their Markdown boundaries or move already delivered tool rows to new owners.
@@ -1726,22 +1714,13 @@ Examples:
 
         if (!isLast) {
           // Add "continued in next message" indicator at the end
-          chunks[i].push({
-            tag: 'markdown',
-            content: '\n\n_➡️ Continued in next message..._',
-          });
+          chunks[i].push(nextPage());
         }
 
         if (!isFirst) {
           // Repeat the normal card header before the continuation indicator so
           // every card in a long response identifies its thread and workspace.
-          chunks[i].unshift(
-            ...continuationHeaderElements,
-            {
-              tag: 'markdown',
-              content: '_⬅️ Continued from previous message..._\n\n',
-            },
-          );
+          chunks[i].unshift(...continuationHeaderElements, previousPage());
         }
       }
     }
@@ -1868,8 +1847,10 @@ Examples:
         return response;
       }, onTextFallback, allowFallback, { operation: 'create', rootId, index: diagnosticIndex });
 
+      if (rootId && this.hasCardReflow(rootId) && (result?.code !== 0 || typeof result.data?.message_id !== 'string')) return null;
       return result.data?.message_id || null;
     } catch (error: any) {
+      if (rootId && diagnosticIndex !== undefined && isCardContentRejection(error)) throw new PageRejection(diagnosticIndex);
       // Actual request failures are already aggregated at the send boundary.
       if (!attempted) deliveryEvent('card_preparation_failed', safeCardError(error));
       return null;
@@ -1926,10 +1907,17 @@ Examples:
     });
   }
 
+  private hasCardReflow(rootId: string): boolean {
+    const chain = this.messageChains.get(rootId);
+    return !!chain && this.cardReflows.has(chain);
+  }
+
   private async patchAssistantCard(cardId: string, rootId: string, content: string, current?: () => Promise<boolean>): Promise<any> {
     const send = async (body: string) => {
       if (current && !await current()) throw new Error('Schedule delivery ownership changed.');
-      return this.client.im.message.patch({ path: { message_id: cardId }, data: { content: body } });
+      const result = await this.client.im.message.patch({ path: { message_id: cardId }, data: { content: body } });
+      if (this.hasCardReflow(rootId) && typeof result?.code !== 'number') throw new Error('Unconfirmed assistant card update.');
+      return result;
     };
     return this.inlineFiles ? this.inlineFiles.write(cardId, rootId, content, send) : send(content);
   }
@@ -2074,7 +2062,7 @@ Examples:
    * @param openId User's open_id for creating continuation messages
    * @param threadName Thread name shown in continuation card headers
    */
-  async updateStreamingMessage(messageId: string, elements: any[], openId?: string, threadName?: string, cwd?: string, activity?: ActivityProgressInfo): Promise<boolean> {
+  async updateStreamingMessage(messageId: string, elements: any[], openId?: string, threadName?: string, cwd?: string, activity?: ActivityProgressInfo, current?: () => Promise<boolean>): Promise<boolean> {
     const headerElements = this.createResponseHeaderElements(threadName || 'Resolving thread...', cwd, this.cardSource(messageId));
     return this.withMessageLock(messageId, async () => {
       const shell = this.activityShells.get(messageId);
@@ -2085,155 +2073,180 @@ Examples:
         if (shell) shell.activity = normalized;
         else this.activityShells.set(messageId, { activity: normalized });
       }
-      const pages = await this.deliverStreamingMessage(messageId, [...headerElements, ...prepareScheduledResult(elements)], openId, headerElements);
+      const pages = await this.deliverStreamingMessage(messageId, [...headerElements, ...prepareScheduledResult(elements)], openId, headerElements, undefined, current);
       return pages !== false;
     });
   }
 
   /** Return the exact pages used for delivery. Binding a control must never run the paginator again. */
   private async deliverStreamingMessage(messageId: string, elements: any[], openId: string | undefined,
-    continuationHeaderElements: any[], final?: {
+    header: any[], final?: {
       trailingElements: any[]; keepCompletionWithBody: boolean; reserveFiles: boolean; current?: () => Promise<boolean>;
-    }): Promise<any[][] | false> {
+    }, streamCurrent?: () => Promise<boolean>): Promise<any[][] | false> {
     try {
-      const diagnosticOperation = final ? 'finalize' : 'update';
-      const current = final?.current;
-      // Get or initialize message chain
-      let chain = this.messageChains.get(messageId);
-      if (!chain) {
-        chain = [messageId]; // First message in chain
-        this.messageChains.set(messageId, chain);
-      }
-
-      // Split elements into chunks based on Feishu Card 2.0 limits
+      const chain = this.messageChains.get(messageId) ?? [messageId];
+      this.messageChains.set(messageId, chain);
       const shell = this.activityShells.get(messageId);
-      const activityTail = shell && shell.finishedAt === undefined ? createActivityElement(shell.activity) : undefined;
-      const chunks = this.splitElementsIntoChunks(elements, continuationHeaderElements, final?.trailingElements,
-        activityTail, final?.keepCompletionWithBody, final?.reserveFiles);
-      const tailIndex = activityTail ? chunks.length - 1 : -1;
-      console.log(`[FeishuHandler] Need ${chunks.length} card(s), currently have ${chain.length} card(s)`);
-      let hashes = this.cardContentHashes.get(messageId);
-      if (!hashes) {
-        hashes = [];
-        this.cardContentHashes.set(messageId, hashes);
-      }
-      let fallbackCards = this.plainTextCards.get(messageId);
-      if (!fallbackCards) {
-        fallbackCards = new Set();
-        this.plainTextCards.set(messageId, fallbackCards);
-      }
-      const remainders = this.toolPageRemainders.get(messageId) ?? new Map<number, ToolPageRemainder>();
-      const isTool = (element: any) => element.tag === 'collapsible_panel'
-        && typeof element.element_id === 'string' && element.element_id.startsWith(TOOL_CALL_ELEMENT_PREFIX);
-      const nextToolIds = chunks.map(chunk => new Set<string>(chunk.filter(isTool).map(element => element.element_id)));
-      const clearDeliveredPage = async (index: number, elements: any[]) => {
-        const cardId = chain[index];
-        const fallback = fallbackCards.has(index);
-        const content = JSON.stringify({ schema: '2.0', body: { elements: fallback ? plainTextCard(elements) : elements } });
-        await this.sendCardRequest(content, async body => {
-          const result = await this.patchAssistantCard(cardId, messageId, body, current);
-          if (!result?.code) this.workerContexts?.remember(cardId, messageId, body);
-          return result;
-        }, () => fallbackCards.add(index), !fallback, { operation: 'tail-clear', cardId, rootId: messageId, index });
-        hashes[index] = '';
-      };
-      // Remove previous owners before publishing moved tools, including still-active
-      // source pages. Failed cleanup keeps its receipt and cannot acknowledge the update.
-      for (const [index, remainder] of remainders) {
-        if ([...remainder.ids].every(id => nextToolIds[index]?.has(id))) continue;
-        await clearDeliveredPage(index, remainder.elements);
-        remainders.delete(index);
-        if (shell?.tail?.index === index) shell.tail = undefined;
-      }
-      // Clear the actual previously delivered tail before moving it, including a
-      // surplus page after content shrinks. Preserve its worker controls/content.
-      if (shell?.tail && shell.tail.index !== tailIndex) {
-        const previous = shell.tail;
-        const cardId = chain[previous.index];
-        if (cardId) {
-          // A later ordinary patch must remain eligible after fallback or control decoration.
-          await clearDeliveredPage(previous.index, previous.elements);
+      const activity = shell && shell.finishedAt === undefined ? createActivityElement(shell.activity) : undefined;
+      const normal = this.splitElementsIntoChunks(elements, header, final?.trailingElements,
+        activity, final?.keepCompletionWithBody, final?.reserveFiles);
+      const tail = final?.trailingElements ?? (activity ? [activity] : []);
+      let state = this.cardReflows.get(chain);
+      const layout = (choices: CardReflowState) => new CardReflow(choices, (page, last) =>
+        !this.checkIfElementsNeedSplitting(page, last && !!final?.reserveFiles));
+      let reflow = state ? layout(state) : undefined;
+      let chunks = reflow ? reflow.render(normal, header, tail) : normal;
+      for (let attempt = 0; ; attempt++) {
+        const isolated = state?.isolated;
+        if (isolated) {
+          if (!final || !openId) return false;
+          const answer = reflow!.remainingAnswer(isolated.rejected);
+          if (!answer.length) return false;
+          const note = { tag: 'markdown', text_size: 'notation', content: 'Some earlier details could not be displayed.' };
+          const pages = this.splitElementsIntoChunks([...header, note, ...answer, ...tail],
+            header, tail, undefined, final.keepCompletionWithBody, final.reserveFiles);
+          // Keep previously confirmed IDs in the reply route, without re-sending their content.
+          chunks = [...Array.from({ length: isolated.start }, () => []), ...pages];
         }
-        shell.tail = undefined;
-      }
-      const rememberPage = (index: number) => {
-        if (nextToolIds[index].size) {
-          remainders.set(index, { ids: nextToolIds[index], elements: [
-            ...chunks[index].filter(element => !isTool(element) && element.element_id !== ACTIVITY_ELEMENT_ID),
-            { tag: 'markdown', text_size: 'notation', content: 'Tool details moved to another card.' },
-          ] });
-          this.toolPageRemainders.set(messageId, remainders);
-        } else remainders.delete(index);
-        if (shell && index === tailIndex) shell.tail = { index,
-          elements: chunks[index].filter(element => element.element_id !== ACTIVITY_ELEMENT_ID) };
-      };
-      const payloadFor = (index: number) => JSON.stringify({ schema: '2.0',
-        body: { elements: fallbackCards.has(index) ? plainTextCard(chunks[index]) : chunks[index] } });
-      const payloads = chunks.map((_, index) => payloadFor(index));
-      const nextHashes = payloads.map(payload => createHash('sha256').update(payload).digest('hex'));
-      const usePlainText = (index: number) => {
-        fallbackCards.add(index);
-        payloads[index] = payloadFor(index);
-        nextHashes[index] = createHash('sha256').update(payloads[index]).digest('hex');
-      };
-      const patchCard = async (index: number): Promise<void> => {
-        if (hashes[index] === nextHashes[index]) {
-          this.cardDiagnostics.skip({ operation: diagnosticOperation, cardId: chain[index], rootId: messageId, index });
-          return;
-        }
-        await this.sendCardRequest(payloads[index], async content => {
-          const result = await this.patchAssistantCard(chain[index], messageId, content, current);
-          if (!result?.code) this.workerContexts?.remember(chain[index], messageId, content);
-          return result;
-        }, () => usePlainText(index), !fallbackCards.has(index), { operation: diagnosticOperation, cardId: chain[index], rootId: messageId, index });
-        // Failed requests must remain eligible for retry.
-        hashes[index] = nextHashes[index];
-        rememberPage(index);
-      };
-
-      await patchCard(0);
-
-      // Handle continuation chunks: only create new cards, never delete during streaming.
-      // Deleting a card causes Feishu UI to show "message retracted" which is confusing.
-      // Surplus cards retain non-tool content; obsolete paired tool rows were cleared above.
-      if (chunks.length > 1 && openId) {
-        const existingContinuationCards = chain.slice(1);
-        const neededContinuationCards = chunks.length - 1;
-
-        // Update existing continuation cards
-        for (let i = 0; i < Math.min(existingContinuationCards.length, neededContinuationCards); i++) {
-          const chunkIndex = i + 1;
-          await patchCard(chunkIndex);
-        }
-
-        // Create new continuation cards if needed
-        if (neededContinuationCards > existingContinuationCards.length) {
-          console.log(`[FeishuHandler] Creating ${neededContinuationCards - existingContinuationCards.length} new continuation card(s)`);
-          for (let i = existingContinuationCards.length; i < neededContinuationCards; i++) {
-            const chunkIndex = i + 1;
-            const newMessageId = await this.createContinuationCard(openId,
-              fallbackCards.has(chunkIndex) ? plainTextCard(chunks[chunkIndex]) : chunks[chunkIndex],
-              () => usePlainText(chunkIndex), !fallbackCards.has(chunkIndex), undefined, messageId, chunkIndex, current);
-            if (newMessageId) {
-              chain.push(newMessageId);
-              hashes[chunkIndex] = nextHashes[chunkIndex];
-              rememberPage(chunkIndex);
-            } else {
-              // Keep card indices aligned so the missing chunk can be retried.
-              return false;
-            }
+        try {
+          const delivered = await this.writeAssistantPages(messageId, chain, chunks, openId, !!final,
+            activity ? chunks.length - 1 : -1, isolated?.start ?? 0, final?.current ?? (state ? streamCurrent : undefined));
+          return delivered ? chunks : false;
+        } catch (error) {
+          // No replay on ambiguous outcomes, one-shot menus, or failure of the isolated answer.
+          if (!(error instanceof PageRejection) || !header.length || !openId || isolated) return false;
+          if (!state) {
+            state = new CardReflowState();
+            this.cardReflows.set(chain, state);
+            reflow = layout(state);
+            reflow.render(normal, header, tail);
           }
+          const step = !error.cleanup && attempt < 8 && reflow!.advance(error.index);
+          if (step) {
+            const updated = reflow!.render(normal, header, tail);
+            if (updated.length > chunks.length) {
+              // The Markdown parser fallback belongs to the page that moved, not its previous slot.
+              const previous = this.plainTextCards.get(messageId);
+              if (previous?.size) this.plainTextCards.set(messageId,
+                new Set([...previous].map(i => i > error.index ? i + 1 : i)));
+            }
+            chunks = updated;
+          } else {
+            if (!final || !reflow!.remainingAnswer(error.index).length) return false;
+            state.isolated = { start: chain.length, rejected: error.index };
+          }
+          deliveryEvent('card_content_recovery', { card: taskCorrelation(messageId), index: error.index,
+            action: step || 'isolate', count: attempt + 1 });
         }
-
-        this.messageChains.set(messageId, chain);
       }
-
-      return chunks;
-    } catch (error: any) {
-      // Attempt errors are recorded and rate-limited at the exact send boundary.
-      // Do not print the SDK error again here (it can contain the entire card).
+    } catch {
+      // SDK errors can contain the entire card. Only the send boundary logs them.
       return false;
     }
+  }
+
+  /** Advance hashes and card indices only after a confirmed write. Recheck moved tool owners on every reflow. */
+  private async writeAssistantPages(messageId: string, chain: string[], chunks: any[][], openId: string | undefined,
+    final: boolean, tailIndex: number, start: number, current?: () => Promise<boolean>): Promise<boolean> {
+    const diagnosticOperation = final ? 'finalize' : 'update';
+    const shell = this.activityShells.get(messageId);
+    let hashes = this.cardContentHashes.get(messageId);
+    if (!hashes) {
+      hashes = [];
+      this.cardContentHashes.set(messageId, hashes);
+    }
+    let fallbackCards = this.plainTextCards.get(messageId);
+    if (!fallbackCards) {
+      fallbackCards = new Set();
+      this.plainTextCards.set(messageId, fallbackCards);
+    }
+    const remainders = this.toolPageRemainders.get(messageId) ?? new Map<number, ToolPageRemainder>();
+    const isTool = (element: any) => (element.tag === 'collapsible_panel' || element.tag === 'markdown')
+      && typeof element.element_id === 'string' && element.element_id.startsWith(TOOL_CALL_ELEMENT_PREFIX);
+    const nextToolIds = chunks.map(chunk => new Set<string>(chunk.filter(isTool).map(element => element.element_id)));
+    const clearDeliveredPage = async (index: number, elements: any[]) => {
+      const cardId = chain[index];
+      const fallback = fallbackCards.has(index);
+      const content = JSON.stringify({ schema: '2.0', body: { elements: fallback ? plainTextCard(elements) : elements } });
+      await this.sendCardRequest(content, async body => {
+        const result = await this.patchAssistantCard(cardId, messageId, body, current);
+        if (!result?.code) this.workerContexts?.remember(cardId, messageId, body);
+        return result;
+      }, () => fallbackCards.add(index), !fallback, { operation: 'tail-clear', cardId, rootId: messageId, index })
+        .catch(error => { throw isCardContentRejection(error) ? new PageRejection(index, true) : error; });
+      hashes[index] = '';
+    };
+    // Remove previous owners before publishing moved tools, including still-active
+    // source pages. Failed cleanup keeps its receipt and cannot acknowledge the update.
+    for (const [index, remainder] of remainders) {
+      if (index < start) continue;
+      if ([...remainder.ids].every(id => nextToolIds[index]?.has(id))) continue;
+      await clearDeliveredPage(index, remainder.elements);
+      remainders.delete(index);
+      if (shell?.tail?.index === index) shell.tail = undefined;
+    }
+    // Clear the actual previously delivered tail before moving it, including a
+    // surplus page after content shrinks. Preserve its worker controls/content.
+    if (shell?.tail && shell.tail.index >= start && shell.tail.index !== tailIndex) {
+      const previous = shell.tail;
+      const cardId = chain[previous.index];
+      if (cardId) {
+        // A later ordinary patch must remain eligible after fallback or control decoration.
+        await clearDeliveredPage(previous.index, previous.elements);
+      }
+      shell.tail = undefined;
+    }
+    const rememberPage = (index: number) => {
+      if (nextToolIds[index].size) {
+        remainders.set(index, { ids: nextToolIds[index], elements: [
+          ...chunks[index].filter(element => !isTool(element) && element.element_id !== ACTIVITY_ELEMENT_ID),
+          { tag: 'markdown', text_size: 'notation', content: 'Tool details moved to another card.' },
+        ] });
+        this.toolPageRemainders.set(messageId, remainders);
+      } else remainders.delete(index);
+      if (shell && index === tailIndex) shell.tail = { index,
+        elements: chunks[index].filter(element => element.element_id !== ACTIVITY_ELEMENT_ID) };
+    };
+    const payloadFor = (index: number) => JSON.stringify({ schema: '2.0',
+      body: { elements: fallbackCards.has(index) ? plainTextCard(chunks[index]) : chunks[index] } });
+    const payloads = chunks.map((_, index) => payloadFor(index));
+    const nextHashes = payloads.map(payload => createHash('sha256').update(payload).digest('hex'));
+    const usePlainText = (index: number) => {
+      fallbackCards.add(index);
+      payloads[index] = payloadFor(index);
+      nextHashes[index] = createHash('sha256').update(payloads[index]).digest('hex');
+    };
+    const patchCard = async (index: number): Promise<void> => {
+      if (hashes[index] === nextHashes[index]) {
+        this.cardDiagnostics.skip({ operation: diagnosticOperation, cardId: chain[index], rootId: messageId, index });
+        return;
+      }
+      await this.sendCardRequest(payloads[index], async content => {
+        const result = await this.patchAssistantCard(chain[index], messageId, content, current);
+        if (!result?.code) this.workerContexts?.remember(chain[index], messageId, content);
+        return result;
+      }, () => usePlainText(index), !fallbackCards.has(index), { operation: diagnosticOperation, cardId: chain[index], rootId: messageId, index })
+        .catch(error => { throw isCardContentRejection(error) ? new PageRejection(index) : error; });
+      // Failed requests must remain eligible for retry.
+      hashes[index] = nextHashes[index];
+      rememberPage(index);
+    };
+
+    for (let index = start; index < chunks.length; index++) {
+      if (index < chain.length) {
+        await patchCard(index);
+      } else {
+        if (!openId) break; // Legacy callers may patch only the root without a recipient.
+        const id = await this.createContinuationCard(openId,
+          fallbackCards.has(index) ? plainTextCard(chunks[index]) : chunks[index],
+          () => usePlainText(index), !fallbackCards.has(index), undefined, messageId, index, current);
+        if (!id) return false;
+        chain.push(id);
+        hashes[index] = nextHashes[index];
+        rememberPage(index);
+      }
+    }
+    return true;
   }
 
   /**
@@ -2349,6 +2362,7 @@ Examples:
         } else await options.onDelivered([...chain]);
       }
 
+      if (options?.current && !await options.current()) return false;
       if (!bare && this.inlineFiles && lastCardId) {
         try { await this.inlineFiles.bind(messageId, lastCardId); } catch { /* Hold file controls if the complete durable parent binding is unavailable. */ }
       }

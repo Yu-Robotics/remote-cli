@@ -113,7 +113,7 @@ describe('Router wire compatibility', () => {
     await vi.mocked(feishu.setOnStartStreaming).mock.calls[0][0]('early', 'owner', 'card', 'device-1');
     await receive({ type: 'stream_context', messageId: 'early', openId: 'owner',
       threadId: 'thread-id', threadName: 'thread-9', cwd: '/project' });
-    expect(feishu.updateStreamingMessage).toHaveBeenCalledWith('card', expect.any(Array), 'owner', 'thread-9', '/project');
+    expect(feishu.updateStreamingMessage).toHaveBeenCalledWith('card', expect.any(Array), 'owner', 'thread-9', '/project', undefined, expect.any(Function));
   });
   it('negotiates standalone maintenance messages only for opted-in registered current devices', async () => {
     const maintenance = (server as any).maintenanceCards;

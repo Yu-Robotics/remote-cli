@@ -60,7 +60,7 @@ describe('BindingManager serialized ownership mutations', () => {
     const enrolling = manager.redeemBindingCode('user-a', issued.code, 'Device', approve);
     await started;
     const competing = manager.bindUser('user-b', 'device-a', 'Other');
-    const unbinding = manager.unbindUser('user-a', async deviceId => { events.push(`revoke:${deviceId}`); });
+    const unbinding = manager.unbindDevice('user-a', 'device-a', async deviceId => { events.push(`revoke:${deviceId}`); });
     releaseApproval();
 
     await enrolling;
@@ -92,7 +92,7 @@ describe('BindingManager serialized ownership mutations', () => {
     await store.setDeviceToUserMap('device-a', 'user-a');
 
     await expect(manager.bindUser('user-a', 'device-a', 'Renamed')).rejects.toThrow(/ambiguous/i);
-    await expect(manager.unbindUser('user-b')).rejects.toThrow(/ambiguous/i);
+    await expect(manager.unbindDevice('user-b', 'device-a')).rejects.toThrow(/ambiguous/i);
     expect(store.getUserBinding('user-a')?.devices[0].deviceName).toBe('Device');
     expect(store.getUserBinding('user-b')).not.toBeNull();
     expect(store.getUserByDeviceId('device-a')).toBe('user-a');
