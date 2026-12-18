@@ -404,6 +404,306 @@ describe('unified device and thread manager', () => {
     { tag: 'markdown', content: 'Reply from: A / default' },
     { tag: 'button', text: { tag: 'plain_text', content: '+ New' }, behaviors: [{ type: 'callback', value: { action: 'new_thread' } }] }];
 
+  describe('live reply activity', () => {
+    const source = () => [...sourceElements().slice(0, 2), ...buttonRows(sourceElements().slice(2))];
+    const running = [{ id: 'project-id', name: 'thread-2', status: 'running' }];
+    const waiting = [{ ...running[0], status: 'waiting' }];
+    const tick = () => vi.advanceTimersByTimeAsync(1100);
+    async function reply(id: string, order: number) {
+      const callback = vi.fn(async (_elements: any[], _current?: () => boolean) => {});
+      const prepared = manager.responseControls('owner', 'a', source)!;
+      await store.setCardThread(id, { openId: 'owner', deviceId: 'a', threadId: 'default-id',
+        epoch: binding().epoch, expiresAt: Date.now() + 7200000 });
+      await manager.bindResponse(prepared.token, id, callback, undefined, order);
+      return { callback, prepared };
+    }
+
+    it('keeps refreshing the source after opening offline devices with no live remote probe', async () => {
+      const a = connect('a');
+      const { prepared, callback } = await reply('latest', 1);
+      await manager.action('owner', 'latest', responseOffer(prepared.token, 'offline'));
+      const before = callback.mock.calls.at(-1)![0];
+      expect(JSON.stringify(before)).toContain('Online devices');
+      vi.useFakeTimers();
+      manager.receiveActivity(binding(), a as any, waiting);
+      await tick();
+      const last = callback.mock.calls.at(-1)![0];
+      expect(last[2].content).toContain('Waiting #2');
+      expect(last.filter((_, i) => i !== 2)).toEqual(before);
+    });
+
+    it('avoids a delayed repaint when binding storage is no longer available', async () => {
+      const a = connect('a');
+      const { callback } = await reply('latest', 1);
+      vi.useFakeTimers();
+      manager.receiveActivity(binding(), a as any, running);
+      const read = vi.spyOn(store, 'getBindingLifetime').mockImplementation(() => { throw new Error('unavailable'); });
+      try {
+        await tick();
+        expect(callback).not.toHaveBeenCalled();
+      } finally { read.mockRestore(); }
+    });
+
+    it('resamples while an inventory update is in flight and keeps the accepted buttons', async () => {
+      const a = connect('a');
+      connect('b');
+      const { callback, prepared } = await reply('latest', 1);
+      let finish!: () => void;
+      callback.mockImplementationOnce(() => new Promise<void>(resolve => { finish = resolve; }));
+      await vi.waitFor(() => expect(finish).toBeDefined());
+      const card = (manager as any).responses.get(prepared.token);
+      vi.useFakeTimers();
+      manager.receiveActivity(binding(), a as any, running);
+      finish();
+      await card.patchTail;
+      await tick();
+      expect(callback).toHaveBeenCalledTimes(2);
+      const after = callback.mock.calls[1][0];
+      expect(after[2].content).toContain('Running #2');
+      expect(after.filter((_, index) => index !== 2)).toEqual(callback.mock.calls[0][0]);
+    });
+
+    it('does not retire the latest reply on a rejected automatic inventory update', async () => {
+      const a = connect('a');
+      connect('b');
+      const { callback, prepared } = await reply('latest', 1);
+      callback.mockRejectedValueOnce(new Error('rejected'));
+      await vi.waitFor(() => expect(callback).toHaveBeenCalledOnce());
+      expect(manager.hasResponse('latest')).toBe(true);
+      vi.useFakeTimers();
+      manager.receiveActivity(binding(), a as any, running);
+      await tick();
+      expect(callback).toHaveBeenCalledTimes(2);
+      expect(callback.mock.calls[1][0].filter((_, index) => index !== 2)).toEqual(prepared.elements);
+    });
+
+    it('coalesces changes only on the latest delivered page, even after an older reply finishes or is clicked', async () => {
+      const socket = connect('a');
+      const newer = await reply('newer', 2);
+      const older = await reply('older', 1);
+      vi.useFakeTimers();
+      const observe = (active: unknown) => manager.receiveActivity(binding(), socket as any, active);
+      observe(running);
+      observe(waiting);
+      expect(newer.callback).not.toHaveBeenCalled();
+      await tick();
+      expect(newer.callback).toHaveBeenCalledOnce();
+      const updated = newer.callback.mock.calls[0][0];
+      expect(updated[2].content).toContain('Waiting #2');
+      expect(updated.filter((_: any, index: number) => index !== 2)).toEqual(newer.prepared.elements);
+      expect(older.callback).not.toHaveBeenCalled();
+      observe(waiting);
+      observe([{ ...running[0], status: 'invalid' }]);
+      await tick();
+      expect(newer.callback).toHaveBeenCalledOnce();
+      await manager.refreshResponse('older');
+      expect(older.callback.mock.calls[0][0][2].content).toContain('Waiting #2');
+      observe([]);
+      await tick();
+      expect(newer.callback.mock.calls.at(-1)![0]).toEqual(newer.prepared.elements);
+      expect(older.callback).toHaveBeenCalledOnce();
+    });
+
+    it('fences the old reply during delivery bookkeeping and after the new page becomes a receipt', async () => {
+      const a = connect('a');
+      const old = await reply('old', 1);
+      const prepared = manager.responseControls('owner', 'a', source)!;
+      vi.useFakeTimers();
+      manager.receiveActivity(binding(), a as any, running);
+      manager.noteResponseDelivery(prepared.token, 3);
+      await tick();
+      expect(old.callback).not.toHaveBeenCalled();
+      const callback = vi.fn(async (_elements: any[]) => {});
+      await store.setCardThread('new', { openId: 'owner', deviceId: 'a', threadId: 'default-id',
+        epoch: binding().epoch, expiresAt: Date.now() + 7200000 });
+      await manager.bindResponse(prepared.token, 'new', callback, undefined, 3);
+      await tick();
+      expect(callback.mock.calls[0][0][2].content).toContain('Running #2');
+      manager.receiveActivity(binding(), a as any, waiting);
+      manager.retireResponse('new');
+      expect(manager.hasResponse('new')).toBe(false);
+      const late = await reply('late', 2);
+      manager.receiveActivity(binding(), a as any, []);
+      await tick();
+      expect(callback).toHaveBeenCalledOnce();
+      expect(late.callback).not.toHaveBeenCalled();
+      expect(old.callback).not.toHaveBeenCalled();
+    });
+
+    it('drops scheduled updates on promotion, binding expiry, a stale socket or shutdown', async () => {
+      const socket = connect('a');
+      const first = await reply('first', 1);
+      vi.useFakeTimers();
+      manager.receiveActivity(binding(), socket as any, running);
+      const recent = await reply('recent', 2);
+      expect(recent.prepared.elements[2].content).toContain('Running #2');
+      await tick();
+      expect(first.callback).not.toHaveBeenCalled();
+      manager.receiveActivity({ ...binding(), epoch: 'other' }, socket as any, waiting);
+      manager.receiveActivity({ ...binding(), openId: 'other' }, socket as any, waiting);
+      manager.receiveActivity(binding(), {} as any, waiting);
+      await tick();
+      expect(recent.callback).not.toHaveBeenCalled();
+      manager.receiveActivity(binding(), socket as any, waiting);
+      await store.removeCardThread('recent');
+      await tick();
+      expect(recent.callback).not.toHaveBeenCalled();
+      const final = await reply('final', 3);
+      manager.receiveActivity(binding(), socket as any, []);
+      await manager.stop();
+      await tick();
+      expect(final.callback).not.toHaveBeenCalled();
+    });
+
+    it('retains the last accepted controls after a transient activity patch failure and retries once', async () => {
+      const socket = connect('a');
+      const { callback } = await reply('latest', 1);
+      callback.mockRejectedValueOnce(new Error('temporary error'));
+      vi.useFakeTimers();
+      manager.receiveActivity(binding(), socket as any, waiting);
+      await tick();
+      expect(manager.hasResponse('latest')).toBe(true);
+      await vi.advanceTimersByTimeAsync(5000);
+      expect(callback).toHaveBeenCalledTimes(2);
+      expect(callback.mock.calls.at(-1)![0][2].content).toContain('Waiting #2');
+      expect(notify).not.toHaveBeenCalled();
+    });
+
+    it('corrects an in-flight update even when the state returns to its original value', async () => {
+      const socket = connect('a');
+      const { callback } = await reply('live', 1);
+      vi.useFakeTimers();
+      let finish!: () => void;
+      callback.mockImplementationOnce(async () => new Promise<void>(resolve => { finish = resolve; }));
+      manager.receiveActivity(binding(), socket as any, running);
+      await tick();
+      manager.receiveActivity(binding(), socket as any, []);
+      await tick();
+      expect(callback).toHaveBeenCalledOnce();
+      finish();
+      await tick();
+      expect(callback).toHaveBeenCalledTimes(2);
+      expect(JSON.stringify(callback.mock.calls.at(-1)![0])).not.toContain('Running');
+    });
+
+    it('corrects an ambiguous failure when the next state is the original idle state', async () => {
+      const socket = connect('a');
+      const { callback, prepared } = await reply('latest', 1);
+      callback.mockRejectedValueOnce(new Error('missing receipt'));
+      vi.useFakeTimers();
+      manager.receiveActivity(binding(), socket as any, running);
+      await tick();
+      manager.receiveActivity(binding(), socket as any, []);
+      await vi.advanceTimersByTimeAsync(3500);
+      expect(callback).toHaveBeenCalledTimes(2);
+      expect(callback.mock.calls.at(-1)![0]).toEqual(prepared.elements);
+    });
+
+    it('clears disconnected activity and ignores the former socket after a reconnect', async () => {
+      const first = connect('a');
+      manager.receiveActivity(binding(), first as any, waiting);
+      const { callback, prepared } = await reply('latest', 1);
+      expect(prepared.elements[2].content).toContain('Waiting #2');
+      vi.useFakeTimers();
+      hub.unregisterConnection('a');
+      manager.disconnect('a');
+      await tick();
+      expect(callback).toHaveBeenCalledOnce();
+      expect(JSON.stringify(callback.mock.calls[0][0])).not.toContain('Waiting #2');
+      const second = connect('a');
+      manager.receiveActivity(binding(), first as any, waiting);
+      manager.receiveActivity(binding(), second as any, running);
+      await tick();
+      expect(callback.mock.calls.at(-1)![0][2].content).toContain('Running #2');
+    });
+
+    it('keeps the source live after an expanded device is unbound', async () => {
+      const a = connect('a'), b = connect('b');
+      const prior = binding('b');
+      manager.receiveActivity(prior, b as any, waiting);
+      const { callback, prepared } = await reply('latest', 1);
+      expect(JSON.stringify(prepared.elements)).toContain('Waiting #2');
+      await vi.waitFor(() => expect(callback).toHaveBeenCalled());
+      const card = (manager as any).responses.get(prepared.token);
+      await card.patchTail;
+      callback.mockClear();
+      await bindings.unbindDevice('owner', 'b');
+      vi.useFakeTimers();
+      manager.clearActivity('b', 'owner');
+      manager.receiveActivity(binding(), a as any, running);
+      await tick();
+      await card.patchTail;
+      expect(callback).toHaveBeenCalledOnce();
+      expect(JSON.stringify(callback.mock.calls[0][0])).not.toContain('**B**');
+      expect(callback.mock.calls[0][0][2].content).toContain('Running #2');
+      manager.receiveActivity(prior, b as any, waiting);
+      manager.receiveActivity(binding(), a as any, []);
+      await tick();
+      expect(callback).toHaveBeenCalledTimes(2);
+      expect(JSON.stringify(callback.mock.calls.at(-1)![0])).not.toMatch(/Waiting|Running/);
+    });
+
+    it('retains the delivered selectors on an activity update after an overlapping New fails', async () => {
+      const a = connect('a'), b = connect('b', false);
+      const { callback, prepared } = await reply('latest', 1);
+      const add = responseOffer(prepared.token, 'new', 'b');
+      let release!: () => void;
+      callback.mockImplementationOnce(() => new Promise<void>(resolve => { release = resolve; }));
+      await vi.waitFor(() => expect(b.send).toHaveBeenCalled());
+      await manager.response('b', b as any, { messageId: JSON.parse(b.send.mock.calls[0][0]).messageId, status: { threads } });
+      await vi.waitFor(() => expect(release).toBeDefined());
+      const card = (manager as any).responses.get(prepared.token);
+      b.readyState = 3;
+      try { await expect(manager.action('owner', 'latest', add)).rejects.toThrow('offline'); }
+      finally { b.readyState = 1; release(); }
+      await card.patchTail;
+      const before = callback.mock.calls[0][0];
+      expect(JSON.stringify(before)).toContain('Project');
+      vi.useFakeTimers();
+      manager.receiveActivity(binding(), a as any, running);
+      await tick();
+      expect(callback).toHaveBeenCalledTimes(2);
+      const after = callback.mock.calls[1][0];
+      expect(after[2].content).toContain('Running #2');
+      expect(after.filter((_, i) => i !== 2)).toEqual(before);
+    });
+
+    it('keeps same-numbered activity under its own device, including manual refresh in the manager', async () => {
+      const a = connect('a'), b = connect('b');
+      await manager.inventory('owner', 'b');
+      manager.receiveActivity(binding(), a as any, running);
+      manager.receiveActivity(binding('b'), b as any, waiting);
+      const { elements } = manager.responseControls('owner', 'a', source)!;
+      expect(elements[2].content).toContain('Running #2');
+      const index = elements.findIndex(e => e.content?.includes('**B**'));
+      expect(index).toBeGreaterThan(2);
+      expect(elements[index + 1].content).toContain('Waiting #2');
+      expect(elements[index + 2].tag).toBe('column_set');
+      await manager.open('owner');
+      expect(JSON.stringify(create.mock.calls.at(-1)[1])).toContain('Running #2');
+      expect(JSON.stringify(create.mock.calls.at(-1)[1])).toContain('Waiting #2');
+      await manager.open('owner', 'b');
+      expect(JSON.stringify(create.mock.calls.at(-1)[1])).toContain('Project · waiting');
+      manager.receiveActivity(binding('b'), b as any, []);
+      await click('refresh');
+      await vi.waitFor(() => expect(JSON.stringify(patch.mock.calls.at(-1)?.[1])).toContain('Project · idle'));
+      manager.disconnect('a');
+      expect(JSON.stringify(manager.responseControls('owner', 'a', source)!.elements)).not.toContain('Running #2');
+    });
+
+    it('omits activity before displacing buttons at the node or byte budget', () => {
+      const socket = connect('a');
+      const original = manager.responseControls('owner', 'a', source)!.elements;
+      manager.receiveActivity(binding(), socket as any, waiting);
+      for (const [nodes, bytes] of [[cardNodes(original), 48000], [160, Buffer.byteLength(JSON.stringify(original))]]) {
+        const { elements } = manager.responseControls('owner', 'a', source, nodes, bytes)!;
+        expect(JSON.stringify(elements)).not.toContain('Waiting');
+        expect(JSON.stringify(elements)).toContain('Manage threads');
+        expect(JSON.stringify(elements)).toContain('new_thread');
+      }
+    });
+  });
+
   it.each(['manager', 'reply'])('accepts the visible %s selector while the background patch is waiting for Feishu', async kind => {
     connect('a'); connect('b'); await manager.inventory('owner', 'b'); await sourceCard();
     let release!: () => void;

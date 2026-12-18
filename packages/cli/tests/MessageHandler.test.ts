@@ -91,6 +91,7 @@ function buildHandler(mockExecutorOverrides: Record<string, any> = {}) {
     getThread: vi.fn().mockImplementation((id: string) => id === defaultThread.id ? defaultThread : undefined),
     getThreadByName: vi.fn().mockImplementation((name: string) => name === 'default' ? defaultThread : undefined),
     listThreads: vi.fn().mockReturnValue([defaultThread]),
+    activityLabels: vi.fn(() => [{ id: defaultThread.id, name: defaultThread.name }]),
     createThread: vi.fn().mockResolvedValue({ id: 'new-thread-id', name: 'thread-2', workingDirectory: '/home/user/test-project', sessionId: null, createdAt: Date.now(), lastActiveAt: Date.now() }),
     deleteThread: vi.fn().mockResolvedValue(undefined),
     updateThread: vi.fn().mockImplementation(async (id: string, updates: any) => ({ ...defaultThread, ...updates })),
@@ -413,6 +414,133 @@ describe('MessageHandler', () => {
       finish({ success: true, output: 'Done' });
       await run;
     }
+  });
+
+  describe('thread activity snapshots', () => {
+    const snapshots = () => ctx.mockWsClient.send.mock.calls.map(([frame]: any[]) => frame)
+      .filter((frame: any) => frame.type === 'thread_activity');
+    const owner = { deviceId: 'device', openId: 'owner', epoch: 'one' };
+    const bind = (enabled = true, scheduleBinding = owner) => {
+      ctx.mockConfig.get.mockImplementation((key: string) => key === 'deviceId' ? 'device' : undefined);
+      return ctx.handler.handleMessage({ type: 'binding_confirm', data: {
+        success: true, scheduleBinding, capabilities: enabled
+          ? { threadActivityV1: true, scheduleResultsV1: true, hostSchedulesV1: true } : {},
+      } } as any);
+    };
+    const thread = { id: 'default-thread-id', name: 'default' };
+
+    it.each([true, false])('tracks admitted execution, input changes without progress and settlement (%s)', async success => {
+      vi.useFakeTimers();
+      let finish!: (result: any) => void;
+      ctx.mockExecutor.execute.mockImplementation(() => new Promise(resolve => { finish = resolve; }));
+      const waiting = ctx.mockExecutor.isWaitingInput = vi.fn(() => false);
+      await bind(false);
+      expect(snapshots()).toEqual([]);
+      await bind();
+      expect(snapshots()).toEqual([{ type: 'thread_activity', active: [] }]);
+      const run = ctx.handler.handleMessage({ type: 'command', messageId: 'foreground', openId: 'owner', content: 'Inspect' });
+      try {
+        await vi.waitFor(() => expect(finish).toBeDefined());
+        await vi.advanceTimersByTimeAsync(1000);
+        expect(snapshots().at(-1)?.active).toEqual([{ ...thread, status: 'running' }]);
+        waiting.mockReturnValue(true);
+        await vi.advanceTimersByTimeAsync(1000);
+        expect(snapshots().at(-1)?.active).toEqual([{ ...thread, status: 'waiting' }]);
+        waiting.mockReturnValue(false);
+        await vi.advanceTimersByTimeAsync(1000);
+        expect(snapshots().at(-1)?.active).toEqual([{ ...thread, status: 'running' }]);
+      } finally {
+        finish?.({ success, output: 'Done' });
+        await run;
+        vi.useRealTimers();
+      }
+      expect(snapshots().at(-1)).toEqual({ type: 'thread_activity', active: [] });
+    });
+
+    it('counts explicit user actions only, including a delegated request and a live queue confirmation', async () => {
+      const raw = ctx.handler as any;
+      ctx.mockExecutor.isWaitingInput = () => true;
+      ctx.mockExecutor.hasStructuredInput = () => false;
+      raw.pausedQueues.add(thread.id);
+      const worker = vi.spyOn(raw.delegation, 'hasUserRequest').mockReturnValue(true);
+      await bind();
+      const token = raw.beginThreadOperation(thread.id, 'request');
+      raw.markExecuting(raw.activeThreadOperations.get(thread.id), ctx.mockExecutor);
+      raw.threadActivity.sample();
+      expect(snapshots().at(-1)?.active).toEqual([{ ...thread, status: 'waiting' }]);
+      worker.mockReturnValue(false);
+      raw.finishThreadOperation(thread.id, token);
+      expect(snapshots().at(-1)?.active).toEqual([]);
+      raw.pendingApprovalCards.set('approval', { request: { threadId: thread.id, openId: owner.openId }, binding: owner });
+      expect(raw.activeThreads()[0].status).toBe('waiting');
+      raw.pendingApprovalCards.clear();
+      const info = { threadId: thread.id, expiresAt: Date.now() + 60000 };
+      const command = { binding: owner, openId: owner.openId };
+      raw.pendingQueueConfirmations.set('choice', { info, command });
+      expect(raw.activeThreads()[0].status).toBe('waiting');
+      info.expiresAt = Date.now() - 1;
+      expect(raw.activeThreads()).toEqual([]);
+      raw.pendingQueueConfirmations.clear();
+      await ctx.handler.handleMessage({ type: 'status', messageId: 'refresh' } as any);
+      expect(snapshots().at(-1)?.active).toEqual([]);
+    });
+
+    it('shows native compaction until the backend actually completes', async () => {
+      await bind();
+      let finish!: (result: { success: boolean }) => void;
+      ctx.mockExecutor.compactWhenFull = vi.fn(() => new Promise(resolve => { finish = resolve; }));
+      const pending = ctx.handler.handleMessage({ type: 'command', messageId: 'compact', openId: 'owner', content: '/compact' });
+      await vi.waitFor(() => expect(finish).toBeDefined());
+      (ctx.handler as any).threadActivity.sample();
+      expect(snapshots().at(-1)?.active).toEqual([{ ...thread, status: 'running' }]);
+      finish({ success: true });
+      await pending;
+      expect(snapshots().at(-1)?.active).toEqual([]);
+    });
+
+    it('does not present a cleanup or admission hold as ongoing execution', async () => {
+      const raw = ctx.handler as any;
+      await bind();
+      const token = raw.beginThreadOperation(thread.id, 'work');
+      raw.markExecuting(raw.activeThreadOperations.get(thread.id), ctx.mockExecutor);
+      expect(raw.activeThreads()).toEqual([{ ...thread, status: 'running' }]);
+      ctx.mockExecutor.isBusy = () => true;
+      ctx.mockExecutor.hasUncertainShutdown = () => true;
+      raw.finishThreadOperation(thread.id, token);
+      expect(raw.activeThreads()).toEqual([]);
+      ctx.mockExecutor.isGoalRunning = () => true;
+      expect(raw.activeThreads()).toEqual([{ ...thread, status: 'running' }]);
+    });
+
+    it.each([{ ...owner, openId: 'replacement' }, { ...owner, epoch: 'two' }])(
+      'filters prior operations, workers, approvals, queue choices and background goals on rebind to %o', async replacement => {
+        const raw = ctx.handler as any;
+        await ctx.handler.handleMessage({ type: 'binding_confirm', data: {
+          success: true, capabilities: { threadActivityV1: true },
+        } } as any);
+        expect(snapshots()).toHaveLength(0);
+        await bind();
+        const token = raw.beginThreadOperation(thread.id, 'work');
+        raw.markExecuting(raw.activeThreadOperations.get(thread.id), ctx.mockExecutor);
+        ctx.mockExecutor.isGoalRunning = () => true;
+        ctx.mockExecutor.isWaitingInput = () => true;
+        vi.spyOn(raw.delegation, 'hasUserRequest').mockReturnValue(true);
+        raw.pendingApprovalCards.set('approval', { request: { threadId: thread.id, openId: owner.openId }, binding: owner });
+        raw.pendingQueueConfirmations.set('choice', { info: { threadId: thread.id, expiresAt: Date.now() + 60000 },
+          command: { messageId: 'choice', binding: owner, openId: owner.openId } });
+        ctx.mockWsClient.onClose.mock.calls[0][0]();
+        raw.threadActivity.sample();
+        expect(snapshots()).toHaveLength(1);
+        await bind();
+        expect(snapshots().at(-1)?.active).toEqual([{ ...thread, status: 'waiting' }]);
+        ctx.mockWsClient.onClose.mock.calls[0][0]();
+        await bind(true, replacement);
+        expect(snapshots().slice(2)).toEqual([{ type: 'thread_activity', active: [] }]);
+        expect(raw.pendingQueueConfirmations.size).toBe(0);
+        raw.finishThreadOperation(thread.id, token);
+        expect(raw.activeThreads()).toEqual([]);
+        raw.pendingApprovalCards.clear();
+      });
   });
 
   describe('coordinator public activity', () => {

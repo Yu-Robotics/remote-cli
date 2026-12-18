@@ -2316,6 +2316,10 @@ export class ClaudePersistentExecutor extends EventEmitter implements IExecutor 
     return this.pendingApprovals.size > 0 || this.isWaitingForInput;
   }
 
+  hasStructuredInput(): boolean {
+    return this.pendingApprovals.size > 0;
+  }
+
   /**
    * Complete the current command
    */

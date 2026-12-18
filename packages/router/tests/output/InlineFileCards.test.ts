@@ -335,6 +335,108 @@ describe('owned assistant body composition', () => {
       const count = patch.mock.calls.length; await cards.refresh(owner.deviceId, owner.messageId); expect(patch).toHaveBeenCalledTimes(count);
     } finally { release(); await Promise.allSettled([writing, updating]); }
   });
+  it.each(['rejected', 'timeout', 'unconfirmed'])('does not replay a %s activity update on file refresh or restart', async outcome => {
+    rows = [row()]; await bind();
+    const update = cards.write('final-card', owner.rootId, body('Running #2'), async () => {
+      if (outcome === 'timeout') throw new Error('timeout');
+      return outcome === 'rejected' ? { code: 400 } : undefined;
+    });
+    if (outcome === 'timeout') await expect(update).rejects.toThrow('timeout');
+    else await update;
+    for (const status of ['Receiving', 'Completed']) {
+      rows = [{ ...row(), status }];
+      await cards.refresh(owner.deviceId, owner.messageId);
+      expect(last().body.elements[0].content).toBe('Assistant reply');
+      expect(JSON.stringify(panel())).toContain(status);
+      await cards.destroy(); cards = make(); await cards.initialize();
+    }
+  });
+  async function fillJournal() {
+    rows = [row()]; await bind();
+    const parents = (cards as any).parents as Map<string, any>;
+    const first = [...parents.values()][0];
+    const large = body('x'.repeat(2_770_000));
+    for (let i = 0; i < 3; i++) parents.set('other-' + i, { ...first, verified: true,
+      rootId: 'root-' + i, cardId: 'card-' + i, messageId: 'request-' + i, base: large });
+    return first;
+  }
+  it('preflights the aggregate journal limit before sending an inline replacement', async () => {
+    const first = await fillJournal();
+    const send = vi.fn(async () => ({ code: 0 }));
+    await expect(cards.write('final-card', owner.rootId, body('y'.repeat(100_000)), send)).rejects.toThrow('quota');
+    expect(send).not.toHaveBeenCalled();
+    expect(first.base).toBe(body());
+  });
+
+  it('reserves only pending growth across roots and releases it when delivery fails', async () => {
+    const other = { ...owner, messageId: 'second', rootId: 'second-root' };
+    const third = { ...owner, messageId: 'third', rootId: 'third-root' };
+    await fillJournal();
+    await cards.admit(other);
+    cards.remember('second-card', other.rootId, body());
+    await cards.bind(other.rootId, 'second-card');
+    await cards.admit(third);
+    const larger = body('y'.repeat(50_000));
+    let release!: () => void;
+    const hold = new Promise<void>(resolve => { release = resolve; });
+    const pending = vi.fn(async () => { await hold; throw new Error('failed delivery'); });
+    const first = cards.write('final-card', owner.rootId, larger, pending);
+    const send = vi.fn(async () => ({ code: 0 }));
+    try {
+      await vi.waitFor(() => expect(pending).toHaveBeenCalledOnce());
+      await expect(cards.write('second-card', other.rootId, larger, send)).rejects.toThrow('quota');
+      expect(send).not.toHaveBeenCalled();
+      cards.remember('third-card', third.rootId, larger);
+      await cards.bind(third.rootId, 'third-card');
+      expect(cards.ownerFor(third.deviceId, third.messageId)).toBeUndefined();
+      await expect(cards.write('second-card', other.rootId, body('small'), send)).resolves.toEqual({ code: 0 });
+    } finally {
+      release(); await expect(first).rejects.toThrow('failed delivery');
+    }
+    await expect(cards.write('second-card', other.rootId, larger, send)).resolves.toEqual({ code: 0 });
+    expect(send).toHaveBeenCalledTimes(2);
+    const file = path.join(root, 'journal', 'parents.json');
+    expect((await fs.stat(file)).size).toBeLessThanOrEqual(8 * 1024 * 1024);
+    await cards.destroy(); cards = make(); await cards.initialize();
+    rows = [{ ...row(), status: 'Receiving' }];
+    await cards.refresh(owner.deviceId, owner.messageId);
+    expect(last().body.elements[0].content).toBe('Assistant reply');
+  });
+
+  it('preserves a confirmed delivery when the following journal write fails', async () => {
+    rows = [row()]; await bind();
+    const report = vi.spyOn(console, 'error').mockImplementation(() => {});
+    vi.spyOn(cards as any, 'save').mockRejectedValueOnce(new Error('storage unavailable'));
+    const send = vi.fn(async () => ({ code: 0 }));
+    await expect(cards.write('final-card', owner.rootId, body('Changed'), send)).resolves.toEqual({ code: 0 });
+    expect(send).toHaveBeenCalledOnce();
+    expect(report).toHaveBeenCalledOnce();
+    rows = [{ ...row(), status: 'Receiving' }];
+    await cards.refresh(owner.deviceId, owner.messageId);
+    expect(last().body.elements[0].content).toBe('Changed');
+  });
+
+  it('does not retain file metadata that failed admission during an in-flight replacement', async () => {
+    rows = [row()]; await bind();
+    const parent = [...(cards as any).parents.values()][0];
+    const fail = () => vi.spyOn(cards as any, 'save').mockRejectedValueOnce(new Error('Inline card journal quota reached.'));
+    fail();
+    await expect(cards.hints(owner.deviceId, { ...owner, names: ['unsaved.csv'], generation: 3 }, 'approval')).rejects.toThrow('quota');
+    expect(parent.names).toEqual([]);
+    expect(parent.status).toBe('unavailable');
+    fail();
+    await expect(cards.page(owner.openId, 'final-card', { id: parent.token, page: 10 })).rejects.toThrow('quota');
+    expect(parent.page).toBe(0);
+    const before = parent.display;
+    rows = [{ ...row(), status: 'Receiving' }];
+    fail();
+    await expect(cards.refresh(owner.deviceId, owner.messageId)).rejects.toThrow('quota');
+    expect(parent.display).toBe(before);
+    await cards.refresh(owner.deviceId, owner.messageId);
+    expect(JSON.stringify(panel())).toContain('Receiving');
+    expect(JSON.stringify(panel())).not.toContain('unsaved.csv');
+  });
+
   it('preserves unrelated writes without decorating or replacing a foreign body', async () => {
     await bind(); const send = vi.fn(async () => ({ code: 0 }));
     await cards.write('foreign-card', 'foreign-root', body('Foreign'), send);

@@ -101,10 +101,11 @@ export class FeishuLongConnHandler {
   threadManager?: UnifiedThreadManager;
   deviceLabel?: CardDeviceLabel;
   onAliasCommand?: (owner: string, selector: string, alias: string | null) => Promise<void>;
-  onAfterUnbind?: () => Promise<void>;
-  private readonly cardSources = new Map<string, { openId: string; deviceId: string }>();
-  setCardSource(card: string, openId: string, deviceId: string): void {
-    if (!this.cardSources.has(card)) this.cardSources.set(card, { openId, deviceId });
+  onAfterUnbind?: (owner: string, device: string) => Promise<void>;
+  private nextPageOrder = 0;
+  private readonly cardSources = new Map<string, { openId: string; deviceId: string; order: number; rootId: string }>();
+  setCardSource(card: string, openId: string, deviceId: string, rootId = card): void {
+    if (!this.cardSources.has(card)) this.cardSources.set(card, { openId, deviceId, rootId, order: ++this.nextPageOrder });
     while (this.cardSources.size > 10000) this.cardSources.delete(this.cardSources.keys().next().value!);
   }
   private cardSource(card: string): { openId: string; deviceId: string } | undefined {
@@ -1003,7 +1004,7 @@ export class FeishuLongConnHandler {
         throw new Error('Could not confirm device removal. Check /device before retrying.');
       });
     if (!removed) throw new Error('Device binding changed. Reopen /unbind.');
-    await this.onAfterUnbind?.();
+    await this.onAfterUnbind?.(openId, device.deviceId);
     let response = `✅ Device **${escapeCardSource(label)}** has been unbound.`;
     if (device.isActive) {
       const next = await this.bindingManager.getActiveDevice(openId);
@@ -2241,6 +2242,8 @@ Examples:
           fallbackCards.has(index) ? plainTextCard(chunks[index]) : chunks[index],
           () => usePlainText(index), !fallbackCards.has(index), undefined, messageId, index, current);
         if (!id) return false;
+        const source = this.cardSource(messageId);
+        if (source) this.setCardSource(id, source.openId, source.deviceId, messageId);
         chain.push(id);
         hashes[index] = nextHashes[index];
         rememberPage(index);
@@ -2355,6 +2358,8 @@ Examples:
       const chain = this.messageChains.get(messageId);
       const lastChunkIndex = chunks.length - 1;
       const lastCardId = chain?.[lastChunkIndex];
+      const order = lastCardId ? this.cardSources.get(lastCardId)?.order ?? 0 : 0;
+      if (adaptive && lastCardId) this.threadManager!.noteResponseDelivery(adaptive.token, order);
       if (options?.onDelivered && chain?.length) {
         if (queueElements.length) {
           const page = chunks.findIndex(chunk => chunk.includes(queueElements.at(-1)));
@@ -2377,11 +2382,11 @@ Examples:
           replyLabel, replyThreadId, hasDeviceControls: this.hasDeviceControls(threadSwitchElements),
           createdAt: Date.now(),
         });
-        if (adaptive) await this.threadManager!.bindResponse(adaptive.token, lastCardId, controls =>
-          this.patchAdaptiveControls(lastCardId, messageId, controls, reserveFiles), {
+        if (adaptive) await this.threadManager!.bindResponse(adaptive.token, lastCardId, (controls, current) =>
+          this.patchAdaptiveControls(lastCardId, messageId, controls, reserveFiles, current), {
             nodes: this.cardNodeLimit(reserveFiles) - this.countTaggedNodes(baseElements, true),
             bytes: this.cardByteLimit(reserveFiles) - this.cardByteLength(baseElements) - 1,
-          });
+          }, order);
       }
 
       // Clean up tracking state
@@ -2473,8 +2478,10 @@ Examples:
       || this.hasDeviceControls(element.columns ?? element.elements ?? []));
   }
 
-  private async patchAdaptiveControls(cardId: string, rootId: string, controls: any[], reserveFiles: boolean): Promise<void> {
+  private async patchAdaptiveControls(cardId: string, rootId: string, controls: any[], reserveFiles: boolean,
+    current?: () => boolean): Promise<void> {
     await this.withMessageLock(rootId, async () => {
+      if (current && !current()) throw new Error('Reply controls are no longer current.');
       const state = this.threadSwitchCardState.get(cardId);
       if (!state) throw new Error('This reply view expired. Reopen /thread.');
       const elements = [...state.baseElements, ...controls];
@@ -2482,7 +2489,7 @@ Examples:
         || this.cardByteLength(elements) > this.cardByteLimit(reserveFiles)) throw new Error('Open /thread for more device controls.');
       const content = JSON.stringify({ schema: '2.0', body: { elements: limitCardTables(elements) } });
       await this.sendCardRequest(content, async body => {
-        const result = await this.patchAssistantCard(cardId, rootId, body);
+        const result = await this.patchAssistantCard(cardId, rootId, body, current && (async () => current()));
         if (result?.code !== 0) throw new Error('Reply controls update was not confirmed. Reopen /thread.');
         state.hasDeviceControls = this.hasDeviceControls(controls);
         this.workerContexts?.remember(cardId, rootId, body);
@@ -2818,11 +2825,21 @@ Examples:
     }
   }
 
+  private replaceQueueControls(cardId: string, current: () => boolean, replace: () => Promise<void>): Promise<void> {
+    const rootId = this.cardSources.get(cardId)?.rootId ?? cardId;
+    return this.withMessageLock(rootId, async () => {
+      if (!current()) return;
+      // The action was already dispatched. Never repaint its buttons over the receipt.
+      this.threadManager?.retireResponse(cardId);
+      this.threadSwitchCardState.delete(cardId);
+      await replace();
+    });
+  }
+
   /** Leave a historical queue receipt after output moves to a new card. */
   async markQueueCardStarted(cardMessageId: string, current: () => boolean = () => true): Promise<void> {
     await this.queueCardDecisions.get(cardMessageId);
-    await this.withMessageLock(cardMessageId, async () => {
-      if (!current()) return;
+    await this.replaceQueueControls(cardMessageId, current, async () => {
       const result = await this.client.im.message.patch({
         path: { message_id: cardMessageId },
         data: {
@@ -2866,8 +2883,7 @@ Examples:
         : "Queue cancellation sent. See the CLI response or use /queue to check its status.";
 
     try {
-      await this.withMessageLock(cardMessageId, async () => {
-        if (!current()) return;
+      await this.replaceQueueControls(cardMessageId, current, async () => {
         const result = await this.client.im.message.patch({
           path: { message_id: cardMessageId },
           data: {

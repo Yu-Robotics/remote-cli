@@ -1,4 +1,5 @@
 import { UnifiedThreadManager } from './binding/UnifiedThreadManager';
+import type { BindingLifetime } from './storage/DeviceMetadata';
 import { DevicePresentationStore } from './storage/DevicePresentationStore';
 import { DeviceThreadCatalogStore } from './storage/DeviceThreadCatalogStore';
 import { ThreadSelectionCards } from './storage/ThreadSelectionCards';
@@ -240,7 +241,8 @@ export class RouterServer {
       if (!lifetime) throw new Error('Unknown device selector. Open /device for stable device labels.');
       if (!await this.display.setAlias(lifetime, alias)) throw new Error('Alias was not saved. Reopen /device.');
     };
-    this.feishuLongConnHandler.onAfterUnbind = async () => {
+    this.feishuLongConnHandler.onAfterUnbind = async (owner, device) => {
+      this.threadManager.clearActivity(device, owner);
       await Promise.allSettled([this.display.prune(), this.catalogs.prune()]);
     };
     const tipImages = new TipImages((data, mimeType) => this.feishuLongConnHandler.uploadImage(data, mimeType));
@@ -854,6 +856,7 @@ export class RouterServer {
       let delegationCardsEnabled = false;
       let streamingContextEnabled = false;
       let activityProgressEnabled = false;
+      let threadActivityBinding: BindingLifetime | undefined;
       let updateNoticeEnabled = false;
       let subscriptionInspectionEnabled = false;
       let bankedResetReminderEnabled = false;
@@ -902,6 +905,13 @@ export class RouterServer {
           // Retired presentation: ignore legacy background terminal frames before
           // recipient lookup, card creation, logging or reply-route mutation.
           if (message.type === MessageType.TASK_NOTIFICATION) return;
+
+          if (message.type === 'thread_activity') {
+            if (registered && threadActivityBinding) {
+              this.threadManager.receiveActivity(threadActivityBinding, ws, message.active);
+            }
+            return;
+          }
 
           if (message.type === 'pending_outputs_ready') {
             if (!deviceId || !this.pendingOutputDevices.has(deviceId) || !this.outputSessions.has(deviceId)
@@ -1196,6 +1206,7 @@ export class RouterServer {
                     this.connectionHub.registerConnection(requestedId, ws);
                   }
                   if (!publishAfterConfirm && registrationId && authenticatedOwner) this.connectionHub.setAuthenticatedRoute(requestedId, ws, authenticatedOwner, registrationId);
+                  this.threadManager.clearActivity(requestedId);
                   this.explicitThreadPeers.delete(requestedId);
                   if (requested?.explicitThreadAdmissionV1 === true) this.explicitThreadPeers.set(requestedId, ws);
                   if (authenticatedOwner && registrationId) {
@@ -1261,6 +1272,9 @@ export class RouterServer {
                   current: () => ws.readyState === WebSocket.OPEN && this.connectionHub.isCurrentConnection(requestedId, ws) });
                 streamingContextEnabled = message.data.capabilities?.streamingContext === true;
                 activityProgressEnabled = message.data.capabilities?.activityProgress === true;
+                const activityOwner = requested?.threadActivityV1 === true && scheduleBinding
+                  && scheduleBindingCurrent(scheduleBinding.openId) && scheduleBinding.openId;
+                threadActivityBinding = activityOwner ? this.store.getBindingLifetime(activityOwner, requestedId, 'card') : undefined;
                 delegationProgressEnabled = message.data.capabilities?.delegationProgress === true;
                 delegationProgressTextEnabled = delegationProgressEnabled
                   && message.data.capabilities?.delegationProgressText === true;
@@ -1290,9 +1304,10 @@ export class RouterServer {
                     minCliVersion: MIN_SUPPORTED_CLI_VERSION,
                     ...(scheduleBinding && { scheduleBinding }),
                     ...(registrationId && { registrationId }),
-                    ...((taskRecoveryEnabled || approvalCardsEnabled || delegationProgressEnabled || streamingContextEnabled || activityProgressEnabled || filesEnabled || outputsEnabled || updateNoticeEnabled || subscriptionInspectionEnabled || settingsCardsEnabled || automaticEnrollmentEnabled || message.data.capabilities?.outputAttachmentHintsV1 === true) ? { capabilities: {
+                    ...((taskRecoveryEnabled || approvalCardsEnabled || delegationProgressEnabled || streamingContextEnabled || activityProgressEnabled || threadActivityBinding || filesEnabled || outputsEnabled || updateNoticeEnabled || subscriptionInspectionEnabled || settingsCardsEnabled || automaticEnrollmentEnabled || message.data.capabilities?.outputAttachmentHintsV1 === true) ? { capabilities: {
                       ...(automaticEnrollmentEnabled ? { automaticFileEnrollmentV1: true } : {}),
                       ...(activityProgressEnabled ? { activityProgress: true } : {}),
+                      ...(threadActivityBinding ? { threadActivityV1: true } : {}),
                       ...(updateNoticeEnabled ? { updateNotice: true } : {}),
                       ...(subscriptionInspectionEnabled ? { subscriptionInspection: true } : {}),
                       ...(bankedResetReminderEnabled ? { bankedResetReminder: true } : {}),

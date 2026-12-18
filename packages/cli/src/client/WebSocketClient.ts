@@ -384,6 +384,7 @@ export class WebSocketClient {
             delegationCards: true,
             streamingContext: true,
             activityProgress: true,
+            threadActivityV1: true,
             ...(this.maintenanceCapabilities.updateNotice ? { updateNotice: true } : {}),
             ...(this.maintenanceCapabilities.subscriptionInspection ? { subscriptionInspection: true, bankedResetReminder: true } : {}),
             ...(this.identity ? { fileTransferV1: true } : {}),

@@ -25,6 +25,7 @@ interface Dependencies {
   patch(cardId: string, content: string): Promise<void>;
 }
 const TTL = 86_400_000, MAX_BYTES = 8 * 1024 * 1024, PANEL = 'output_files_inline';
+const jsonBytes = (value: unknown) => Buffer.byteLength(JSON.stringify(value));
 export const ASSISTANT_FOOTER_ID = 'assistant_footer';
 export const THREAD_CONTROLS_ID = 'assistant_threads';
 
@@ -90,6 +91,7 @@ export class InlineFileCards {
   private bodies = new Map<string, { rootId: string; base: string; at: number }>();
   private tails = new Map<string, Promise<unknown>>();
   private saveTail: Promise<void> = Promise.resolve();
+  private pendingGrowth = 0;
   private loading?: Promise<void>;
   private stopped = false;
   private healthy = true;
@@ -128,21 +130,46 @@ export class InlineFileCards {
     if (!parent) return 'unknown';
     return sameInlineIdentity(parent, owner) ? 'match' : 'conflict';
   }
+  private dormant(p: Parent): boolean {
+    return !p.verified && !this.tails.has(p.rootId) && !this.rows(p).length;
+  }
   private evictDormant(): boolean {
-    const entry = [...this.parents].find(([, p]) => !p.verified && !this.tails.has(p.rootId) && !this.rows(p).length);
+    const entry = [...this.parents].find(([, p]) => this.dormant(p));
     if (!entry) return false;
     this.parents.delete(entry[0]); if (entry[1].cardId) this.hashes.delete(entry[1].cardId);
     return true;
+  }
+  private snapshot() {
+    return { version: 1, parents: [...this.parents.values()].filter(p => p.expiresAt > Date.now()) };
+  }
+  private checkCapacity(data: { version: number; parents: Parent[] }): void {
+    // Never evict a parent just to make room for an unconfirmed update.
+    const limit = MAX_BYTES - this.pendingGrowth;
+    if (jsonBytes(data) > limit && jsonBytes({ ...data, parents: data.parents.filter(p => !this.dormant(p)) }) > limit) {
+      throw new Error('Inline card journal quota reached.');
+    }
+  }
+  private reserveReplacement(current: Parent, draft: Parent): number {
+    const data = this.snapshot();
+    data.parents = data.parents.map(p => p === current ? draft : p);
+    this.checkCapacity(data);
+    // Different roots can send concurrently. A pending shrink cannot fund a different write.
+    const growth = Math.max(0, jsonBytes(draft) - jsonBytes(current));
+    this.pendingGrowth += growth;
+    return growth;
   }
   private save(): Promise<void> {
     const work = this.saveTail.then(async () => {
       if (!this.healthy) throw new Error('Inline card journal unavailable.');
       this.storage.check();
-      let data = { version: 1, parents: [...this.parents.values()].filter(p => p.expiresAt > Date.now()) };
-      while (Buffer.byteLength(JSON.stringify(data)) > MAX_BYTES) {
+      let data = this.snapshot();
+      if (this.pendingGrowth) this.checkCapacity(data);
+      while (jsonBytes(data) > MAX_BYTES) {
         if (!this.evictDormant()) throw new Error('Inline card journal quota reached.');
-        data = { version: 1, parents: [...this.parents.values()].filter(p => p.expiresAt > Date.now()) };
+        data = this.snapshot();
       }
+      // Keep the checked snapshot stable across the asynchronous durable write.
+      data.parents = data.parents.map(p => ({ ...p, display: p.display && { ...p.display } }));
       await durableJson(path.join(this.storage.path, 'parents.json'), data, this.storage.check);
     }).catch(error => { if (error.message !== 'Inline card journal quota reached.') this.healthy = false; throw error; });
     this.saveTail = work.catch(() => {}); return work;
@@ -205,12 +232,30 @@ export class InlineFileCards {
       if (p && p.rootId !== rootId || this.bodies.has(cardId) && this.bodies.get(cardId)!.rootId !== rootId) throw new Error('Inline card ownership changed.');
       if (!p) { const result = await send(content); if (result?.code === 0) this.remember(cardId, rootId, content); return result; }
       if (p.expiresAt <= Date.now() || !await this.deps.owns(p)) throw new Error('Inline card ownership changed.');
-      const previous = p.base; p.base = baseCard(content);
-      try { await this.save(); } catch (error) { p.base = previous; throw error; }
-      const body = this.compose(p);
-      if (p.expiresAt <= Date.now() || !await this.deps.owns(p)) throw new Error('Inline card ownership changed.');
-      const result = await send(body);
-      if (result?.code === 0) { this.remember(cardId, rootId, p.base); this.hashes.set(cardId, this.hash(body)); }
+      // A later file transfer must never replay a rejected controls update.
+      // Compose privately until the card API confirms the replacement.
+      if (!this.healthy) throw new Error('Inline card journal unavailable.');
+      this.storage.check();
+      const draft = { ...p, base: baseCard(content) };
+      const body = this.compose(draft);
+      const growth = this.reserveReplacement(p, draft);
+      let result;
+      try {
+        if (p.expiresAt <= Date.now() || !await this.deps.owns(p)) throw new Error('Inline card ownership changed.');
+        result = await send(body);
+      } finally {
+        this.pendingGrowth -= growth;
+      }
+      if (result?.code === 0) {
+        p.base = draft.base; p.page = draft.page; p.generation = draft.generation; p.verified = draft.verified;
+        this.remember(cardId, rootId, draft.base);
+        this.hashes.set(cardId, this.hash(body));
+        // Once the API has acknowledged the patch, a persistence failure cannot
+        // invalidate the selectors already shown or justify a second delivery.
+        await this.save().catch(() => {
+          console.error('Could not retain the confirmed inline card update.');
+        });
+      }
       return result;
     });
   }
@@ -236,8 +281,10 @@ export class InlineFileCards {
     await this.serial(p.rootId, async () => {
       const generation = p.generation ?? this.rows(p)[0]?.generation;
       if (p.expiresAt <= Date.now() || !await this.deps.owns(p) || generation !== undefined && generation !== value.generation) return;
+      const previous = { generation: p.generation, names: p.names, status: p.status };
       p.generation = value.generation; p.names = [...new Set<string>(value.names)]; p.status = status;
-      await this.save(); await this.patch(p);
+      try { await this.save(); } catch (error) { Object.assign(p, previous); throw error; }
+      await this.patch(p);
     });
   }
   async refresh(deviceId: string, messageId: string): Promise<void> {
@@ -282,7 +329,9 @@ export class InlineFileCards {
     if (!p || p.openId !== openId || p.cardId !== cardId || p.expiresAt <= Date.now() || !Number.isInteger(action.page) || action.page < 0 || action.page >= 30 || !await this.deps.owns(p)) return 'File controls are unavailable.';
     return this.serial(p.rootId, async () => {
       if (p.expiresAt <= Date.now() || !await this.deps.owns(p)) return 'File controls are unavailable.';
-      p.page = action.page; await this.save(); await this.patch(p); return 'File list updated.';
+      const previous = p.page; p.page = action.page;
+      try { await this.save(); } catch (error) { p.page = previous; throw error; }
+      await this.patch(p); return 'File list updated.';
     });
   }
   private hash(content: string): string { return createHash('sha256').update(content).digest('hex'); }
@@ -327,8 +376,9 @@ export class InlineFileCards {
     if (!this.healthy || !p.cardId || !p.base || p.expiresAt <= Date.now() || !await this.deps.owns(p)) return;
     const body = this.compose(p), hash = this.hash(body);
     if (this.hashes.get(p.cardId) === hash || p.display?.hash === hash && (p.display.confirmed || p.display.attempts >= 3)) return;
+    const previous = p.display;
     p.display = { hash, attempts: p.display?.hash === hash ? p.display.attempts + 1 : 1, confirmed: false };
-    await this.save();
+    try { await this.save(); } catch (error) { p.display = previous; throw error; }
     if (!await this.deps.owns(p)) return;
     await this.deps.patch(p.cardId, body); this.hashes.set(p.cardId, hash);
     p.display.confirmed = true; await this.save();

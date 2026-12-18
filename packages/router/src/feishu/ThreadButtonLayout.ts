@@ -45,7 +45,7 @@ export function threadButtonLabel(thread: ThreadSummary, active: boolean): strin
 }
 
 /** Sort numbered slots without moving default or user-named threads. */
-export function orderThreadsForDisplay(threads: ThreadSummary[]): ThreadSummary[] {
+export function orderThreadsForDisplay<T extends Pick<ThreadSummary, 'name'>>(threads: T[]): T[] {
   const numbered = threads.filter(thread => /^thread-\d+$/.test(thread.name))
     .sort((a, b) => Number(a.name.slice(7)) - Number(b.name.slice(7)));
   let index = 0;

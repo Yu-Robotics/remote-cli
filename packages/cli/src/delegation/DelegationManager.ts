@@ -221,7 +221,7 @@ export interface DelegationScope {
   checkArtifactCloseout(): Promise<DelegationCloseoutIssue[]>;
   close(cancelled?: boolean): Promise<void>;
   waitingExecutor(): IExecutor | undefined;
-  waitingInputCount(): number;
+  waitingInputCount(structuredOnly?: boolean): number;
 }
 
 function bounded(text: string, limit: number, preserveEnd = false): { text: string; truncated: boolean } {
@@ -1896,8 +1896,10 @@ ${prompt}`));
         const waiting = [...activeTasks].filter(task => task.record.state === 'running' && task.executor?.isWaitingInput?.());
         return !closed && waiting.length === 1 ? waiting[0].executor : undefined;
       },
-      waitingInputCount: () => closed ? 0 : [...activeTasks].filter(task =>
-        task.record.state === 'running' && task.executor?.isWaitingInput?.()).length,
+      waitingInputCount: (structuredOnly = false) => closed ? 0 : [...activeTasks].filter(task =>
+        task.record.state === 'running' && (structuredOnly
+          ? task.executor?.hasStructuredInput?.() ?? task.executor?.isWaitingInput?.()
+          : task.executor?.isWaitingInput?.())).length,
       close: (cancelled = false) => {
         cancelledScope ||= cancelled;
         if (closing) return closing;
@@ -1955,6 +1957,7 @@ ${prompt}`));
 
   waitingExecutor(threadId: string): IExecutor | undefined { return this.scopes.get(threadId)?.waitingExecutor(); }
   hasAmbiguousInput(threadId: string): boolean { return (this.scopes.get(threadId)?.waitingInputCount() ?? 0) > 1; }
+  hasUserRequest(threadId: string): boolean { return (this.scopes.get(threadId)?.waitingInputCount(true) ?? 0) > 0; }
   hasActiveTasks(threadId: string): boolean { return this.scopes.get(threadId)?.hasTasks() ?? false; }
 
   private hasWorkspaceLease(threadId: string): boolean {

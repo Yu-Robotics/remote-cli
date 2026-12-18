@@ -179,6 +179,11 @@ export class ThreadManager {
     return generation === (thread.delegationWorkspaceGeneration ?? 0) ? thread : { ...thread, delegationWorkspaceGeneration: generation };
   }
 
+  /** Display only. Avoid reading context-reset markers when sampling activity. */
+  activityLabels(): Array<Pick<Thread, 'id' | 'name'>> {
+    return Object.values(this.store.threads).map(({ id, name }) => ({ id, name }));
+  }
+
   /**
    * Get a thread by name.
    */

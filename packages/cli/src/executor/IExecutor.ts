@@ -215,6 +215,8 @@ export interface IExecutor {
   clearGoal?(): Promise<ExecuteResult>;
   isGoalRunning?(): boolean;
   isWaitingInput?(): boolean;
+  /** Override when input routing also accepts prompts inferred from prose. */
+  hasStructuredInput?(): boolean;
   requiresAuthenticatedInput?(): boolean;
   cancelRecoveredInput?(): void;
   sendInput?(input: string, confirmation?: AgyHumanConfirmation): boolean;

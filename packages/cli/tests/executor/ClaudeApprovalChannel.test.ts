@@ -201,6 +201,12 @@ describe('ClaudePersistentExecutor approval channel', () => {
     expect(resolved).toHaveBeenCalledWith('req-3', 'denied');
   });
 
+  it('does not advertise a prose-based input guess as a structured request', () => {
+    (executor as any).isWaitingForInput = true;
+    expect(executor.isWaitingInput()).toBe(true);
+    expect(executor.hasStructuredInput()).toBe(false);
+  });
+
   it.each([false, true])('accepts text replies with card support=%s and keeps invalid replies pending', async cardSupported => {
     const stream = vi.fn();
     const resolved = vi.fn();
@@ -208,6 +214,7 @@ describe('ClaudePersistentExecutor approval channel', () => {
       currentStreamCallback: stream, currentApprovalResolvedCallback: resolved });
     const pending = requestApproval({ id: 'text-request', tool_name: 'Bash', input: { command: 'touch /other/file' } });
     await vi.waitFor(() => expect(executor.isWaitingInput()).toBe(true));
+    expect(executor.hasStructuredInput()).toBe(true);
     if (!cardSupported) expect(stream).toHaveBeenCalledWith(expect.stringContaining('Reply yes or no'));
     expect(executor.sendInput('some unrelated message')).toBe(false);
     expect(executor.respondToApproval('text-request', 'remember')).toBe(false);
@@ -216,6 +223,7 @@ describe('ClaudePersistentExecutor approval channel', () => {
     expect(executor.sendInput('YES')).toBe(true);
     await expect(pending).resolves.toMatchObject({ behavior: 'allow' });
     expect(resolved).toHaveBeenCalledWith('text-request', 'approved');
+    expect(executor.hasStructuredInput()).toBe(false);
     expect(executor.isWaitingInput()).toBe(false);
     expect(executor.respondToApproval('text-request', 'approve')).toBe(false);
   });

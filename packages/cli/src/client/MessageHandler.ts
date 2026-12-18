@@ -25,6 +25,7 @@ import { DirectoryGuard } from '../security/DirectoryGuard';
 import { FEISHU_MESSAGE_CLOCK_SKEW_MS, FEISHU_MESSAGE_MAX_AGE_MS, IncomingMessage, OutgoingMessage, StructuredContent, ToolUseInfo, ToolResultInfo, DelegationProgressInfo, Attachment, ImageBlock, QueueConfirmationInfo, TaskNotificationInfo } from '../types';
 import { ThreadExecutorPool } from '../thread/ThreadExecutorPool';
 import { ThreadManager } from '../thread/ThreadManager';
+import { ThreadActivity, type ActiveThread } from './ThreadActivity';
 import { DEFAULT_THREAD_NAME } from '../thread/types';
 import { isDelegationEnabled } from '../thread/DelegationSettings';
 import type { AgyHumanConfirmation, ExecuteOptions, ExecuteResult, ExecutorContextUsage, ExecutorGoalRunRequest, IExecutor, SteerResult } from '../executor/IExecutor';
@@ -180,6 +181,7 @@ interface WaitingHostOccurrence {
 }
 
 interface ActiveThreadOperation {
+  executing?: boolean;
   steering?: SteeringAttempt;
   messageId?: string;
   binding?: DeviceBinding;
@@ -240,6 +242,8 @@ export class MessageHandler {
   private directoryGuard: DirectoryGuard;
   private config: ConfigManager;
   private isDestroyed = false;
+  private readonly threadActivity = new ThreadActivity(() => this.activeThreads(), frame => this.wsClient.send(frame));
+  private readonly activityOwners = new WeakMap<IExecutor, DeviceBinding>();
   private currentOpenId?: string;
   private notificationAdapter: FeishuNotificationAdapter;
   private readonly threadQueues = new Map<string, (QueuedCommand & { order: number })[]>();
@@ -305,7 +309,7 @@ export class MessageHandler {
   private readonly settingsAdmission = new SettingsAdmission();
   private readonly settingsCatalogReader: SettingsCatalogReader;
   private readonly settingsService: SettingsService;
-  private readonly pendingApprovalCards = new Map<string, { request: ApprovalRequestMessage; executor: IExecutor; delegated?: boolean; unattendedInput?: () => void }>();
+  private readonly pendingApprovalCards = new Map<string, { request: ApprovalRequestMessage; executor: IExecutor; binding?: DeviceBinding; delegated?: boolean; unattendedInput?: () => void }>();
   private readonly delegation: DelegationManager;
   private readonly delegationBridges = new Map<string, DelegationBridge>();
   private fileInbox?: FileInbox;
@@ -365,6 +369,7 @@ export class MessageHandler {
       exclusive: (_owner, body) => body(),
     });
     this.wsClient.onClose?.(() => {
+      this.threadActivity.configure(false);
       this.imageConnectionEpoch++;
       this.queueAwaitingRegistration = true;
       // Legacy peers cannot prove that a second connection has the same binding.
@@ -544,6 +549,7 @@ export class MessageHandler {
 
       case 'binding_confirm': {
         const data = (message as any).data;
+        this.threadActivity.configure(false);
         this.scheduleResultsSupported = data?.success === true && data.capabilities?.scheduleResultsV1 === true;
         const previousRegistration = this.authenticatedRegistration;
         this.authenticatedRegistration = data?.success === true && typeof data.registrationId === 'string'
@@ -570,6 +576,9 @@ export class MessageHandler {
         this.scheduleCardsSupported = this.scheduleResultsSupported && data.capabilities?.scheduleCardsV1 === true;
         this.scheduleToolCardsSupported = this.scheduleCardsSupported && data.capabilities?.scheduleToolCardsV1 === true;
         if (data?.success !== true) return;
+        if (!this.isDestroyed && this.scheduleBinding && data.capabilities?.threadActivityV1 === true) {
+          this.threadActivity.configure(true);
+        }
         this.attachmentHintsSupported = data.capabilities?.outputAttachmentHintsV1 === true;
         this.pendingOutputSupported = data.capabilities?.pendingOutputFilesV1 === true;
         this.routerVersion = typeof data.routerVersion === 'string' ? data.routerVersion : undefined;
@@ -1447,10 +1456,40 @@ export class MessageHandler {
     this.sendResponse(messageId, threadId, { success: true, output: status + cleared + queueNotice });
   }
 
+  private activeThreads(): ActiveThread[] {
+    if (!this.scheduleBinding) return [];
+    const waiting = new Set<string>();
+    for (const { request, binding } of this.pendingApprovalCards.values()) {
+      if (this.queueBindingMatches({ binding, openId: request.openId })) waiting.add(request.threadId);
+    }
+    for (const { info, command } of this.pendingQueueConfirmations.values()) {
+      if (info.expiresAt > Date.now() && this.queueBindingMatches(command)) waiting.add(info.threadId);
+    }
+    const active: ActiveThread[] = [];
+    for (const { id, name } of this.threadManager.activityLabels()) {
+      const executor = this.threadPool.getExistingExecutor(id);
+      const operation = this.activeThreadOperations.get(id);
+      // Input and background goals can outlive a turn or reconnect. Never adopt
+      // the previous binding's executor just because it is still busy.
+      const binding = executor && this.activityOwners.get(executor);
+      const owned = binding && this.queueBindingMatches({ binding, openId: binding.openId }) ? executor : undefined;
+      const executing = operation?.executing && operation.binding
+        && this.queueBindingMatches({ binding: operation.binding, openId: operation.binding.openId });
+      if (waiting.has(id) || (owned?.hasStructuredInput?.() ?? owned?.isWaitingInput?.())
+        || (executing && this.delegation.hasUserRequest(id))) {
+        active.push({ id, name, status: 'waiting' });
+      } else if (executing || owned?.isGoalRunning?.()) {
+        active.push({ id, name, status: 'running' });
+      }
+    }
+    return active;
+  }
+
   /**
    * Handle status query
    */
   private async handleStatusQuery(messageId: string): Promise<void> {
+    this.threadActivity.sample();
     const defaultThread = this.threadManager.getDefaultThread();
     const defaultExecutor = this.threadPool.getExecutor(defaultThread.id);
 
@@ -1842,6 +1881,7 @@ You can also use natural language commands to control Claude Code CLI.`,
       }
       await this.assertNativeCommandReady(threadId, executor);
       this.sendStreamChunk(messageId, threadId, '🗜️ Compressing conversation history...\n');
+      this.markExecuting(this.activeThreadOperations.get(threadId), executor);
       const result = await executor.compactWhenFull!((chunk: string) => {
         this.sendStreamChunk(messageId, threadId, chunk);
       });
@@ -2027,6 +2067,7 @@ You can also use natural language commands to control Claude Code CLI.`,
       expiresAt: Date.now() + QUEUE_CONFIRMATION_TTL_MS,
     };
     this.pendingQueueConfirmations.set(id, { info, command, steer });
+    this.threadActivity.wake();
     setTimeout(() => {
       const pending = this.pendingQueueConfirmations.get(id);
       if (pending && pending.info.expiresAt <= Date.now()) {
@@ -2420,6 +2461,7 @@ You can also use natural language commands to control Claude Code CLI.`,
     active.cancellation.abort();
     this.threadPool.setThreadBusy(threadId, false);
     active.resolveDone();
+    this.threadActivity.sample();
     return true;
   }
 
@@ -2757,6 +2799,7 @@ You can also use natural language commands to control Claude Code CLI.`,
       // exposes the cross-backend command as /skills.
       const backendCommand = backend === 'zcode' && command.trim() === '/skills' ? '/skill' : command;
       await this.assertNativeCommandReady(threadId, executor);
+      this.markExecuting(this.activeThreadOperations.get(threadId), executor);
       const result = await executor.execute(backendCommand, {
         onStream: (chunk) => this.sendStreamChunk(messageId, threadId, chunk),
         onToolUse: (toolUse) => this.sendToolUse(messageId, threadId, toolUse),
@@ -2811,6 +2854,7 @@ You can also use natural language commands to control Claude Code CLI.`,
     extraEnv: Record<string, string> = {}
   ): Promise<void> {
     await this.assertNativeCommandReady(threadId, executor);
+    this.markExecuting(this.activeThreadOperations.get(threadId), executor);
     return new Promise((resolve) => {
       const label = backend === 'agy' ? 'AGY CLI' : 'Claude CLI';
       const chunks: string[] = [];
@@ -3370,6 +3414,7 @@ You can also use natural language commands to control Claude Code CLI.`,
         fromQueue.start();
         this.sendStreamContext(messageId, threadId, executor);
       }
+      this.markExecuting(operation, executor);
       let prompt = content;
       let options: ExecuteOptions = executeOptions;
       const maxCloseoutAttempts = DELEGATION_LIMITS.closeoutRounds;
@@ -3584,6 +3629,14 @@ You can also use natural language commands to control Claude Code CLI.`,
       cwd: this.threadPool.getExecutor(threadId).getCurrentWorkingDirectory(), preview: content });
   }
 
+  private markExecuting(operation: ActiveThreadOperation | undefined, executor: IExecutor): void {
+    if (!operation) return;
+    operation.executing = true;
+    if (operation.binding) this.activityOwners.set(executor, operation.binding);
+    else this.activityOwners.delete(executor);
+    this.threadActivity.wake();
+  }
+
   private forwardApproval(approval: ApprovalRequestInfo, executor: IExecutor, taskMessageId: string, threadId: string, delegated = false, unattendedInput?: () => void): boolean {
     const openId = this.getMessageOpenId(taskMessageId);
     if (!openId) return false;
@@ -3591,7 +3644,9 @@ You can also use natural language commands to control Claude Code CLI.`,
       taskMessageId, openId, threadId, threadName: this.threadManager.getThread(threadId)?.name ?? threadId,
       cwd: executor.getCurrentWorkingDirectory(), approval, timestamp: Date.now() };
     if (unattendedInput && !this.approvalCardsSupported) return false;
-    this.pendingApprovalCards.set(approval.requestId, { request, executor, delegated, unattendedInput });
+    const binding = this.activeThreadOperations.get(threadId)?.binding;
+    this.pendingApprovalCards.set(approval.requestId, { request, executor, binding, delegated, unattendedInput });
+    this.threadActivity.wake();
     if (this.approvalCardsSupported && !this.sendApprovalMessage(request) && unattendedInput) {
       this.pendingApprovalCards.delete(approval.requestId);
       return false;
@@ -4196,6 +4251,8 @@ You can also use natural language commands to control Claude Code CLI.`,
         let display = '';
         occurrence.executor = executor;
         executionStarted = true;
+        const operation = this.activeThreadOperations.get(threadId);
+        if (operation?.token === token) this.markExecuting(operation, executor);
         const result = await executor.execute(record.prompt, {
           hostScheduleSessionId: sessionId,
           beforeHostScheduleDispatch: () => {
@@ -5034,6 +5091,7 @@ You can also use natural language commands to control Claude Code CLI.`,
    */
   async destroy(): Promise<void> {
     this.isDestroyed = true;
+    this.threadActivity.configure(false);
     for (const waiters of this.hostWaiters.values()) for (const waiter of [...waiters]) waiter.cancel();
     for (const timer of this.nativeQueueWakeups.values()) clearTimeout(timer);
     this.nativeQueueWakeups.clear();

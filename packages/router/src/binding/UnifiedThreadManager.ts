@@ -13,6 +13,7 @@ import type { DeviceThreadCatalogStore, CatalogRequest, DeviceCatalogView } from
 import { sameLifetime, type BindingLifetime } from '../storage/DeviceMetadata';
 import type { ConnectionHub, RegisteredConnection } from '../websocket/ConnectionHub';
 import { escapeDeviceLabel, validateDeviceLabel } from './DeviceLabels';
+import { parseThreadActivity, threadActivityRow, type ActiveThread } from '../feishu/ThreadActivity';
 
 interface Dependencies {
   store: JsonStore; bindings: BindingManager; selections: ThreadSelectionManager;
@@ -30,6 +31,8 @@ interface Dependencies {
 type Operation = 'expand' | 'collapse' | 'offline' | 'overview' | 'detail' | 'refresh' | 'select' | 'new' | 'alias' | 'alias-save' | 'alias-clear'
   | 'manage' | 'clear' | 'delete' | 'confirm-clear' | 'confirm-delete' | 'abort' | 'menu';
 interface Offer { revision?: number; outcomeRevision?: number; op: Operation; binding?: BindingLifetime; threadId?: string; page?: number; receipt?: Promise<string> }
+interface ActivitySlot { binding: BindingLifetime; index: number }
+interface ActivityLayout { elements: any[]; slots: ActivitySlot[]; key: string }
 interface ManagerCard {
   owner: string; token: string; cardId?: string; expires: number; offers: Map<string, Offer>;
   device?: string; page: number; revision: number;
@@ -38,7 +41,11 @@ interface ManagerCard {
   /** Last delivered selectors have a lifetime independent of one-shot management actions. */
   choices?: Map<string, Offer>;
   response?: { source: BindingLifetime; sourceElements(): any[]; nodes: number; bytes: number;
-    patch?: (elements: any[]) => Promise<void> };
+    patch?: (elements: any[], current?: () => boolean) => Promise<void> };
+  activity?: ActivityLayout;
+  activityTimer?: NodeJS.Timeout;
+  activityPending?: boolean;
+  activityDirty?: boolean;
   visible: string[];
 }
 interface Shortcut { cardId: string; source: BindingLifetime; owner: string; binding: BindingLifetime; threadId: string; expires: number; receipt?: Promise<string> }
@@ -57,6 +64,10 @@ export const managerOpener = () => button('Manage threads', { action: 'thread_ma
 export class UnifiedThreadManager {
   private readonly cards = new Map<string, ManagerCard>();
   private readonly responses = new Map<string, ManagerCard>();
+  private readonly latest = new Map<string, { token: string; order: number }>();
+  private deliveryOrder = 0;
+  private readonly activity = new Map<string, { binding: BindingLifetime; route: RegisteredConnection;
+    active: ActiveThread[]; observedAt: number }>();
   private readonly shortcuts = new Map<string, Shortcut>();
   private readonly selecting = new Map<string, Promise<string>>();
   private readonly probes = new Map<string, Probe>();
@@ -172,7 +183,102 @@ export class UnifiedThreadManager {
       threads: live.threads, observedAt: live.observedAt };
   }
   disconnect(device: string): void {
+    this.clearActivity(device);
     for (const [key, p] of this.probes) if (p.device === device) this.finish(key, p, undefined, 'Device disconnected.');
+  }
+  clearActivity(device: string, owner = this.activity.get(device)?.binding.openId): void {
+    this.activity.delete(device);
+    const newest = owner && this.latest.get(owner);
+    const card = newest && this.responses.get(newest.token);
+    if (card && card.activity?.slots.some(slot => slot.binding.deviceId === device)) this.requestActivity(card);
+  }
+  /** Socket-scoped display data never reaches the authoritative inventory or selection paths. */
+  receiveActivity(binding: BindingLifetime, socket: WebSocket, value: unknown): void {
+    const { openId, deviceId } = binding;
+    const route = this.deps.hub.getRegisteredConnection(deviceId);
+    if (!route || route.socket !== socket || !this.live(binding) || !this.current(openId, route)) return;
+    const active = parseThreadActivity(value);
+    if (!active) return;
+    const previous = this.observation(binding);
+    if (previous && JSON.stringify(previous.active) === JSON.stringify(active)) return;
+    this.activity.set(deviceId, { binding, route, active, observedAt: Date.now() });
+    const newest = this.latest.get(openId);
+    const card = newest && this.responses.get(newest.token);
+    if (card?.activity?.slots.some(slot => sameLifetime(slot.binding, binding))) this.requestActivity(card);
+  }
+  private observation(binding: BindingLifetime) {
+    const snapshot = this.activity.get(binding.deviceId);
+    return snapshot && sameLifetime(snapshot.binding, binding) && this.live(binding)
+      && this.current(binding.openId, snapshot.route) ? snapshot : undefined;
+  }
+  private latestCard(card: ManagerCard): boolean {
+    try {
+      return !!card.cardId && !!card.response?.patch
+        && this.latest.get(card.owner)?.token === card.token && this.validCard(card);
+    } catch {
+      // The binding store can enter an uncertain state while the timer is pending.
+      return false;
+    }
+  }
+  /** Insert optional rows only after deciding which controls fit on the actual page. */
+  private decorate(card: ManagerCard, layout: ActivityLayout): { elements: any[]; key: string } {
+    const { nodes, bytes } = card.response ?? { nodes: 174, bytes: 2_800_000 };
+    let elements = layout.elements;
+    const rows: Array<[number, string]> = [];
+    for (const { binding, index } of layout.slots) {
+      const snapshot = this.observation(binding);
+      const row = snapshot && threadActivityRow(snapshot.active, snapshot.observedAt);
+      if (!row) continue;
+      const next = [...elements];
+      next.splice(index + rows.length, 0, row);
+      if (!withinCardBudget(next, nodes, bytes)) continue;
+      rows.push([index, row.content]);
+      elements = next;
+    }
+    return { elements, key: JSON.stringify(rows) };
+  }
+  private withActivity(card: ManagerCard, elements: any[], slots: ActivitySlot[]): any[] {
+    const layout = { elements, slots, key: '' };
+    const decorated = this.decorate(card, layout);
+    layout.key = decorated.key;
+    card.activity = layout;
+    return decorated.elements;
+  }
+  /** Coalesce changes on the selected reply without rotating buttons or writing selection history. */
+  private requestActivity(card: ManagerCard, retry = false): void {
+    if (!this.latestCard(card) || card.activityTimer) return;
+    if (card.activityPending) { card.activityDirty = true; return; }
+    card.activityTimer = setTimeout(() => {
+      card.activityTimer = undefined;
+      if (!this.latestCard(card)) return;
+      card.activityPending = true;
+      // Rebuild a revoked device group instead of blocking updates for the remaining devices.
+      const rebuild = card.activity?.slots.some(slot => !this.live(slot.binding));
+      const work = rebuild ? this.publish(card, card.revision, undefined, true)
+        : (card.patchTail ?? Promise.resolve()).catch(() => {}).then(async () => {
+          const layout = card.activity, revision = card.revision;
+          if (!layout || !this.latestCard(card)) return false;
+          const next = this.decorate(card, layout);
+          if (next.key === layout.key) return true;
+          const current = () => this.latestCard(card) && card.revision === revision && card.activity === layout
+            && layout.slots.every(slot => this.live(slot.binding)) && this.decorate(card, layout).key === next.key;
+          if (!current()) return false;
+          // An ambiguous failure must force correction even if activity returns to the previous state.
+          layout.key = '';
+          await card.response!.patch!(next.elements, current);
+          // Record what actually reached Feishu even if a newer frame arrived in flight.
+          if (card.activity === layout) layout.key = next.key;
+          return true;
+        });
+      card.patchTail = work;
+      this.track(work.catch(() => false).then(ok => {
+        card.activityPending = false;
+        const dirty = card.activityDirty;
+        card.activityDirty = false;
+        if (dirty || (!ok && !retry)) this.requestActivity(card, !dirty);
+      }));
+    }, retry ? 3000 : 1000);
+    card.activityTimer.unref?.();
   }
   private offer(card: ManagerCard, text: string, offer: Offer, disabled = false): any {
     // Preserve unchanged passive controls while a background inventory refresh is in flight.
@@ -242,26 +348,41 @@ export class UnifiedThreadManager {
     return this.validCard(card) && offer.revision === card.revision && [...card.offers.values()].includes(offer);
   }
   /** Serialize network patches, checking presentation revision again after the previous patch settles. */
-  private publish(card: ManagerCard, revision: number, build?: () => Promise<any[]>): Promise<boolean> {
+  private publish(card: ManagerCard, revision: number, prepared?: { elements: any[]; activity?: ActivityLayout }, latestOnly = false): Promise<boolean> {
+    const current = () => this.validCard(card) && card.revision === revision && (!latestOnly || this.latestCard(card));
     const work = (card.patchTail ?? Promise.resolve()).catch(() => {}).then(async () => {
-      if (!this.validCard(card) || card.revision !== revision || !card.cardId) return false;
+      if (!current() || !card.cardId) return false;
       // Keep the visible offer table intact until Feishu accepts its replacement.
       const draft: ManagerCard = { ...card, offers: new Map(), previous: card.offers, visible: [] };
-      const elements = build ? await build() : await this.render(draft);
-      if (!this.validCard(card) || card.revision !== revision) return false;
-      const choices = this.selectors(build ? card : draft);
+      const elements = prepared?.elements ?? await this.render(draft);
+      if (!current()) return false;
+      const choices = this.selectors(prepared ? card : draft);
       try {
-        const result = card.response ? await card.response.patch!(elements) : await this.deps.patch(card.cardId, elements);
+        const result = card.response
+          ? await card.response.patch!(elements, latestOnly ? current : undefined)
+          : await this.deps.patch(card.cardId, elements);
         if (result === false) throw new Error('Card update was not confirmed. Reopen /thread.');
       } catch (error) {
+        if (latestOnly) {
+          if (current() && card.activity) card.activity.key = '';
+          return false;
+        }
         card.patchFailed = true;
         (card.response ? this.responses : this.cards).delete(card.token);
         throw error;
       }
       if (!this.validCard(card)) return false;
-      if (!build && card.revision === revision) {
+      if (!prepared && card.revision === revision) {
         card.offers = draft.offers; card.visible = draft.visible;
         card.page = draft.page; card.device = draft.device;
+      }
+      // A newer one-shot operation may already own the revision. Passive repaints
+      // still need the controls actually delivered, without restoring old authority.
+      if (card.response) {
+        card.activity = prepared ? prepared.activity : draft.activity;
+        if (card.activity && this.latestCard(card) && this.decorate(card, card.activity).key !== card.activity.key) {
+          this.requestActivity(card);
+        }
       }
       // This patch reached the screen even if a later one-shot action has advanced its revision.
       await this.remember(card, choices);
@@ -278,14 +399,40 @@ export class UnifiedThreadManager {
     this.responses.set(card.token, card); this.trim(this.responses, 2500, 50);
     return { token: card.token, elements: this.renderResponse(card) };
   }
-  async bindResponse(token: string, cardId: string, patch: (elements: any[]) => Promise<void>, budget?: { nodes: number; bytes: number }): Promise<void> {
+  /** Fence the previous page as soon as delivery succeeds, before asynchronous route and file binding. */
+  noteResponseDelivery(token: string, order: number): void {
+    const card = this.responses.get(token);
+    if (!card?.response || !this.live(card.response.source)) return;
+    const previous = this.latest.get(card.owner);
+    if (previous && order <= previous.order) return;
+    const old = previous && this.responses.get(previous.token);
+    if (old?.activityTimer) clearTimeout(old.activityTimer);
+    // Keep the chat order even when a failed or expired controller is removed.
+    this.latest.delete(card.owner);
+    this.latest.set(card.owner, { token, order });
+    if (this.latest.size > 2500) this.latest.delete(this.latest.keys().next().value!);
+  }
+  async bindResponse(token: string, cardId: string, patch: (elements: any[], current?: () => boolean) => Promise<void>,
+    budget?: { nodes: number; bytes: number }, order = ++this.deliveryOrder): Promise<void> {
     const card = this.responses.get(token); if (!card?.response) return;
-    for (const [id, old] of this.responses) if (old !== card && old.cardId === cardId) this.responses.delete(id);
+    if (!card.cardId) this.retireResponse(cardId);
     card.cardId = cardId; card.response.patch = patch;
     if (budget) { card.response.nodes = Math.min(160, budget.nodes); card.response.bytes = Math.min(48000, budget.bytes); }
     if (!this.validCard(card)) { this.responses.delete(token); return; }
+    this.noteResponseDelivery(token, order);
     await this.remember(card);
-    this.refresh(card);
+    if (this.latestCard(card)) {
+      this.refresh(card, true);
+      if (card.activity && this.decorate(card, card.activity).key !== card.activity.key) this.requestActivity(card);
+    }
+  }
+  /** A queue decision replaces the entire assistant page with a receipt. */
+  retireResponse(cardId: string): void {
+    for (const [token, card] of this.responses) {
+      if (card.cardId !== cardId) continue;
+      if (card.activityTimer) clearTimeout(card.activityTimer);
+      this.responses.delete(token);
+    }
   }
   hasResponse(cardId: string): boolean { return [...this.responses.values()].some(c => c.cardId === cardId && this.validCard(c)); }
   refreshResponse(cardId: string): Promise<boolean> {
@@ -350,11 +497,15 @@ export class UnifiedThreadManager {
     }
     const navigationOffers = new Set(card.offers.keys());
     const elements = [...source];
+    const first = source.findIndex(element => element.tag === 'column_set');
+    const slots: ActivitySlot[] = first < 0 ? [] : [{ binding: response.source, index: first }];
     for (const item of layout.devices) {
       if (item.deviceId === response.source.deviceId) continue;
       const previousOffers = new Set(card.offers.keys());
       const group = this.group(card, item.deviceId, item.expanded);
+      const binding = this.deps.store.getBindingLifetime(card.owner, item.deviceId, 'card');
       if (withinCardBudget([...elements, ...group, ...tail], response.nodes, response.bytes)) {
+        if (item.expanded && binding && group.length) slots.push({ binding, index: elements.length + 1 });
         elements.push(...group); if (item.expanded) card.visible.push(item.deviceId);
       } else {
         if (card.expanded.has(item.deviceId)) {
@@ -367,7 +518,8 @@ export class UnifiedThreadManager {
           const heading = firstRow < 0 ? [] : source.slice(0, firstRow);
           if (withinCardBudget([...heading, ...expanded, ...tail], response.nodes, response.bytes)) {
             card.visible = [item.deviceId];
-            return [...heading, ...expanded, ...tail];
+            return this.withActivity(card, [...heading, ...expanded, ...tail],
+              binding && expanded.length ? [{ binding, index: heading.length + 1 }] : []);
           }
           card.offers.clear();
           for (const [id, offer] of priorOffers) card.offers.set(id, offer);
@@ -383,7 +535,7 @@ export class UnifiedThreadManager {
         }
       }
     }
-    return [...elements, ...tail];
+    return this.withActivity(card, [...elements, ...tail], slots);
   }
   private async render(card: ManagerCard): Promise<any[]> {
     if (card.response) return this.renderResponse(card);
@@ -402,6 +554,7 @@ export class UnifiedThreadManager {
       const route = this.online(card.owner, card.device);
       card.visible = route ? [card.device] : [];
       const view = this.view(card.owner, card.device);
+      const snapshot = this.observation(binding);
       elements.push(markdown(`**${this.deps.display.label(card.owner, card.device)}**\nSelector: ${escapeDeviceLabel(this.deps.display.get(card.owner, card.device)?.suffix ?? card.device)}\n${view.state === 'offline' ? 'offline' : `online · ${view.state}`}${view.stale ? ' · cached inventory is stale' : ''}${view.observedAt ? `\nInventory received: ${new Date(view.observedAt).toISOString()}` : '\nInventory not yet known.'}`));
       const next = newThreadPresentation(view.threads?.length ?? 0, !route, view.stale);
       elements.push(this.offer(card, 'All devices', { op: 'overview', page: 0 }), this.offer(card, 'Refresh', { op: 'refresh', binding }),
@@ -411,7 +564,8 @@ export class UnifiedThreadManager {
       card.page = Math.min(card.page, pages - 1);
       for (const thread of threads.slice(card.page * THREADS_PER_PAGE, (card.page + 1) * THREADS_PER_PAGE)) {
         const chosen = active?.deviceId === card.device && (selected?.status === 'valid' ? selected.threadId === thread.id : selected?.status === 'none' && thread.name === 'default');
-        elements.push(markdown(`${escapeDeviceLabel(threadButtonLabel(thread, chosen))} · ${thread.status}`),
+        const status = snapshot ? snapshot.active.find(item => item.id === thread.id)?.status ?? 'idle' : thread.status;
+        elements.push(markdown(`${escapeDeviceLabel(threadButtonLabel(thread, chosen))} · ${status}`),
           this.offer(card, 'Select', { op: 'select', binding, threadId: thread.id }, !route),
           this.offer(card, 'Manage', { op: 'manage', binding, threadId: thread.id }, !route));
       }
@@ -445,7 +599,14 @@ export class UnifiedThreadManager {
           for (const id of card.offers.keys()) if (!before.has(id)) card.offers.delete(id);
         }
       }
-      elements.push(...groups.flatMap(group => group.elements), ...tail);
+      const slots: ActivitySlot[] = [];
+      for (const [index, group] of groups.entries()) {
+        const id = layout.devices[index].deviceId;
+        const binding = this.deps.store.getBindingLifetime(card.owner, id, 'card');
+        if (binding && card.visible.includes(id) && group.elements.length) slots.push({ binding, index: elements.length + 1 });
+        elements.push(...group.elements);
+      }
+      return this.decorate(card, { elements: [...elements, ...tail], slots, key: '' }).elements;
     }
     return packButtonRuns(elements);
   }
@@ -455,7 +616,7 @@ export class UnifiedThreadManager {
     if (card.page > 0) elements.push(this.offer(card, 'Previous', { op: binding ? 'detail' : card.offline ? 'offline' : 'overview', binding, page: card.page - 1 }));
     if (card.page + 1 < pages) elements.push(this.offer(card, 'Next', { op: binding ? 'detail' : card.offline ? 'offline' : 'overview', binding, page: card.page + 1 }));
   }
-  private refresh(card: ManagerCard): void {
+  private refresh(card: ManagerCard, latestOnly = false): void {
     const revision = card.revision;
     this.track((async () => {
       let changed = false;
@@ -470,7 +631,7 @@ export class UnifiedThreadManager {
       await Promise.allSettled(probes.map(id => this.inventory(card.owner, id)));
       if (card.response && !changed && !probes.length) return;
       if (this.validCard(card) && card.revision === revision && card.cardId) {
-        await this.publish(card, revision);
+        await this.publish(card, revision, undefined, latestOnly);
       }
     })()).catch(() => {
       if (!this.stopped && card.expires > Date.now() && (!card.response || this.live(card.response.source))) this.track(this.deps.notify(card.owner, 'Device controls could not be refreshed. Retry /thread.')).catch(() => {});
@@ -616,7 +777,7 @@ export class UnifiedThreadManager {
   private async perform(card: ManagerCard, offer: Offer, form: any): Promise<string> {
     const binding = offer.binding, current = () => this.offered(card, offer) && (!binding || this.live(binding));
     let revision = card.revision;
-    const patch = async (elements: any[]) => this.publish(card, revision, async () => elements);
+    const patch = (elements: any[], activity?: ActivityLayout) => this.publish(card, revision, { elements, activity });
     const nextView = () => { if (card.revision !== revision) return false; revision = ++card.revision; offer.outcomeRevision = revision; return true; };
     const publishCommitted = async (result: string, dispatched = false): Promise<string> => {
       if (nextView()) {
@@ -682,7 +843,14 @@ export class UnifiedThreadManager {
     if (offer.op === 'detail') {
       card.device = binding!.deviceId; card.page = offer.page ?? 0;
     }
-    await patch(await this.render(card));
+    if (card.response) {
+      // Navigation exposes its offers immediately, but the activity renderer must
+      // retain the previous delivered controls until this patch is confirmed.
+      const view: ManagerCard = { ...card, offers: new Map() };
+      const elements = this.renderResponse(view);
+      card.offers = view.offers; card.visible = view.visible; card.page = view.page;
+      await patch(elements, view.activity);
+    } else await patch(await this.render(card));
     if (offer.op === 'expand' && !card.visible.includes(binding!.deviceId)) {
       await this.open(card.owner, binding!.deviceId); return 'Thread details opened; this view has limited space.';
     }
@@ -715,6 +883,8 @@ export class UnifiedThreadManager {
   }
   async stop(): Promise<void> {
     this.stopped = true;
+    for (const card of this.responses.values()) if (card.activityTimer) clearTimeout(card.activityTimer);
+    this.latest.clear(); this.activity.clear();
     for (const [key, p] of this.probes) this.finish(key, p, undefined, 'Router stopped. Reopen /thread after reconnecting.');
     this.cards.clear(); this.responses.clear(); this.shortcuts.clear(); this.liveViews.clear();
     while (this.operations.size) await Promise.allSettled([...this.operations]);

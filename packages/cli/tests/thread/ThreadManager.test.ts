@@ -46,6 +46,14 @@ describe('ThreadManager', () => {
   });
 
   describe('initialization', () => {
+    it('reads only in-memory IDs and names for activity without resolving sessions', async () => {
+      const def = manager.getDefaultThread();
+      const other = await manager.createThread('thread-2', tmpDir);
+      const generation = vi.spyOn(manager.contextResets, 'generation');
+      expect(manager.activityLabels()).toEqual([{ id: def.id, name: 'default' }, { id: other.id, name: 'thread-2' }]);
+      expect(generation).not.toHaveBeenCalled();
+    });
+
     it('preserves a default thread with broken reset metadata while listing unaffected siblings', async () => {
       const original = manager.getDefaultThread();
       const sibling = await manager.createThread('healthy', tmpDir);

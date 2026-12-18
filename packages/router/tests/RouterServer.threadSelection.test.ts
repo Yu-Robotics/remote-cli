@@ -448,6 +448,97 @@ describe('Router durable selected-thread integration', () => {
     expect(context.store.getDeviceThreadSelection('user-a', 'device-a')).toMatchObject({ threadId: 'slot-5' });
   });
 
+  it('updates activity on the newest reply in chat order and preserves its body, controls and mapping', async () => {
+    const context = await createRouter();
+    await context.bindings.bindUser('user-a', 'device-a', 'Laptop');
+    const socket = await startLegacy(context.server, 'device-a', {
+      taskRecovery: true, queueStarted: true, scheduleResultsV1: true, hostSchedulesV1: true, threadActivityV1: true,
+    });
+    const { feishu } = context;
+    feishu.finalizeStreamingMessage.mockRestore();
+    const patch = vi.spyOn(feishu.client.im.message, 'patch').mockResolvedValue({ code: 0 });
+    for (const id of ['first', 'second']) {
+      feishu.setCardSource(id, 'user-a', 'device-a');
+      await register(context, id, 'slot-9');
+    }
+    for (const id of ['second', 'first']) {
+      const ok = await feishu.finalizeStreamingMessage(id, [{ tag: 'markdown', content: 'Answer ' + id }],
+        undefined, 'user-a', undefined, 'thread-9', numbered, 'slot-9');
+      expect(ok).toBe(true);
+    }
+    const original = JSON.parse((patch.mock.calls[0][0] as any).data.content).body.elements;
+    const mapping = context.store.getCardThread('second');
+    patch.mockClear();
+    vi.useFakeTimers();
+    try {
+      const active = [{ id: 'slot-9', name: 'thread-9', status: 'waiting' }];
+      await socket.receive({ type: 'thread_activity', active });
+      await vi.advanceTimersByTimeAsync(1200);
+      expect(patch).toHaveBeenCalledOnce();
+      const { path, data } = patch.mock.calls[0][0] as any;
+      expect(path.message_id).toBe('second');
+      const elements = JSON.parse(data.content).body.elements;
+      const index = elements.findIndex((e: any) => e.content?.includes('Waiting #9'));
+      expect(index).toBeGreaterThan(0);
+      expect(elements[index - 1].content).toContain('Reply from');
+      expect(elements[index + 1].tag).toBe('column_set');
+      elements.splice(index, 1);
+      expect(elements).toEqual(original);
+      expect(context.store.getCardThread('second')).toEqual(mapping);
+      expect(context.store.getDeviceThreadSelection('user-a', 'device-a').status).toBe('none');
+      await socket.receive({ type: 'thread_activity', active: [] });
+      await vi.advanceTimersByTimeAsync(1100);
+      expect(JSON.parse((patch.mock.calls[1][0] as any).data.content).body.elements).toEqual(original);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it.each(['cancel', 'started'])('never repaints activity over a queue receipt on the final continuation page (%s)', async action => {
+    const context = await createRouter();
+    await context.bindings.bindUser('user-a', 'device-a', 'Laptop');
+    const socket = await startLegacy(context.server, 'device-a', {
+      taskRecovery: true, queueStarted: true, scheduleResultsV1: true, hostSchedulesV1: true, threadActivityV1: true,
+    });
+    const { feishu } = context;
+    feishu.finalizeStreamingMessage.mockRestore();
+    const patch = vi.spyOn(feishu.client.im.message, 'patch').mockResolvedValue({ code: 0 });
+    vi.spyOn(feishu.client.im.message, 'create').mockImplementation(async () => ({
+      code: 0, data: { message_id: 'continuation-' + ++sequence },
+    }));
+    await register(context, 'root');
+    const queue = { id: 'item', threadId: 'slot-9', threadName: 'thread-9', backend: 'codex',
+      cwd: 'project', preview: 'Request', pendingCount: 0, expiresAt: Date.now() + 60000 };
+    const body = Array.from({ length: 350 }, (_, index) => ({ tag: 'markdown', content: 'Answer ' + index }));
+    let tail = '';
+    const ok = await feishu.finalizeStreamingMessage('root', body, undefined, 'user-a', undefined, 'thread-9',
+      numbered, 'slot-9', queue, undefined, true, { onDelivered: async (ids: string[], queueCard: string) => {
+        tail = ids.at(-1)!;
+        expect(queueCard).toBe(tail);
+        await register(context, tail, 'slot-9');
+      } });
+    expect(ok).toBe(true);
+    expect(tail).toContain('continuation-');
+    expect(feishu.threadManager.hasResponse(tail)).toBe(true);
+    patch.mockClear();
+    vi.useFakeTimers();
+    try {
+      await socket.receive({ type: 'thread_activity', active: [{ id: 'slot-9', name: 'thread-9', status: 'waiting' }] });
+      await vi.advanceTimersByTimeAsync(1100);
+      expect(patch).toHaveBeenCalledOnce();
+      const last = patch.mock.calls[0][0] as any;
+      expect(last.path.message_id).toBe(tail);
+      expect(last.data.content).toContain('Waiting #9');
+      expect(last.data.content).toContain('queue_cancel');
+      await socket.receive({ type: 'thread_activity', active: [] });
+      if (action === 'started') await feishu.markQueueCardStarted(tail);
+      else await feishu.updateQueueConfirmationCard(tail, action, () => true);
+      expect(feishu.threadManager.hasResponse(tail)).toBe(false);
+      await vi.advanceTimersByTimeAsync(5000);
+      expect(patch).toHaveBeenCalledTimes(2);
+      expect((patch.mock.calls[1][0] as any).data.content).not.toContain('queue_cancel');
+      expect(await feishu.refreshThreadSwitchButtons(tail, 'device-a', 'slot-9')).toBe(false);
+    } finally { vi.useRealTimers(); }
+  });
+
   it('refreshes an old card when its requested thread is already selected and keeps replies on the original thread', async () => {
     const context = await createRouter();
     await context.bindings.bindUser('user-a', 'device-a', 'Laptop');

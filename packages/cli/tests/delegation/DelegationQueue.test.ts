@@ -155,6 +155,10 @@ describe('multiple accepted delegated tasks', () => {
     expect(await status(scope, next.taskId)).toMatchObject({ state: 'running' });
     workers.forEach(worker => { worker.executor.isWaitingInput = () => true; });
     expect(manager.hasAmbiguousInput(parent.thread.id)).toBe(true);
+    expect(manager.hasUserRequest(parent.thread.id)).toBe(true);
+    workers.forEach(worker => { worker.executor.hasStructuredInput = () => false; });
+    expect(manager.hasUserRequest(parent.thread.id)).toBe(false);
+    expect(manager.hasAmbiguousInput(parent.thread.id)).toBe(true);
     workers.forEach(worker => worker.finish({ success: true }));
     await scope.collectPendingResults();
   });

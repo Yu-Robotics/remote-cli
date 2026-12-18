@@ -13,6 +13,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 - Corrected deployment, protocol, security, backend-switching, and release instructions; marked superseded plans and test reports as historical.
 
+## [1.6.349] - 2026-12-18
+
+### Added
+- Show a compact, timestamped Running and Waiting summary above Feishu thread buttons. Hide idle threads, prioritize explicit user actions, and refresh the thread manager on demand.
+- Negotiate optional `threadActivityV1` on protocol 1. Send change-only active sets separately from routing inventories. Coalesce automatic updates on the newest eligible reply per user without changing other tasks' progress, reply targets or saved selections.
+
 ## [1.6.348] - 2026-12-18
 
 ### Changed

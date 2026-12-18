@@ -136,6 +136,24 @@ describe('Router wire compatibility', () => {
     expect((server as any).streamingMessages.size).toBe(0);
     expect((server as any).store.cards.size).toBe(0);
   });
+  it.each([true, false])('accepts display-only activity only on a negotiated bound connection (%s)', async supported => {
+    const binding = { openId: 'owner', deviceId: 'device-1', epoch: 'original', boundAt: 1 };
+    const raw = server as any;
+    raw.store.getUserByDeviceId.mockReturnValue('owner');
+    raw.store.getBindingLifetime.mockReturnValue(binding);
+    const activity = vi.spyOn(raw.threadManager, 'receiveActivity');
+    const active = [{ id: 'id', name: 'default', status: 'waiting' }];
+    await receive({ type: 'binding_request', data: { deviceId: 'device-1', capabilities: supported ? {
+      taskRecovery: true, queueStarted: true, scheduleResultsV1: true, hostSchedulesV1: true, threadActivityV1: true,
+    } : {} } });
+    expect(JSON.parse(socket.send.mock.calls[0][0]).data.capabilities?.threadActivityV1).toBe(supported || undefined);
+    await receive({ type: 'thread_activity', openId: 'ignored', deviceId: 'ignored', active });
+    if (supported) expect(activity).toHaveBeenCalledWith(binding, socket, active);
+    else expect(activity).not.toHaveBeenCalled();
+    expect(raw.streamingMessages.size).toBe(0);
+    expect(raw.store.cards.size).toBe(0);
+  });
+
   it('does not send maintenance messages or capabilities to a legacy client', async () => {
     const maintenance = (server as any).maintenanceCards;
     const notice = vi.spyOn(maintenance, 'receiveNotice').mockResolvedValue(undefined);

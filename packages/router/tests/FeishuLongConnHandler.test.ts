@@ -407,7 +407,7 @@ describe('FeishuLongConnHandler', () => {
     const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'manager-card-budget-')));
     const inline = new InlineFileCards(path.join(root, 'journal'), { owns: async () => true, rows: () => [], patch: async () => {} });
     handler.inlineFiles = inline;
-    handler.threadManager = { responseControls: (_owner: string, _device: string, source: () => any[]) => ({ token: 'adaptive', elements: [...source(), { tag: 'button', text: { tag: 'plain_text', content: 'Manage threads' }, behaviors: [{ type: 'callback', value: { action: 'thread_manager_open' } }] }] }), bindResponse: vi.fn() } as any;
+    handler.threadManager = { responseControls: (_owner: string, _device: string, source: () => any[]) => ({ token: 'adaptive', elements: [...source(), { tag: 'button', text: { tag: 'plain_text', content: 'Manage threads' }, behaviors: [{ type: 'callback', value: { action: 'thread_manager_open' } }] }] }), noteResponseDelivery: vi.fn(), bindResponse: vi.fn() } as any;
     let number = 0;
     const delivered = new Map<string, any[]>();
     mockClient.im.message.create.mockImplementation(async ({ data }) => {
