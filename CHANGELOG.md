@@ -13,6 +13,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 - Corrected deployment, protocol, security, backend-switching, and release instructions; marked superseded plans and test reports as historical.
 
+## [1.6.350] - 2026-12-19
+
+### Fixed
+- Release a shared workspace and worker slot after a timed-out first lane acquisition settles before native launch. Keep interrupted tasks stopped, preserve late lanes as dirty, and retain independent holds for uncertain storage or worker exit.
+
 ## [1.6.349] - 2026-12-18
 
 ### Added

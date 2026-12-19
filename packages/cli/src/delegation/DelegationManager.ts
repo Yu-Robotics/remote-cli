@@ -1023,6 +1023,20 @@ export class DelegationManager {
       }
       return 'Worker setup or cleanup could not be confirmed. This workspace remains blocked and preserved files remain on disk.';
     };
+    const releaseQuarantinedTask = (task: Task): void => {
+      if (task.ownsSlot) {
+        task.ownsSlot = false;
+        this.running--;
+      }
+      task.quarantineWorkspace = false;
+      this.liveTaskIds.delete(task.record.id);
+      if (![...tasks.values()].some(other => other.quarantineWorkspace)) {
+        workspaceOwner.quarantined = false;
+        releaseWorkspaceIfIdle();
+        onQuarantineCleared?.();
+      }
+      for (const start of this.pumps) start();
+    };
     const registerQuarantinedReprobe = (task: Task): void => {
       const executor = task.executor;
       const lane = task.lane;
@@ -1067,18 +1081,7 @@ export class DelegationManager {
           } catch (error) {
             console.warn('[Delegation] Post-exit worker recovery failed:', error instanceof Error ? error.message : 'Recovery error');
           } finally {
-            if (task.ownsSlot) {
-              task.ownsSlot = false;
-              this.running--;
-            }
-            task.quarantineWorkspace = false;
-            this.liveTaskIds.delete(task.record.id);
-            if (![...tasks.values()].some(other => other.quarantineWorkspace)) {
-              workspaceOwner.quarantined = false;
-              releaseWorkspaceIfIdle();
-              onQuarantineCleared?.();
-            }
-            for (const start of this.pumps) start();
+            releaseQuarantinedTask(task);
           }
         })();
         entry.finalizing = finishing;
@@ -1168,6 +1171,9 @@ export class DelegationManager {
     const run = async (task: Task): Promise<void> => {
       const { configuration, objective } = task;
       let metadataCaptured = false;
+      // Only a timeout before the first shared lane is acquired can take this path.
+      // A missing executor alone cannot rule out a constructor that launched a process.
+      let lateAcquisition: { setup: Promise<IExecutor>; stopped: Error } | undefined;
       const backend = task.record.backend as DelegationBackend;
       const identity: DelegatedWorkerLaneIdentity = {
         threadId: parent.thread.id,
@@ -1186,6 +1192,7 @@ export class DelegationManager {
         if (!task.lane) {
           const acquired = await this.withAdmission(async () => {
             await this.ensureOwnership();
+            if (lateAcquisition) throw lateAcquisition.stopped;
             assertStartable();
             // Keep availability observation and the preparing transition inside the same
             // admission gate used by maintenance reservations.
@@ -1198,7 +1205,12 @@ export class DelegationManager {
           if (task.settled || task.quarantineWorkspace) {
             // Setup can finish after its deadline, but must never start a late
             // worker or leave that acquisition resumable.
-            await this.laneStore.markDirty(acquired.lane.id, 'Worker setup completed after its task ended.', true).catch(() => undefined);
+            const retained = await this.laneStore.markDirty(acquired.lane.id,
+              'Worker setup completed after its task ended.', true).catch(() => undefined);
+            if (lateAcquisition && retained?.id === acquired.lane.id
+              && retained.contextGeneration === acquired.lane.contextGeneration && retained.state === 'dirty' && retained.cleanupPending) {
+              throw lateAcquisition.stopped;
+            }
           }
         }
         assertStartable();
@@ -1303,7 +1315,12 @@ export class DelegationManager {
           try {
             worker = await deadline(() => setup, DELEGATION_LIMITS.storageTimeoutMs, 'Worker setup timed out');
           } catch (error) {
-            if (setupPending) task.quarantineWorkspace = true;
+            if (setupPending) {
+              task.quarantineWorkspace = true;
+              if (!source && !task.lane && attempt === 0) {
+                lateAcquisition = { setup, stopped: new Error('Worker setup timed out before launch.') };
+              }
+            }
             throw error;
           }
           assertStartable();
@@ -1546,10 +1563,21 @@ ${prompt}`));
         } else if (!released) {
           workspaceOwner.quarantined = true;
           task.record.state = 'interrupted';
-          task.record.error = quarantineMessage(task);
+          task.record.error = lateAcquisition
+            ? lateAcquisition.stopped.message + ' The workspace stays reserved until preparation finishes safely.'
+            : quarantineMessage(task);
           if (isReprobable(task)) registerQuarantinedReprobe(task);
         }
         await finishTask(task);
+        if (lateAcquisition) {
+          // Report the interruption on time. Join the actual setup before releasing
+          // its slot, without claiming a native exit or making this lane reusable.
+          try { await lateAcquisition.setup; }
+          catch (error) {
+            // Only the two explicit pre-launch stops above can return this exact error.
+            if (error === lateAcquisition.stopped && !task.executor) releaseQuarantinedTask(task);
+          }
+        }
       }
     };
     const startTask = (task: Task): void => {

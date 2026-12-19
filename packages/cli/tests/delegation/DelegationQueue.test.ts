@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
-import { DelegationManager, type DelegationParent, type DelegatedTaskResult } from '../../src/delegation/DelegationManager';
+import { DELEGATION_LIMITS, DelegationManager, type DelegationParent, type DelegatedTaskResult } from '../../src/delegation/DelegationManager';
 import { BackendRegistry } from '../../src/delegation/BackendRegistry';
 import { DelegationStore, type DelegatedTaskRecord } from '../../src/delegation/DelegationStore';
 import { DirectoryGuard } from '../../src/security/DirectoryGuard';
@@ -556,30 +556,151 @@ describe('multiple accepted delegated tasks', () => {
     expect(manager.blocksWorkspace(directory, 'other')).toBe(true);
   });
 
-  it('quarantines timed-out setup and prevents a late lane acquisition from constructing a worker', async () => {
-    expectedShutdownFailure = true;
+  const delayLaneAcquisition = (failure?: Error) => {
     vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
-    const release = deferred<Awaited<ReturnType<typeof manager.laneStore.acquire>>>();
+    const acquired = deferred<void>();
+    const release = deferred<void>();
     const acquire = manager.laneStore.acquire.bind(manager.laneStore);
-    const acquisitions = vi.spyOn(manager.laneStore, 'acquire').mockImplementationOnce(() => release.promise);
-    const dirty = vi.spyOn(manager.laneStore, 'markDirty');
+    const acquisitions = vi.spyOn(manager.laneStore, 'acquire').mockImplementationOnce(async (...args) => {
+      const lane = await acquire(...args);
+      acquired.resolve();
+      await release.promise;
+      if (failure) throw failure;
+      return lane;
+    });
+    return { acquired: acquired.promise, release: release.resolve, acquisitions };
+  };
+
+  it.each([false, true])('releases a timed-out acquisition only after the unstarted lane is preserved (review=%s)', async parallel => {
+    const gate = delayLaneAcquisition();
+    const preserving = deferred<void>();
+    const persist = deferred<void>();
+    const markDirty = manager.laneStore.markDirty.bind(manager.laneStore);
+    vi.spyOn(manager.laneStore, 'markDirty').mockImplementationOnce(async (...args) => {
+      preserving.resolve();
+      await persist.promise;
+      return markDirty(...args);
+    });
     const scope = manager.begin(parent);
-    const launch = delegate(scope, 'starting');
-    await vi.waitFor(() => expect(acquisitions).toHaveBeenCalledOnce());
+    const launch = (parallel ? review : delegate)(scope, 'starting');
+    await gate.acquired;
     const queued = await delegate(scope, 'follower', 'agy');
-    await vi.advanceTimersByTimeAsync(10_000);
+    await vi.advanceTimersByTimeAsync(DELEGATION_LIMITS.storageTimeoutMs);
     const first = await launch;
-    expect(first.state).toBe('interrupted');
+    expect(first).toMatchObject({ state: 'interrupted', error: expect.stringContaining('timed out before launch') });
     expect((await scope.collectPendingResults()).map(result => result.state)).toEqual(['interrupted', 'interrupted']);
-    const late = await acquire(acquisitions.mock.calls[0][0]);
-    release.resolve(late);
-    await vi.waitFor(() => expect(dirty).toHaveBeenCalledWith(late.lane.id, expect.stringContaining('after its task ended'), true));
-    await dirty.mock.results[0].value;
-    const lanes = await manager.laneStore.lanesForThread(parent.thread.id);
-    expect(lanes[0]).toMatchObject({ state: 'dirty', cleanupPending: true });
+    await scope.close();
+    await expect(manager.assertExecutionSafe(directory, parent.thread.id)).rejects.toThrow('may still write');
+    gate.release();
+    await preserving.promise;
+    await manager.cancelThread(parent.thread.id);
+    expect(manager.blocksWorkspace(directory, 'other')).toBe(true);
+    persist.resolve();
+    await vi.waitFor(() => expect(manager.blocksWorkspace(directory, 'other')).toBe(false));
+    await manager.assertExecutionSafe(directory, parent.thread.id);
+    const [lane] = await manager.laneStore.lanesForThread(parent.thread.id);
+    expect(lane).toMatchObject({ state: 'dirty', cleanupPending: true, cleanupError: expect.stringContaining('after its task ended') });
+    expect(lane.shutdownConfirmedGeneration).toBeUndefined();
+    expect(readRecord(first.taskId).startedAt).toBeUndefined();
     expect(readRecord(queued.taskId).startedAt).toBeUndefined();
     expect(factory).not.toHaveBeenCalled();
-    expect(manager.blocksWorkspace(directory, 'other')).toBe(true);
+    expect((manager as any).running).toBe(0);
+    expect((manager as any).liveTaskIds.size).toBe(0);
+    expect((manager as any).detachedScopes.size).toBe(0);
+    const next = manager.begin(parent);
+    expect(await (parallel ? review : delegate)(next, 'retry')).toMatchObject({ state: 'running' });
+    expect(factory).toHaveBeenCalledOnce();
+    expect(factory.mock.calls[0][3]).not.toBe(lane.executorThreadId);
+    workers[0].finish({ success: true });
+    await next.collectPendingResults();
+  });
+
+  it('releases late and waiting reviews without clearing a sibling whose process group is unconfirmed', async () => {
+    const scope = manager.begin(parent);
+    await review(scope, 'seed');
+    workers[0].finish({ success: true });
+    await scope.collectPendingResults();
+    const [prior] = await manager.laneStore.lanesForThread(parent.thread.id);
+    await review(scope, 'sibling', 'agy');
+    const group = vi.mocked(workers[1].executor.waitForManagedProcessGroupExit!);
+    group.mockRejectedValue(new Error('Group still active'));
+
+    const gate = delayLaneAcquisition();
+    const admission = vi.spyOn(manager as any, 'withAdmission');
+    const late = review(scope, 'late');
+    await gate.acquired;
+    const waiting = review(scope, 'waiting');
+    await vi.waitFor(() => expect(admission).toHaveBeenCalledTimes(2));
+    await vi.advanceTimersByTimeAsync(DELEGATION_LIMITS.storageTimeoutMs);
+    expect((await Promise.all([late, waiting])).map(result => result.state)).toEqual(['interrupted', 'interrupted']);
+    workers[1].finish({ success: false });
+    await scope.collectPendingResults();
+    expect((manager as any).running).toBe(3);
+    gate.release();
+    await vi.waitFor(() => expect((manager as any).running).toBe(1));
+    expect(gate.acquisitions).toHaveBeenCalledOnce();
+    expect(factory).toHaveBeenCalledTimes(2);
+    const preserved = await manager.laneStore.getLane(prior.id);
+    expect(preserved).toMatchObject({ state: 'dirty', cleanupPending: true,
+      contextGeneration: (prior.contextGeneration ?? 0) + 1, nativeGroupExitGeneration: (prior.contextGeneration ?? 0) + 1 });
+    expect(preserved?.shutdownConfirmedGeneration).toBeUndefined();
+    await expect(manager.assertExecutionSafe(directory, parent.thread.id)).rejects.toThrow('may still write');
+    group.mockResolvedValue(undefined);
+    await manager.assertExecutionSafe(directory, parent.thread.id);
+    expect(manager.blocksWorkspace(directory, 'other')).toBe(false);
+    expect((manager as any).running).toBe(0);
+  });
+
+  it('keeps the reservation when late acquisition settles before terminal reporting', async () => {
+    const gate = delayLaneAcquisition();
+    const writing = deferred<void>();
+    const persist = deferred<void>();
+    const write = manager.store.write.bind(manager.store);
+    vi.spyOn(manager.store, 'write').mockImplementation(async record => {
+      if (record.finishedAt !== undefined) {
+        writing.resolve();
+        await persist.promise;
+      }
+      return write(record);
+    });
+    const dirty = vi.spyOn(manager.laneStore, 'markDirty');
+    const scope = manager.begin(parent);
+    const launch = review(scope, 'starting');
+    await gate.acquired;
+    await vi.advanceTimersByTimeAsync(DELEGATION_LIMITS.storageTimeoutMs);
+    await writing.promise;
+    gate.release();
+    await vi.waitFor(() => expect(dirty).toHaveBeenCalledOnce());
+    await dirty.mock.results[0].value;
+    await expect(manager.assertExecutionSafe(directory, parent.thread.id)).rejects.toThrow('may still write');
+    expect((manager as any).running).toBe(1);
+    persist.resolve();
+    expect((await launch).state).toBe('interrupted');
+    await vi.waitFor(() => expect(manager.blocksWorkspace(directory, 'other')).toBe(false));
+    expect(factory).not.toHaveBeenCalled();
+  });
+
+  it.each(['acquire', 'markDirty'])('preserves the block after a late %s failure', async stage => {
+    expectedShutdownFailure = true;
+    // An unrelated rejection with identical text must never certify a safe stop.
+    const gate = delayLaneAcquisition(stage === 'acquire' ? new Error('Worker setup timed out before launch.') : undefined);
+    const dirty = vi.spyOn(manager.laneStore, 'markDirty').mockRejectedValueOnce(new Error('Storage unavailable'));
+    const scope = manager.begin(parent);
+    const launch = review(scope, 'starting');
+    await gate.acquired;
+    await vi.advanceTimersByTimeAsync(DELEGATION_LIMITS.storageTimeoutMs);
+    expect((await launch).state).toBe('interrupted');
+    gate.release();
+    if (stage === 'acquire') {
+      await expect(gate.acquisitions.mock.results[0].value).rejects.toThrow('timed out before launch');
+      expect(dirty).not.toHaveBeenCalled();
+    } else {
+      await vi.waitFor(() => expect(dirty).toHaveBeenCalledOnce());
+    }
+    await scope.close();
+    await expect(manager.assertExecutionSafe(directory, parent.thread.id)).rejects.toThrow('may still write');
+    expect(factory).not.toHaveBeenCalled();
+    expect((manager as any).running).toBe(1);
   });
 
   it('recognizes a terminal timestamp of zero and acknowledges its result', async () => {
