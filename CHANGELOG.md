@@ -13,6 +13,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 - Corrected deployment, protocol, security, backend-switching, and release instructions; marked superseded plans and test reports as historical.
 
+## [1.6.354] - 2026-12-20
+
+### Changed
+- In the Router, show a clock and purple title bar on scheduled-result and schedule-management Feishu cards. Keep failure cards red, keep stopped or interrupted results and earlier numbered pages grey with a clock, and leave ordinary thread card colors and scheduling behavior unchanged.
+
 ## [1.6.353] - 2026-12-20
 
 ### Changed

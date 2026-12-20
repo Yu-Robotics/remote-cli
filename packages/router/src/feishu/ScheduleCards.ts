@@ -3,6 +3,15 @@ import { deviceSourceText, type CardDeviceLabel } from '../utils/CardSource';
 import { isScheduleBackend, scheduleView, type ScheduleView } from '../types/ScheduleCards';
 import type { ScheduleActionMessage, ScheduleActionResult, ScheduleCardEntry, ScheduleMenu } from '../types/ScheduleCards';
 
+export const scheduleMenuHeader = { template: 'purple', title: { tag: 'plain_text', content: '⏰ Scheduled Tasks' } } as const;
+
+/** Keep standalone creation and every subsequent management update identical. */
+export function scheduleCardContent(elements: unknown[]): string {
+  const content = JSON.stringify({ schema: '2.0', header: scheduleMenuHeader, body: { elements } });
+  if (Buffer.byteLength(content) > 16 * 1024) throw new Error('Schedule card exceeds its size budget.');
+  return content;
+}
+
 interface Transport {
   deviceLabel?: CardDeviceLabel;
   ownsDevice(openId: string, deviceId: string): Promise<boolean>;

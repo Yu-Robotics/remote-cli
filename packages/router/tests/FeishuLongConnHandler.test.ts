@@ -72,7 +72,9 @@ describe('FeishuLongConnHandler', () => {
     const intro = scheduledResultIntro('codex', 'Synthetic task preview');
     const output = 'Result before\n<details>\n<summary>Evidence</summary>\nFull evidence\n</details>\nResult after';
     await handler.sendStreamingStart('owner', 'Scheduled task result', 'Synthetic thread', undefined, 'task', intro);
-    const initial = JSON.parse(mockClient.im.message.create.mock.calls.at(-1)[0].data.content).body.elements;
+    const created = JSON.parse(mockClient.im.message.create.mock.calls.at(-1)[0].data.content);
+    expect(created.header).toEqual({ template: 'purple', title: { tag: 'plain_text', content: '⏰ Synthetic thread · Scheduled' } });
+    const initial = created.body.elements;
     expect(initial.find((e: any) => e.element_id === 'scheduled_result_task')).toMatchObject({ expanded: false });
     const body = [...intro, { tag: 'markdown', content: output }];
     await handler.updateStreamingMessage('root', [...intro, { tag: 'markdown', content: 'Result before\n<details>\n<summary>Evidence</summary>\nPartial' }], 'owner', 'Synthetic thread');
@@ -84,6 +86,7 @@ describe('FeishuLongConnHandler', () => {
     mockClient.im.message.patch.mockResolvedValueOnce({ code: 230099,
       msg: 'Failed to create card content, ext=ErrCode: 11311; ErrMsg: markdown content parse error; ErrorValue: markdown;' });
     expect(await handler.finalizeStreamingMessage('root', body, undefined, 'owner', undefined, 'Synthetic thread')).toBe(true);
+    expect(JSON.parse(mockClient.im.message.patch.mock.calls.at(-1)[0].data.content).header).toEqual(created.header);
     rendered = JSON.parse(mockClient.im.message.patch.mock.calls.at(-1)[0].data.content).body.elements;
     for (const value of ['Result before', 'Full evidence', 'Result after', 'Synthetic task preview', 'Completed']) {
       expect(JSON.stringify(rendered)).toContain(value);
@@ -151,6 +154,8 @@ describe('FeishuLongConnHandler', () => {
     mockClient.im.message.patch.mockResolvedValue({ code: 0 });
     await handler.updateScheduleCard('schedule-card', [{ tag: 'markdown', content: 'Synthetic status' }], async () => true);
     expect(mockClient.im.message.patch).toHaveBeenCalledWith(expect.objectContaining({ path: { message_id: 'schedule-card' } }));
+    expect(JSON.parse(mockClient.im.message.patch.mock.calls.at(-1)[0].data.content).header)
+      .toEqual({ template: 'purple', title: { tag: 'plain_text', content: '⏰ Scheduled Tasks' } });
     mockClient.im.message.patch.mockResolvedValue({ code: 1 });
     await expect(handler.updateScheduleCard('schedule-card', [], async () => true)).rejects.toThrow('update failed');
     mockClient.im.message.patch.mockClear();

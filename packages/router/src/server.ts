@@ -5,7 +5,7 @@ import { DeviceThreadCatalogStore } from './storage/DeviceThreadCatalogStore';
 import { ThreadSelectionCards } from './storage/ThreadSelectionCards';
 import { executionKey } from './utils/ExecutionKey';
 import { scheduledResultIntro } from './utils/ScheduledResultCard';
-import { ScheduleCards } from './feishu/ScheduleCards';
+import { ScheduleCards, scheduleCardContent, scheduleMenuHeader } from './feishu/ScheduleCards';
 import { isScheduleBackend } from './types/ScheduleCards';
 import { parseAttachmentHints } from './output/Protocol';
 import { InlineFileCards, type HintStatus, type InlineIdentity, type InlineOwner } from './output/InlineFileCards';
@@ -2931,8 +2931,7 @@ Directory: \`${escape(info.cwd)}\` · Remaining: ${info.remainingCount}</font>`;
       const prepared = this.scheduleCards.present({ openId: message.openId, deviceId, menu: message.menu, expectedThreadId: message.threadId });
       if (!prepared) return false;
       try {
-        const content = JSON.stringify({ schema: '2.0', body: { elements: prepared.elements } });
-        if (Buffer.byteLength(content) > 16 * 1024) throw new Error('Schedule card exceeds its budget.');
+        const content = scheduleCardContent(prepared.elements);
         const cardId = await this.feishuLongConnHandler.createOutputCard(message.openId, content,
           createHash('sha256').update(key).digest('hex').slice(0, 32));
         if (!await owned()) { prepared.discard(); return false; }
@@ -3061,7 +3060,7 @@ Directory: \`${escape(info.cwd)}\` · Remaining: ${info.remainingCount}</font>`;
             undefined,
             undefined,
             true,
-            { bare: true, current: deliveryCurrent, onDelivered: async cardIds => {
+            { bare: true, menuHeader: scheduleMenu ? scheduleMenuHeader : undefined, current: deliveryCurrent, onDelivered: async cardIds => {
               if (deliveryCurrent && !await deliveryCurrent()) { prepared.discard(); return; }
               if (scheduleMenu) await this.registerDeliveredThreadCards(messageId, streamData, cardIds);
               if (deliveryCurrent && !await deliveryCurrent()) { prepared.discard(); return; }

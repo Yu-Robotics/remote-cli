@@ -2232,6 +2232,8 @@ From Router 1.6.352, the title identifies the thread and the state of that reply
 
 For a long reply, read the status on its last page. Earlier pages have grey **Part 1**, **Part 2** and similar titles. Switching threads or paging through Files keeps the reply's original status.
 
+From Router 1.6.354, a clock (⏰) marks scheduled results on every page. A purple **Scheduled** title identifies the result, and the footer confirms completion. Failed results keep a red title. Stopped, skipped or interrupted results and earlier numbered pages keep grey titles. The **⏰ Scheduled Tasks** management card stays purple when you refresh it or browse task history. Its status labels describe each task.
+
 ### Code Change Previews
 
 From Router 1.6.145, each foreground tool call and its matching result share one collapsed row. The result updates the original row in place instead of adding a second disclosure. Expand it to view Input and Result previews. Independent calls remain separate; missing or placeholder IDs and orphan results are preserved without guessing a match. A new invocation after a completed result gets a separate row even if an adapter reuses its ID. This presentation works with the existing CLI protocol and does not change worker cards or approval flows.

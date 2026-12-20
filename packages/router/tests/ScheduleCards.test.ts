@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { ScheduleCards, parseScheduleMenu } from '../src/feishu/ScheduleCards';
+import { ScheduleCards, parseScheduleMenu, scheduleCardContent } from '../src/feishu/ScheduleCards';
 import { FeishuLongConnHandler } from '../src/feishu/FeishuLongConnHandler';
 import type { ScheduleMenu } from '../src/types/ScheduleCards';
 
@@ -31,6 +31,15 @@ function fixture(count = 1, rule = '* * * * * (UTC)', prepare?: (menu: ScheduleM
 afterEach(() => { vi.useRealTimers(); });
 
 describe('ScheduleCards', () => {
+  it('includes the purple management header in the existing 16 KiB limit', () => {
+    const render = (content: string) => scheduleCardContent([{ tag: 'markdown', content }]);
+    const remaining = 16 * 1024 - Buffer.byteLength(render(''));
+    const full = 'x'.repeat(remaining);
+    expect(Buffer.byteLength(render(full))).toBe(16 * 1024);
+    expect(JSON.parse(render(full)).header).toEqual({ template: 'purple', title: { tag: 'plain_text', content: '⏰ Scheduled Tasks' } });
+    expect(() => render(full + 'x')).toThrow('size budget');
+  });
+
   it('keeps its original device attribution when the schedule status is refreshed', async () => {
     const f = fixture();
     expect(JSON.stringify(f.latest())).toContain('Device: Source device');

@@ -119,7 +119,9 @@ describe('Schedule card protocol integration', () => {
     expect(replies(socket).filter(reply => reply.type === 'schedule_tool_card_ack')).toHaveLength(2);
     expect(replies(socket).at(-1).success).toBe(true);
     expect(await (server as any).resolveCardThread('management-card', 'owner')).toEqual({ deviceId: 'device-1', threadId: 'original-thread' });
-    const elements = JSON.parse(feishu.createOutputCard.mock.calls[0][1]).body.elements;
+    const card = JSON.parse(feishu.createOutputCard.mock.calls[0][1]);
+    expect(card.header).toEqual({ template: 'purple', title: { tag: 'plain_text', content: '⏰ Scheduled Tasks' } });
+    const elements = card.body.elements;
     await feishu.scheduleCards.click('owner', 'management-card', buttons(elements)[0].behaviors[0].value);
     expect(replies(socket).at(-1)).toMatchObject({ type: 'schedule_action', operation: 'refresh', threadId: 'original-thread' });
     await receive(socket, { type: 'response', messageId: 'foreground', threadId: 'original-thread', openId: 'owner', success: true, output: 'Assistant answer preserved' });
@@ -181,6 +183,8 @@ describe('Schedule card protocol integration', () => {
     expect(replies(socket).find(reply => reply.type === 'binding_confirm').data.capabilities?.scheduleCardsV1).toBe(offered === capabilities ? true : undefined);
     const elements = await present(socket);
     expect(buttons(elements).length > 0).toBe(offered === capabilities);
+    expect(feishu.finalizeStreamingMessage.mock.calls.at(-1)[11].menuHeader).toEqual(offered === capabilities
+      ? { template: 'purple', title: { tag: 'plain_text', content: '⏰ Scheduled Tasks' } } : undefined);
   });
 
   it('binds delivered controls and replies to the original device/thread with no normal command or selection', async () => {

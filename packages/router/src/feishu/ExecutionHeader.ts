@@ -27,8 +27,15 @@ function threadTitle(name?: string): string {
   return characters.length <= 40 ? title : characters.slice(0, 39).join('') + '…';
 }
 
+/** The scheduled result placeholder identifies its source without claiming a live turn. */
+export function scheduledResultHeader(threadName?: string) {
+  return { template: 'purple', title: { tag: 'plain_text', content: `⏰ ${threadTitle(threadName)} · Scheduled` } };
+}
+
 /** Only a former page has a part number. Its title never depends on the eventual page count. */
-export function executionHeader(threadName: string | undefined, status: ExecutionStatus, part?: number) {
+export function executionHeader(threadName: string | undefined, status: ExecutionStatus, part?: number, scheduled = false) {
+  if (scheduled && part === undefined && (status === 'completed' || status === 'running')) return scheduledResultHeader(threadName);
   const [label, template] = part === undefined ? states[status] : [`Part ${part}`, 'grey'];
-  return { template, title: { tag: 'plain_text', content: `${threadTitle(threadName)} · ${label}` } };
+  const prefix = scheduled ? '⏰ ' : '';
+  return { template, title: { tag: 'plain_text', content: `${prefix}${threadTitle(threadName)} · ${label}` } };
 }

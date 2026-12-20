@@ -2,6 +2,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { Client } from '@larksuiteoapi/node-sdk';
 import { EXECUTION_HEADER_BYTES, executionHeader } from '../src/feishu/ExecutionHeader';
 import { FeishuLongConnHandler } from '../src/feishu/FeishuLongConnHandler';
+import { scheduledResultIntro } from '../src/utils/ScheduledResultCard';
+import { scheduleMenuHeader } from '../src/feishu/ScheduleCards';
 
 vi.mock('@larksuiteoapi/node-sdk');
 
@@ -26,6 +28,9 @@ describe('Execution headers', () => {
       const header = executionHeader(name, 'waiting');
       expect(header.title.content).toBe(Array.from(name).slice(0, 39).join('') + '… · Awaiting confirmation');
       expect(Buffer.byteLength(JSON.stringify({ header }))).toBeLessThan(EXECUTION_HEADER_BYTES);
+      const scheduled = executionHeader(name, 'waiting', undefined, true);
+      expect(scheduled.title.content).toBe('⏰ ' + header.title.content);
+      expect(Buffer.byteLength(JSON.stringify({ header: scheduled }))).toBeLessThan(EXECUTION_HEADER_BYTES);
     }
   });
 });
@@ -170,7 +175,64 @@ describe('Feishu execution card lifecycle', () => {
     expect(pages.get('p1').header).toEqual(executionHeader('thread-3', state));
   });
 
-  it('leaves settings controllers and scheduled placeholders in charge of their own presentation', async () => {
+  it.each([
+    [true, {}, 'purple', 'Scheduled', 'Completed'], [false, {}, 'red', 'Failed', 'Failed'],
+    [false, { requestCancelled: true }, 'grey', 'Stopped', 'Request stopped'],
+    [false, { skippedBeforeAdmission: true }, 'grey', 'Skipped', 'Skipped without execution'],
+    [false, { interrupted: true }, 'grey', 'Interrupted', 'Connection interrupted'],
+  ] as const)('labels a scheduled result with success=%s and options=%j', async (success, options, template, label, footer) => {
+    const body = [...scheduledResultIntro('codex', 'Fixture'), ...rows(200)];
+    expect(await handler.finalizeStreamingMessage('p1', body, undefined, 'owner', 'project', 'thread-3',
+      undefined, undefined, undefined, undefined, success, options)).toBe(true);
+    expect(titles()).toEqual(['⏰ Thread 3 · Part 1', '⏰ Thread 3 · ' + label]);
+    expect(pages.get('p1').header.template).toBe('grey');
+    expect(pages.get('p2').header.template).toBe(template);
+    expect(JSON.stringify(pages.get('p2').body)).toContain(footer);
+  });
+
+  it('preserves the scheduled result after a thread switch without rewriting earlier pages', async () => {
+    Object.assign(handler['store'], {
+      getUserBinding: () => ({ activeDeviceId: 'device', devices: [{ deviceId: 'device' }] }),
+      getDeviceThreadSelection: () => ({ status: 'valid', threadId: 'a' }),
+    });
+    const body = [...scheduledResultIntro('codex', 'Fixture'), ...rows(200)];
+    const threads = [{ id: 'a', name: 'thread-3', status: 'idle' as const }, { id: 'b', name: 'default', status: 'idle' as const }];
+    expect(await handler.finalizeStreamingMessage('p1', body, undefined, 'owner', 'project', 'thread-3', threads, 'a')).toBe(true);
+    writes.length = 0;
+    expect(await handler.refreshThreadSwitchButtons('p2', 'device', 'b')).toBe(true);
+    expect(writes).toEqual(['p2']);
+    expect(titles()).toEqual(['⏰ Thread 3 · Part 1', '⏰ Thread 3 · Scheduled']);
+    expect(pages.get('p2').header.template).toBe('purple');
+  });
+
+  it('keeps the standalone management title on first delivery and refresh without a completion footer', async () => {
+    expect(await finish(1, true, { bare: true, menuHeader: scheduleMenuHeader })).toBe(true);
+    const expected = { template: 'purple', title: { tag: 'plain_text', content: '⏰ Scheduled Tasks' } };
+    expect(pages.get('p1')).toEqual({ schema: '2.0', header: expected, body: { elements: rows(1) } });
+    await handler.updateScheduleCard('p1', rows(2), current);
+    expect(pages.get('p1')).toEqual({ schema: '2.0', header: expected, body: { elements: rows(2) } });
+    expect(await finish(1, false, { bare: true, menuHeader: scheduleMenuHeader })).toBe(true);
+    expect(pages.get('p1').header).toEqual(executionHeader('thread-3', 'notSent'));
+  });
+
+  it('keeps a scheduled title through a split, confirmation, and tail retirement', async () => {
+    const intro = scheduledResultIntro('codex', 'Fixture');
+    await handler.updateStreamingMessage('p1', [...intro, ...rows(200)], 'owner', 'thread-3');
+    expect(titles()).toEqual(['⏰ Thread 3 · Part 1', '⏰ Thread 3 · Scheduled']);
+    writes.length = 0;
+    await handler.updateExecutionStatus('p1', 'waiting', current);
+    expect(pages.get('p2').header).toMatchObject({ template: 'orange', title: { content: '⏰ Thread 3 · Awaiting confirmation' } });
+    expect(writes).toEqual(['p2']);
+    await handler.updateStreamingMessage('p1', intro, 'owner', 'thread-3');
+    expect(pages.get('p2').header).toMatchObject({ template: 'grey', title: { content: '⏰ Thread 3 · Part 2' } });
+    await handler.updateExecutionStatus('p1', 'disconnected', current);
+    expect(pages.get('p1').header).toMatchObject({ template: 'grey', title: { content: '⏰ Thread 3 · Disconnected' } });
+  });
+
+  it('does not infer a schedule from ordinary text, menu copy or a generic placeholder', async () => {
+    await handler.finalizeStreamingMessage('p1', [{ tag: 'markdown', content: '**Scheduled task result**' }],
+      undefined, 'owner', undefined, 'thread-3');
+    expect(pages.get('p1').header).toEqual(executionHeader('thread-3', 'completed'));
     expect(await finish(1, true, { bare: true })).toBe(true);
     expect(pages.get('p1')).toEqual({ schema: '2.0', body: { elements: rows(1) } });
     expect(await handler.sendStreamingStart('owner', 'Scheduled result', 'thread-3', 'project', 'task', rows(1))).toBe('p2');

@@ -4,8 +4,8 @@ import { cardNodes } from '../binding/AdaptiveDeviceLayout';
 import { UnifiedThreadManager, managerOpener } from '../binding/UnifiedThreadManager';
 import { cardSourceLabel, deviceSourceElement, escapeCardSource, type CardDeviceLabel } from '../utils/CardSource';
 import { CardReflow, CardReflowState, isCardContentRejection, nextPage, previousPage } from '../utils/CardReflow';
-import { prepareScheduledResult } from '../utils/ScheduledResultCard';
-import type { ScheduleCards } from './ScheduleCards';
+import { isScheduledResult, prepareScheduledResult } from '../utils/ScheduledResultCard';
+import { scheduleCardContent, type ScheduleCards } from './ScheduleCards';
 import type { InlineFileCards } from '../output/InlineFileCards';
 import { ASSISTANT_FOOTER_ID, THREAD_CONTROLS_ID } from '../output/InlineFileCards';
 import { OutputApiRejection } from '../output/OutputTransfers';
@@ -15,7 +15,7 @@ import { v4 as uuidv4 } from 'uuid';
 import { BindingManager, type DeviceEnrollmentBoundary } from '../binding/BindingManager';
 import { ConnectionHub } from '../websocket/ConnectionHub';
 import { MAX_THREADS, MessageType, ThreadSummary, Attachment, QueueConfirmationInfo, canSteerQueue, QUEUE_STEER_ID_PREFIX, QUEUE_ACTION_ID_PREFIX } from '../types';
-import { EXECUTION_HEADER_BYTES, executionHeader, type ExecutionHeader, type ExecutionStatus } from './ExecutionHeader';
+import { EXECUTION_HEADER_BYTES, executionHeader, scheduledResultHeader, type ExecutionHeader, type ExecutionStatus } from './ExecutionHeader';
 import { queueLabel, queueReceiptCard, type QueueAction, type QueueResult } from './QueueReceipt';
 import type { DeviceBinding, ExecutionMetadata, ActivityProgressInfo } from '../types';
 import { ACTIVITY_ELEMENT_ID, ACTIVITY_TEXT_LIMIT, createActivityElement, parseActivityProgress } from '../utils/ActivityProgress';
@@ -74,6 +74,7 @@ interface MenuContext {
 interface ActivityShellState {
   activity?: ActivityProgressInfo;
   threadName?: string;
+  scheduled?: boolean;
   waiting?: boolean;
   /** Only the delivered active tail needs a snapshot for migration/surplus cleanup. */
   tail?: { index: number; elements: any[]; activity?: ActivityProgressInfo };
@@ -93,6 +94,7 @@ class PageRejection {
 interface CardDeliveryOptions {
   /** A standalone menu on success or an unsent-command notice on failure. */
   bare?: boolean;
+  menuHeader?: ExecutionHeader;
   current?: () => Promise<boolean>;
   onDelivered?: (cardIds: string[], queueCardId?: string) => void | Promise<void>;
   skippedBeforeAdmission?: boolean;
@@ -1501,8 +1503,8 @@ Examples:
       const elements = this.createResponseHeaderElements(threadName || 'Resolving thread...', cwd, sourceDeviceId ? { openId, deviceId: sourceDeviceId } : undefined);
       elements.push(...prepareScheduledResult(initialElements ?? [{ tag: 'markdown', content: initialText }]));
 
-      // Menus and scheduled result placeholders have no live execution to report.
-      const header = initialElements || !initialStatus ? undefined : executionHeader(threadName, initialStatus);
+      const header = initialElements ? (isScheduledResult(initialElements) ? scheduledResultHeader(threadName) : undefined)
+        : initialStatus ? executionHeader(threadName, initialStatus) : undefined;
       const content = JSON.stringify({ schema: '2.0', header, body: { elements } });
       attempted = true;
       const result = await this.cardDiagnostics.deliver({ operation: 'create', taskId: diagnosticTaskId }, content, () => this.client.im.message.create({
@@ -2053,8 +2055,7 @@ Examples:
 
   async updateScheduleCard(cardId: string, elements: any[], current: () => Promise<boolean>): Promise<void> {
     await this.withMessageLock(cardId, async () => {
-      const content = JSON.stringify({ schema: '2.0', body: { elements } });
-      if (Buffer.byteLength(content) > 16 * 1024) throw new Error('Schedule card exceeds its size budget.');
+      const content = scheduleCardContent(elements);
       if (!await current()) return;
       const result = await this.client.im.message.patch({ path: { message_id: cardId }, data: { content } });
       if (result.code) throw new Error('Schedule card update failed.');
@@ -2115,6 +2116,7 @@ Examples:
       if (shell.finishedAt !== undefined) return false;
       shell.updatedAt = Date.now();
       shell.threadName = threadName || shell.threadName;
+      if (isScheduledResult(elements)) shell.scheduled = true;
       shell.activity = parseActivityProgress(activity) ?? shell.activity;
       this.activityShells.set(messageId, shell);
       const headerElements = this.createResponseHeaderElements(shell.threadName || 'Resolving thread...', cwd, this.cardSource(messageId));
@@ -2153,7 +2155,7 @@ Examples:
           ? [...tail.elements, createActivityElement(tail.activity)] : tail.elements;
         const fallback = this.plainTextCards.get(rootId);
         const plain = fallback?.has(index);
-        const content = JSON.stringify({ schema: '2.0', header: executionHeader(shell.threadName, status),
+        const content = JSON.stringify({ schema: '2.0', header: executionHeader(shell.threadName, status, undefined, shell.scheduled),
           body: { elements: plain ? plainTextCard(elements) : elements } });
         const hashes = this.cardContentHashes.get(rootId);
         if (hashes) hashes[index] = '';
@@ -2174,7 +2176,7 @@ Examples:
   /** Return the exact pages used for delivery. Binding a control must never run the paginator again. */
   private async deliverStreamingMessage(messageId: string, elements: any[], openId: string | undefined,
     header: any[], final?: {
-      status?: ExecutionStatus; trailingElements: any[]; keepCompletionWithBody: boolean; reserveFiles: boolean; current?: () => Promise<boolean>;
+      title?: ExecutionHeader; trailingElements: any[]; keepCompletionWithBody: boolean; reserveFiles: boolean; current?: () => Promise<boolean>;
     }, streamCurrent?: () => Promise<boolean>): Promise<any[][] | false> {
     try {
       const chain = this.messageChains.get(messageId) ?? [messageId];
@@ -2182,13 +2184,13 @@ Examples:
       const shell = this.activityShells.get(messageId);
       // Keep the same pagination while approval is pending. Hide the live activity only at delivery.
       const activity = !final && shell?.activity ? createActivityElement(shell.activity) : undefined;
-      const status = final ? final.status : shell?.waiting ? 'waiting' : 'running';
+      const title = final ? final.title : executionHeader(shell?.threadName, shell?.waiting ? 'waiting' : 'running', undefined, shell?.scheduled);
       const normal = this.splitElementsIntoChunks(elements, header, final?.trailingElements,
-        activity, final?.keepCompletionWithBody, final?.reserveFiles, !!status);
+        activity, final?.keepCompletionWithBody, final?.reserveFiles, !!title);
       const tail = final?.trailingElements ?? (activity ? [activity] : []);
       let state = this.cardReflows.get(chain);
       const layout = (choices: CardReflowState) => new CardReflow(choices, (page, last) =>
-        !this.checkIfElementsNeedSplitting(page, last && !!final?.reserveFiles, !!status));
+        !this.checkIfElementsNeedSplitting(page, last && !!final?.reserveFiles, !!title));
       let reflow = state ? layout(state) : undefined;
       let chunks = reflow ? reflow.render(normal, header, tail) : normal;
       for (let attempt = 0; ; attempt++) {
@@ -2199,13 +2201,13 @@ Examples:
           if (!answer.length) return false;
           const note = { tag: 'markdown', text_size: 'notation', content: 'Some earlier details could not be displayed.' };
           const pages = this.splitElementsIntoChunks([...header, note, ...answer, ...tail],
-            header, tail, undefined, final.keepCompletionWithBody, final.reserveFiles);
+            header, tail, undefined, final.keepCompletionWithBody, final.reserveFiles, !!title);
           // Keep previously confirmed IDs in the reply route, without re-sending their content.
           chunks = [...Array.from({ length: isolated.start }, () => []), ...pages];
         }
         try {
           const delivered = await this.writeAssistantPages(messageId, chain, chunks, openId, !!final,
-            status, isolated?.start ?? 0, final?.current ?? streamCurrent);
+            title, isolated?.start ?? 0, final?.current ?? streamCurrent);
           return delivered ? chunks : false;
         } catch (error) {
           // No replay on ambiguous outcomes, one-shot menus, or failure of the isolated answer.
@@ -2242,12 +2244,12 @@ Examples:
 
   /** Advance hashes and card indices only after a confirmed write. Recheck moved tool owners on every reflow. */
   private async writeAssistantPages(messageId: string, chain: string[], chunks: any[][], openId: string | undefined,
-    final: boolean, status: ExecutionStatus | undefined, start: number, current?: () => Promise<boolean>): Promise<boolean> {
+    final: boolean, title: ExecutionHeader | undefined, start: number, current?: () => Promise<boolean>): Promise<boolean> {
     const diagnosticOperation = final ? 'finalize' : 'update';
     const shell = this.activityShells.get(messageId);
     const tailIndex = chunks.length - 1;
-    const pageHeader = (index: number) => status
-      ? executionHeader(shell?.threadName, status, index === tailIndex ? undefined : index + 1) : undefined;
+    const archivedHeader = (index: number) => executionHeader(shell?.threadName, 'running', index + 1, shell?.scheduled);
+    const pageHeader = (index: number) => title && index !== tailIndex ? archivedHeader(index) : title;
     let hashes = this.cardContentHashes.get(messageId);
     if (!hashes) {
       hashes = [];
@@ -2265,7 +2267,7 @@ Examples:
     const clearDeliveredPage = async (index: number, elements: any[]) => {
       const cardId = chain[index];
       const fallback = fallbackCards.has(index);
-      const header = executionHeader(shell?.threadName, 'running', index + 1);
+      const header = archivedHeader(index);
       const content = JSON.stringify({ schema: '2.0', header, body: { elements: fallback ? plainTextCard(elements) : elements } });
       await this.sendCardRequest(content, async body => {
         const result = await this.patchAssistantCard(cardId, messageId, body, current);
@@ -2375,6 +2377,7 @@ Examples:
       const shell = this.activityShells.get(messageId) ?? {};
       shell.finishedAt = Date.now();
       shell.threadName = threadName || queueConfirmation?.threadName || shell.threadName;
+      if (isScheduledResult(elements)) shell.scheduled = true;
       this.activityShells.set(messageId, shell);
       const bare = options?.bare === true;
       const status: ExecutionStatus | undefined = bare ? (success ? undefined : 'notSent')
@@ -2455,8 +2458,9 @@ Examples:
 
       // Reuse streaming update logic: only create cards, never delete.
       // Repack changed previews and clear obsolete tool copies without retracting messages.
+      const title = status ? executionHeader(shell.threadName, status, undefined, shell.scheduled) : options?.menuHeader;
       const chunks = await this.deliverStreamingMessage(messageId, finalElements, openId, headerElements, {
-        status, trailingElements: [...footerElements, ...queueElements, ...threadSwitchElements],
+        title, trailingElements: [...footerElements, ...queueElements, ...threadSwitchElements],
         keepCompletionWithBody: !bare && !queueConfirmation, reserveFiles, current: options?.current,
       });
       if (!chunks || (options?.current && !await options.current())) {
@@ -2494,7 +2498,7 @@ Examples:
       if (!bare && threads?.length && lastCardId) {
         const baseElements = chunks[lastChunkIndex].filter((element) => !threadSwitchElements.includes(element));
         this.threadSwitchCardState.set(lastCardId, {
-          header: status && executionHeader(shell.threadName, status),
+          header: title,
           baseElements: this.plainTextCards.get(messageId)?.has(lastChunkIndex) ? plainTextCard(baseElements) : baseElements,
           threads,
           activeThreadId, sourceDeviceId: source?.deviceId,

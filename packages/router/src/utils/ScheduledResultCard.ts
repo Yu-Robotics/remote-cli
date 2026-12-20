@@ -88,9 +88,14 @@ export function scheduledResultOutput(text: string): FeishuCardElement[] {
   return result;
 }
 
+/** Only the Router-generated heading marks a scheduled result, regardless of its text. */
+export function isScheduledResult(elements: FeishuCardElement[]): boolean {
+  return elements.some(element => element.element_id === HEADING);
+}
+
 /** Reorder presentation only; tool IDs and ordinary responses remain untouched. */
 export function prepareScheduledResult(elements: FeishuCardElement[]): FeishuCardElement[] {
-  if (!elements.some(element => element.element_id === HEADING)) return elements;
+  if (!isScheduledResult(elements)) return elements;
   const task = elements.filter(element => element.element_id === TASK);
   return [...elements.filter(element => element.element_id !== TASK).flatMap(element =>
     element.tag === 'markdown' && !element.element_id ? scheduledResultOutput(element.content) : [element]), ...task];

@@ -1,11 +1,18 @@
 import { countCardTables } from '../src/utils/CardTables';
 import { describe, expect, it } from 'vitest';
-import { prepareScheduledResult, scheduledResultIntro, scheduledResultOutput } from '../src/utils/ScheduledResultCard';
+import { isScheduledResult, prepareScheduledResult, scheduledResultIntro, scheduledResultOutput } from '../src/utils/ScheduledResultCard';
 import { plainTextCard } from '../src/utils/CardTables';
 
 const text = (elements: any[]): string => elements.map(e => e.content ?? text(e.elements ?? [])).join('');
 
 describe('scheduled result presentation', () => {
+  it('identifies the Router heading independently of prompt text and result content', () => {
+    const intro = scheduledResultIntro('codex', 'Preview');
+    expect(isScheduledResult([{ tag: 'markdown', content: '**Scheduled task result**' }])).toBe(false);
+    expect(isScheduledResult(intro.slice(1))).toBe(false);
+    expect(isScheduledResult(prepareScheduledResult([...intro, { tag: 'markdown', content: 'Result' }]))).toBe(true);
+  });
+
   it('retains the original device in a result heading without giving it selection controls', () => {
     const intro = scheduledResultIntro('codex', 'Synthetic task', {
       openId: 'owner-a', deviceId: 'device-a', deviceLabel: () => 'Desk <A>',
