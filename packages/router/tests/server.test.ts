@@ -130,6 +130,7 @@ describe('RouterServer', () => {
       markQueueCardStarted: vi.fn().mockResolvedValue(undefined),
       deliverQueueReceipt: vi.fn().mockResolvedValue(true),
       updateStreamingMessage: vi.fn().mockResolvedValue(true),
+      updateExecutionStatus: vi.fn().mockResolvedValue(undefined),
       uploadImage: vi.fn().mockResolvedValue('img_generated_123'),
       finalizeStreamingMessage: vi.fn().mockResolvedValue(undefined),
       sendCommandFromCardAction: vi.fn().mockResolvedValue(undefined),
@@ -686,6 +687,7 @@ describe('RouterServer', () => {
       expect(events().some(e => e.event === 'result_ack_send')).toBe(false);
       await send({ ...resume, taskResume: { ...resume.taskResume, state: 'completed' } });
       expect(events()).toContainEqual(expect.objectContaining({ event: 'resume_card_created', reason: 'previous_card_finalizing' }));
+      expect(mockFeishuHandler.updateExecutionStatus).toHaveBeenCalledWith('old-card', 'interrupted', expect.any(Function));
       expect(events()).toContainEqual(expect.objectContaining({ event: 'task_resume_received', state: 'completed' }));
       expect(mockFeishuHandler.sendStreamingStart.mock.calls.at(-1)[4]).toBe(resume.messageId);
       expect(events()).toContainEqual(expect.objectContaining({ event: 'resume_ack_send', success: true, acceptedLocally: true }));
@@ -734,6 +736,28 @@ describe('RouterServer', () => {
       expect(mockFeishuHandler.sendStreamingStart).toHaveBeenCalledOnce();
       expect(mockFeishuHandler.finalizeStreamingMessage).toHaveBeenCalledOnce();
       expect(replies().filter(message => message.type === 'task_resume_ack')).toHaveLength(2);
+    });
+
+    it.each([true, 'true', undefined])('classifies cancellation on a recovered failure only for literal true (%j)', async marker => {
+      const { send, replies } = await connect();
+      await send({ ...resume, taskResume: { ...resume.taskResume, state: 'failed', error: 'Request cancelled', requestCancelled: marker } });
+      expect(mockFeishuHandler.sendStreamingStart.mock.calls[0][7]).toBe(marker === true ? 'stopped' : 'failed');
+      const args = mockFeishuHandler.finalizeStreamingMessage.mock.calls[0];
+      expect(args[10]).toBe(false);
+      expect(args[11].requestCancelled).toBe(marker === true ? true : undefined);
+      expect(args[1].at(-1).content.includes('❌')).toBe(marker !== true);
+      expect(replies().at(-1)).toMatchObject({ type: 'task_resume_ack', success: true });
+    });
+
+    it.each([true, false])('guards an expired execution by its original device binding (revoked=%s)', async revoked => {
+      const { send } = await connect();
+      await send(resume);
+      if (revoked) mockBindingManager.getDeviceBinding.mockResolvedValue({ openId: 'other' });
+      const stream = [...(server as any).streamingMessages.values()][0];
+      stream.createdAt = Date.now() - 40 * 60 * 1000;
+      await (server as any).cleanupStaleStreamingSessions();
+      expect(mockFeishuHandler.updateExecutionStatus).toHaveBeenCalledWith('execution-card', 'interrupted', expect.any(Function));
+      expect(await mockFeishuHandler.updateExecutionStatus.mock.calls[0][2]()).toBe(!revoked);
     });
 
     it.each(['completed', 'failed'])('reports a task that %s offline', async state => {
@@ -1110,7 +1134,8 @@ describe('RouterServer', () => {
       expect(intro).toContain('Review the implementation');
       expect(intro).toContain('/workspace/project');
       expect(intro).toContain('Remaining: 2');
-      expect(intro).toContain("<text_tag color='blue'>Running</text_tag>");
+      expect(intro).toContain('Queued task');
+      expect(intro).not.toContain('Running');
       expect(mockFeishuHandler.markQueueCardStarted).toHaveBeenCalledWith('receipt-card', expect.any(Function));
       const resolveThread = mockFeishuHandler.setOnResolveThread.mock.calls[0][0];
       expect(await resolveThread('execution-card', 'user-1')).toMatchObject({ threadId: 'thread-1', deviceId: 'device-1' });
@@ -1212,7 +1237,8 @@ describe('RouterServer', () => {
       await Promise.all([starting, text, finished]);
       const elements = mockFeishuHandler.finalizeStreamingMessage.mock.calls[0][1];
       expect(JSON.stringify(elements)).toContain('First output');
-      expect(JSON.stringify(elements)).toContain('Running');
+      expect(JSON.stringify(elements)).toContain('Queued task');
+      expect(JSON.stringify(elements)).not.toContain('Running');
     });
 
     it('finishes an image upload before rendering the queued task result', async () => {

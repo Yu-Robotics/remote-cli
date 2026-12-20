@@ -253,6 +253,8 @@ export interface TaskResumeInfo {
   preview: string;
   state: 'running' | 'completed' | 'failed';
   error?: string;
+  /** Present only when the original active request was explicitly cancelled by the CLI. */
+  requestCancelled?: true;
 }
 
 /** Provenance is not a guarantee about a proxy's underlying model identity. */
@@ -279,6 +281,8 @@ export interface OutgoingMessage {
   success?: boolean;
   /** Optional on a failed, correlated AGY host timer result that never ran. */
   skippedBeforeAdmission?: true;
+  /** Optional on a failed response when the CLI explicitly cancelled the original active request. */
+  requestCancelled?: true;
   /** Negotiated, dedicated settings card; legacy peers receive output only. */
   settingsMenu?: import('./Settings').SettingsMenu;
   /** Optional scheduleCardsV1 view; legacy peers receive text only. */

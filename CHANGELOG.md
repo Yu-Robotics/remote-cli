@@ -13,6 +13,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 - Corrected deployment, protocol, security, backend-switching, and release instructions; marked superseded plans and test reports as historical.
 
+## [1.6.352] - 2026-12-20
+
+### Changed
+- Give Feishu execution cards a thread name and a colored status. Mark earlier pages with stable grey part numbers as the reply grows. Preserve the final status during thread switches, Files updates and worker control refreshes.
+- Reflect pending approvals on the matching execution only. Retire the last live page when the Router observes a disconnect or an expired stream. Remove the permanent Running label from queued task introductions.
+- Include an optional cancel marker on the original failed request and its recovery record. Older clients still report failures without a cancellation classification. Keep the existing wire version and command behavior.
+
 ## [1.6.351] - 2026-12-20
 
 ### Changed

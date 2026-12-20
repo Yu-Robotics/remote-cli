@@ -389,6 +389,15 @@ export class RouterServer {
       this.pendingOutputDevices.delete(deviceId); this.readyOutputSessions.delete(deviceId);
     };
     this.approvalCards = new ApprovalCards({
+      pendingChanged: (request, deviceId, waiting) => {
+        const id = request.taskMessageId;
+        const stream = this.streamingMessages.get(executionKey(deviceId, id));
+        if (!stream?.feishuMessageId || stream.finalizing || stream.openId !== request.openId
+          || stream.threadId !== request.threadId) return;
+        // Approval delivery and its acknowledgement must never wait for an optional visual update.
+        void this.feishuLongConnHandler.updateExecutionStatus(stream.feishuMessageId, waiting ? 'waiting' : 'running',
+          async () => !stream.finalizing && await this.canDispatchStreamOutput(id, stream));
+      },
       deviceLabel: this.deviceLabel,
       ownsDevice: async (openId, deviceId) => (await this.bindingManager.getDeviceBinding(deviceId))?.openId === openId,
       sendToDevice: (deviceId, message) => this.connectionHub.sendToDevice(deviceId, message),
@@ -1386,7 +1395,7 @@ export class RouterServer {
                     || scheduledSession.queueStarted.backend !== queueStarted.backend) break;
                   const delivered = await this.finalizeStreamingMessage(deviceId!, messageId, message.success, message.output,
                     message.error, undefined, cwd, undefined, undefined, undefined, undefined, owned,
-                    message.skippedBeforeAdmission === true);
+                    message.skippedBeforeAdmission === true ? 'skipped' : undefined);
                   if (!delivered || !await owned()) break;
                   this.rememberCompletedTask(messageId, deviceId, route);
                 }
@@ -1511,6 +1520,8 @@ export class RouterServer {
                     settingsMenu,
                     scheduleMenu,
                     menuOwned,
+                    responseSuccess === false && (message.requestCancelled ?? message.data?.requestCancelled) === true
+                      ? 'stopped' : undefined,
                   );
                   if (!delivered || (menuOwned && !await menuOwned())) break;
                 } else {
@@ -1893,7 +1904,7 @@ export class RouterServer {
         const reconciled = await this.selections.observeCatalog(pending.openId, pending.deviceId, pending.fence, threads, current);
         if (reconciled === 'stale' || reconciled === 'failed' || !current()) return;
         const cardId = await this.feishuLongConnHandler.sendStreamingStart(pending.openId,
-          '🗂️ Thread controls refreshed. Choose a thread for future top-level messages.', undefined, undefined, undefined, undefined, pending.deviceId);
+          '🗂️ Thread controls refreshed. Choose a thread for future top-level messages.', undefined, undefined, undefined, undefined, pending.deviceId, null);
         if (!cardId || !current()) return;
         const finalized = await this.feishuLongConnHandler.finalizeStreamingMessage(cardId, [], undefined,
           pending.openId, undefined, 'Thread selection', threads, defaultThread.id, undefined, undefined, true,
@@ -2690,12 +2701,19 @@ export class RouterServer {
         () => isCurrent() && this.streamingMessages.get(executionKey(deviceId, messageId)) === previous);
     } else {
       const escape = (value: string) => value.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
-      const intro = `🔄 **${info.state === 'running' ? 'Connection restored — task continues' : 'Task status recovered'}**\n\n`
+      const intro = `🔄 **${info.state === 'running' ? 'Connection restored' : 'Task status recovered'}**\n\n`
         + `Output before this card, including output during disconnection, was not retained.\n\n`
         + `**Thread:** <raw>${escape(info.threadName)}</raw> · **Backend:** <raw>${escape(info.backend)}</raw>\n`
         + `**Working directory:** <raw>${escape(info.cwd)}</raw>\n**Task:** <raw>${escape(info.preview)}</raw>`;
-      const cardId = await this.feishuLongConnHandler.sendStreamingStart(openId, intro, info.threadName, info.cwd, messageId, undefined, deviceId);
-      if (!cardId || !isCurrent()) return false;
+      const cardId = await this.feishuLongConnHandler.sendStreamingStart(openId, intro, info.threadName, info.cwd, messageId,
+        undefined, deviceId, info.state === 'failed' && info.requestCancelled === true ? 'stopped' : info.state);
+      if (!cardId) return false;
+      if (!isCurrent()) {
+        if (info.state === 'running') await this.retireExecutionCard({
+          feishuMessageId: cardId, messageId, openId, deviceId, selectionFence,
+        }, 'disconnected');
+        return false;
+      }
       this.feishuLongConnHandler.bindDiagnosticTask?.(cardId, messageId);
       deliveryEvent('resume_card_created', { task: taskCorrelation(messageId), card: taskCorrelation(cardId),
         reason: previous?.finalizing ? 'previous_card_finalizing' : previous ? 'previous_card_missing' : 'no_previous_stream' });
@@ -2708,6 +2726,9 @@ export class RouterServer {
         toolCalls: new Map(),
         recoveryId: info.recoveryId, recoveryPlainText: true, recoveryCwd: info.cwd, selectionFence,
       });
+      if (previous?.feishuMessageId && previous.feishuMessageId !== cardId) {
+        void this.retireExecutionCard(previous, 'interrupted');
+      }
       await this.registerCardThread(cardId, { threadId, deviceId, openId, epoch: selectionFence.epoch, expiresAt: Date.now() + this.CARD_THREAD_MAP_TTL_MS }, isCurrent);
     }
     const recoveredStream = this.streamingMessages.get(executionKey(deviceId, messageId));
@@ -2717,7 +2738,8 @@ export class RouterServer {
     if (hints) await this.inlineFileCards.hints(deviceId, { ...hints, messageId, threadId }, this.attachmentHintStatus.get(deviceId)!).catch(() => {});
     if (info.state !== 'running') {
       const delivered = await this.finalizeStreamingMessage(deviceId, messageId, info.state === 'completed', undefined, info.error, undefined, info.cwd,
-        undefined, parseExecutionMetadata(info.executionMetadata));
+        undefined, parseExecutionMetadata(info.executionMetadata), undefined, undefined, undefined,
+        info.state === 'failed' && info.requestCancelled === true ? 'stopped' : undefined);
       if (!delivered || !isCurrent()) return false;
       this.rememberCompletedTask(messageId, deviceId);
     }
@@ -2772,7 +2794,7 @@ export class RouterServer {
       const preview = escape(info.preview).trim() || 'Message preview unavailable';
       const intro = info.source === 'schedule'
         ? `**Scheduled task result**`
-        : `<text_tag color='blue'>Running</text_tag>
+        : `**Queued task**
 
 **${preview}**
 
@@ -2791,7 +2813,12 @@ Directory: \`${escape(info.cwd)}\` · Remaining: ${info.remainingCount}</font>`;
         deliveryEvent('queued_card_create_failed', { task: taskCorrelation(messageId), ...safeCardError(error) });
       }
       if (info.source === 'schedule' && !await owned()) return;
-      if (!isCurrent() || (previous?.queueCardId && !current()) || (imageRoute && this.imageReplies.get(executionKey(deviceId, messageId)) !== imageRoute)) return;
+      if (!isCurrent() || (previous?.queueCardId && !current()) || (imageRoute && this.imageReplies.get(executionKey(deviceId, messageId)) !== imageRoute)) {
+        if (cardId && info.source !== 'schedule') await this.retireExecutionCard({
+          feishuMessageId: cardId, messageId, openId, deviceId, selectionFence,
+        }, 'disconnected');
+        return;
+      }
       const fallbackCardId = previous?.feishuMessageId || previous?.queueCardId || null;
       if (previous && this.streamingMessages.get(executionKey(deviceId, messageId)) === previous) {
         this.clearDelegationProgressTimers(previous);
@@ -2950,7 +2977,7 @@ Directory: \`${escape(info.cwd)}\` · Remaining: ${info.remainingCount}</font>`;
     return async () => current() && (await this.bindingManager.getDeviceBinding(deviceId))?.openId === openId && current();
   }
 
-  private async finalizeStreamingMessage(deviceId: string, messageId: string, success: boolean, output?: string, error?: string, sessionAbbr?: string, cwd?: string, queueConfirmation?: QueueConfirmationInfo, executionMetadata?: ExecutionMetadata, settingsMenu?: unknown, scheduleMenu?: unknown, deliveryCurrent?: () => Promise<boolean>, skippedBeforeAdmission = false): Promise<boolean> {
+  private async finalizeStreamingMessage(deviceId: string, messageId: string, success: boolean, output?: string, error?: string, sessionAbbr?: string, cwd?: string, queueConfirmation?: QueueConfirmationInfo, executionMetadata?: ExecutionMetadata, settingsMenu?: unknown, scheduleMenu?: unknown, deliveryCurrent?: () => Promise<boolean>, reason?: 'skipped' | 'stopped' | 'interrupted'): Promise<boolean> {
     const streamData = this.streamingMessages.get(executionKey(deviceId, messageId));
     if (!streamData) return false;
     const task = taskCorrelation(messageId);
@@ -2990,6 +3017,7 @@ Directory: \`${escape(info.cwd)}\` · Remaining: ${info.remainingCount}</font>`;
       if (deliveryCurrent && !await deliveryCurrent()) return false;
       stage = 'card';
       const { feishuMessageId, openId } = streamData;
+      const failure = reason ? error || 'Request ended.' : `❌ **Error:** ${error || 'Command failed'}`;
 
       if (feishuMessageId) {
         const current = deliveryCurrent ?? (() => this.canDispatchStreamOutput(messageId, streamData));
@@ -3067,8 +3095,7 @@ Directory: \`${escape(info.cwd)}\` · Remaining: ${info.remainingCount}</font>`;
           // Add error message to elements
           const finalElements = [...streamData.elements];
           if (!queueConfirmation) {
-            const errorMsg = error || 'Command failed';
-            finalElements.push(createMarkdownElement(`\n\n❌ **Error:** ${errorMsg}`));
+            finalElements.push(createMarkdownElement(`\n\n${failure}`));
           }
           const finalized = await this.feishuLongConnHandler.finalizeStreamingMessage(
             feishuMessageId,
@@ -3082,7 +3109,9 @@ Directory: \`${escape(info.cwd)}\` · Remaining: ${info.remainingCount}</font>`;
             queueConfirmation,
             executionMetadata,
             false,
-            { current, ...(skippedBeforeAdmission && { skippedBeforeAdmission: true }),
+            { current, ...(reason === 'skipped' && { skippedBeforeAdmission: true }),
+              ...(reason === 'stopped' && { requestCancelled: true }),
+              ...(reason === 'interrupted' && { interrupted: true }),
               onDelivered: (ids, queueCard) =>
               this.registerDeliveredThreadCards(messageId, streamData, ids, queueCard, queueConfirmation) }
           );
@@ -3103,7 +3132,7 @@ Directory: \`${escape(info.cwd)}\` · Remaining: ${info.remainingCount}</font>`;
         if (!await this.canDispatchStreamOutput(messageId, streamData)) return false;
         stage = 'fallback';
         const receipt = streamData.fallbackReceipt ??= this.feishuLongConnHandler.sendMessageWithReceipt(openId,
-          [`Device: ${this.deviceLabel(openId, streamData.deviceId)} / ${streamData.threadName ?? streamData.threadId ?? 'unknown thread'}`, ...parts, success ? '✅ Completed' : `❌ Error: ${error || 'Command failed'}`].join('\n\n'));
+          [`Device: ${this.deviceLabel(openId, streamData.deviceId)} / ${streamData.threadName ?? streamData.threadId ?? 'unknown thread'}`, ...parts, success ? '✅ Completed' : reason ? failure : `❌ Error: ${error || 'Command failed'}`].join('\n\n'));
         const deliveredId = await receipt;
         if (!deliveredId) {
           if (streamData.fallbackReceipt === receipt) streamData.fallbackReceipt = undefined;
@@ -3143,6 +3172,19 @@ Directory: \`${escape(info.cwd)}\` · Remaining: ${info.remainingCount}</font>`;
     return [...ids].map(id => this.store.removeCardThread(id));
   }
 
+  /** Use the original binding, even if the user has switched threads or a replacement stream has started. */
+  private async retireExecutionCard(session: Pick<StreamingMessageState,
+    'feishuMessageId' | 'messageId' | 'openId' | 'deviceId' | 'selectionFence' | 'queueStarted'>,
+    status: 'interrupted' | 'disconnected'): Promise<void> {
+    const { feishuMessageId: card, deviceId, openId, selectionFence } = session;
+    if (!card || session.queueStarted?.source === 'schedule') return;
+    await this.feishuLongConnHandler.updateExecutionStatus?.(card, status, async () => {
+      const binding = await this.bindingManager.getDeviceBinding(deviceId);
+      return binding?.openId === openId && !!selectionFence && this.selections.isOwnershipCurrent(openId, deviceId, selectionFence.epoch)
+        && this.streamingMessages.get(executionKey(deviceId, session.messageId))?.feishuMessageId !== card;
+    });
+  }
+
   /** Clean up timed-out executions without discarding completed card routes. */
   private async cleanupStaleStreamingSessions(): Promise<void> {
     const now = Date.now();
@@ -3159,7 +3201,7 @@ Directory: \`${escape(info.cwd)}\` · Remaining: ${info.remainingCount}</font>`;
         // Stale in-flight sessions lose their card association;
         // completed sessions deliberately keep theirs (see finalizeStreamingMessage).
         this.streamingMessages.delete(key);
-        removals.push(...this.removeActiveCardRoutes(session));
+        removals.push(...this.removeActiveCardRoutes(session), this.retireExecutionCard(session, 'interrupted'));
         this.clearDelegationProgressTimers(session);
         this.cancelImageReply(key);
         this.lastStreamUpdateTime.delete(key);
@@ -3197,7 +3239,7 @@ Directory: \`${escape(info.cwd)}\` · Remaining: ${info.remainingCount}</font>`;
         console.log(`[RouterServer] Cleaning up streaming session for disconnected device: ${key}`);
         // Remove the session identity before awaiting durable card removal.
         this.streamingMessages.delete(key);
-        removals.push(...this.removeActiveCardRoutes(session));
+        removals.push(...this.removeActiveCardRoutes(session), this.retireExecutionCard(session, 'disconnected'));
         this.clearDelegationProgressTimers(session);
         this.cancelImageReply(key);
         this.lastStreamUpdateTime.delete(key);
@@ -3275,7 +3317,8 @@ Directory: \`${escape(info.cwd)}\` · Remaining: ${info.remainingCount}</font>`;
       if (session.finalizing) continue;
       try {
         await this.finalizeStreamingMessage(
-          session.deviceId, session.messageId, false, undefined, 'Router server is restarting — task was interrupted.'
+          session.deviceId, session.messageId, false, undefined, 'Router is restarting. Check for a recovery card.',
+          undefined, undefined, undefined, undefined, undefined, undefined, undefined, 'interrupted'
         );
       } catch (error) {
         failed = true;

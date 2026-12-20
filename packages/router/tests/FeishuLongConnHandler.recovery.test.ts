@@ -144,7 +144,10 @@ describe('Feishu recovery after a device switch', () => {
     const freshShortcut = button(f.sdk.create.mock.lastCall![0].data.content, 'Model /model');
     f.send.mockRejectedValueOnce(new Error('Synthetic transport failure'));
     expect(await f.click(freshId, freshShortcut)).toMatchObject({ toast: { type: 'error', content: expect.stringMatching(/try again/i) } });
-    const retry = button(f.sdk.patch.mock.lastCall![0].data.content, 'Model /model');
+    const failedId = (await f.sdk.create.mock.results.at(-1)!.value).data.message_id;
+    const findPatch = (id: string) => f.sdk.patch.mock.calls.filter(([patch]) => patch.path.message_id === id).at(-1)![0].data.content;
+    expect(JSON.parse(findPatch(failedId)).header).toMatchObject({ template: 'red', title: { content: expect.stringContaining('Not sent') } });
+    const retry = button(findPatch(freshId), 'Model /model');
     expect(await f.click(freshId, retry)).toMatchObject({ toast: { type: 'info' } });
     await f.text('Continue reviewing');
     expect(f.send.mock.calls.map(([device, frame]) => [device, frame.threadId, frame.content])).toEqual([

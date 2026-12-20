@@ -203,13 +203,13 @@ describe('main activity card tail', () => {
     const state = (tool: typeof read | typeof bash, elementIndex: number) => ({ name: tool.name, id: tool.id, elementIndex,
       summary: createToolCallSummary(tool), inputElements: createToolUseElement(tool) });
     const header = (handler as any).createResponseHeaderElements('thread', '/workspace');
-    const prefixCount = 180 - (handler as any).countTaggedNodes(header) - 4 - 4 - 1;
+    const prefixCount = 180 - 1 - (handler as any).countTaggedNodes(header) - 4 - 4 - 1;
     const readState = state(read, prefixCount);
     const bashState = state(bash, prefixCount + 1);
     const body = [...elements(prefixCount), createToolCallElement(readState), createToolCallElement(bashState)];
     expect(await update(body, activity)).toBe(true);
     expect(delivered.size).toBe(1);
-    expect((handler as any).countTaggedNodes(delivered.get('root'))).toBe(180);
+    expect((handler as any).countTaggedNodes(JSON.parse(client.im.message.patch.mock.calls.at(-1)[0].data.content))).toBe(180);
     body[prefixCount] = createToolCallElement({ ...readState, resultElements: createToolResultElement({ tool_use_id: read.id, content: 'File contents' }) });
     expect(await update(body)).toBe(true);
     expect(delivered.size).toBe(2);
@@ -489,12 +489,13 @@ describe('main activity card tail', () => {
     expect(JSON.stringify([...delivered.values()])).not.toContain('Running ·');
   });
 
-  it('leaves no-activity card JSON and legacy update behavior unchanged', async () => {
+  it('preserves the legacy body and tracks the title even without activity events', async () => {
     await update([{ tag: 'markdown', content: 'Answer' }]);
     expect(delivered.get('root')).toEqual([
       { tag: 'markdown', content: '🧵 **thread**  ·  📂 `/workspace`' }, { tag: 'hr' }, { tag: 'markdown', content: 'Answer' },
     ]);
-    expect((handler as any).activityShells.size).toBe(0);
+    expect((handler as any).activityShells.get('root').tail.index).toBe(0);
+    expect(JSON.parse(client.im.message.patch.mock.calls[0][0].data.content).header.template).toBe('blue');
     await handler.finalizeStreamingMessage('root', [{ tag: 'markdown', content: 'Answer' }]);
     expect(delivered.get('root')!.at(-1)).toEqual({ tag: 'markdown', content: '✅ Completed' });
   });

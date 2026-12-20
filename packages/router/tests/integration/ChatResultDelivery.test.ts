@@ -59,12 +59,13 @@ function deliveryFixture() {
     }
   });
 
-  async function connect() {
+  async function connect(approvals = false) {
     const socket = new DeviceSocket();
+    const capabilities = { taskRecovery: true, ...(approvals && { approvalCards: true }) };
     server['wss']!.emit('connection', socket, { socket: { remoteAddress: '127.0.0.1' } });
-    await socket.receive({ type: MessageType.BINDING_REQUEST, data: { deviceId, capabilities: { taskRecovery: true } } });
+    await socket.receive({ type: MessageType.BINDING_REQUEST, data: { deviceId, capabilities } });
     expect(socket.sent).toContainEqual(expect.objectContaining({
-      type: MessageType.BINDING_CONFIRM, data: expect.objectContaining({ capabilities: { taskRecovery: true } }),
+      type: MessageType.BINDING_CONFIRM, data: expect.objectContaining({ capabilities }),
     }));
     return socket;
   }
@@ -88,6 +89,54 @@ function deliveryFixture() {
   };
   return { create, patch, submit, chat, connect, start, selectThread, changeOwner, get server() { return server; } };
 }
+
+describe('execution status on ordinary chat cards', () => {
+  const { create, patch, chat, connect, start, selectThread } = deliveryFixture();
+  const lastCard = (id: string) => {
+    const change = patch.mock.calls.filter(([item]) => item.path.message_id === id).at(-1);
+    return change ? JSON.parse(change[0].data.content) : undefined;
+  };
+
+  it('keeps approvals, stopping, disconnect and recovery on their original cards across a selection change', async () => {
+    await start();
+    const socket = await connect(true);
+    await selectThread(threadId);
+    const { messageId } = await chat(socket, 'Review the proposal');
+    const original = (await create.mock.results.at(-1)!.value).data.message_id!;
+    const approval = { type: 'approval_request', messageId: 'permission', taskMessageId: messageId,
+      openId, threadId, threadName: 'thread-3', cwd: 'project', timestamp: 1,
+      approval: { requestId: 'permission', kind: 'command', description: 'Inspect project', canRemember: false } };
+    await socket.receive({ ...approval, taskMessageId: 'other', messageId: 'other-permission',
+      approval: { ...approval.approval, requestId: 'other-permission' } });
+    expect(lastCard(original)).toBeUndefined();
+    await selectThread('other-thread');
+    await socket.receive(approval);
+    await vi.waitFor(() => expect(lastCard(original)?.header.template).toBe('orange'));
+    await socket.receive({ type: 'approval_resolved', messageId: 'permission', openId, threadId, status: 'approved', timestamp: 2 });
+    await vi.waitFor(() => expect(lastCard(original)?.header.template).toBe('blue'));
+    await socket.receive({ type: MessageType.RESPONSE, messageId, openId, threadId, success: false, requestCancelled: true,
+      error: 'Cancelled by request.' });
+    const terminal = lastCard(original);
+    expect(terminal.header).toMatchObject({ template: 'grey', title: { content: expect.stringContaining('Stopped') } });
+    expect(JSON.stringify(terminal.body)).not.toContain('❌');
+    expect(socket.frames('task_result_ack')).toMatchObject([{ messageId }]);
+
+    await selectThread(threadId);
+    const next = await chat(socket, 'Check the proposal');
+    const interrupted = (await create.mock.results.at(-1)!.value).data.message_id!;
+    socket.close();
+    await vi.waitFor(() => expect(lastCard(interrupted)?.header.title.content).toContain('Disconnected'));
+    const replacement = await connect();
+    await replacement.receive({ type: 'task_resume', messageId: next.messageId, openId, threadId, taskResume: {
+      recoveryId: 'next', threadName: 'thread-3', backend: 'codex', cwd: 'project', preview: 'Check the proposal', state: 'completed',
+    } });
+    const recovered = (await create.mock.results.at(-1)!.value).data.message_id!;
+    expect(recovered).not.toBe(interrupted);
+    expect(lastCard(recovered).header).toMatchObject({ template: 'green', title: { content: 'Thread 3 · Completed' } });
+    expect(lastCard(interrupted).header.title.content).toContain('Disconnected');
+    expect(lastCard(original)).toEqual(terminal);
+  });
+});
 
 describe.each([
   { label: 'result', success: true, detail: 'The requested check passed.' },
@@ -242,6 +291,7 @@ describe.each(['closing socket', 'changed selection', 'changed binding'])('ordin
     const [patch] = f.patch.mock.calls[0];
     expect(patch.path.message_id).toBe('unsent-card');
     expect(patch.data.content).toContain('Command was not sent');
+    expect(JSON.parse(patch.data.content).header).toMatchObject({ template: 'red', title: { content: expect.stringContaining('Not sent') } });
     expect(patch.data.content).not.toContain('Private original command');
     expect(server['store'].getCardThread('unsent-card')).toBeUndefined();
     server['feishuLongConnHandler'].setOnStartStreaming(register);

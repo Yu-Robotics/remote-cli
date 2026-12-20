@@ -3085,6 +3085,41 @@ describe('MessageHandler', () => {
       }));
     });
 
+    it('marks only the original active request response with requestCancelled when /abort cancels it', async () => {
+      let finish!: (result: any) => void;
+      ctx.mockExecutor.execute.mockImplementation(() => new Promise(resolve => { finish = resolve; }));
+      ctx.mockExecutor.abort = vi.fn().mockResolvedValue(true);
+      const active = ctx.handler.handleMessage({ type: 'command', messageId: 'active-request', content: 'Inspect' });
+      await vi.waitFor(() => expect(ctx.mockExecutor.execute).toHaveBeenCalled());
+
+      ctx.mockThreadPool.isThreadBusy = vi.fn().mockReturnValue(true);
+      await ctx.handler.handleMessage({ type: 'command', messageId: 'abort-request', content: '/abort', timestamp: Date.now() });
+      finish({ success: true, output: 'Late completion' });
+      await active;
+
+      const frames = ctx.mockWsClient.send.mock.calls.map(([frame]: any[]) => frame);
+      const activeResponses = frames.filter((frame: any) => frame.type === 'response' && frame.messageId === 'active-request');
+      expect(activeResponses).toHaveLength(1);
+      expect(activeResponses[0]).toMatchObject({
+        success: false,
+        error: 'Request cancelled by conversation recovery. Worker cleanup may continue in the background.',
+        requestCancelled: true,
+      });
+      const abortResponse = frames.find((frame: any) => frame.type === 'response' && frame.messageId === 'abort-request');
+      expect(abortResponse).toMatchObject({ success: true, output: expect.stringContaining('aborted') });
+      expect(abortResponse).not.toHaveProperty('requestCancelled');
+    });
+
+    it('does not mark ordinary failed responses as request cancellations', async () => {
+      ctx.mockExecutor.execute.mockResolvedValueOnce({ success: false, error: 'Synthetic backend failure' });
+      await ctx.handler.handleMessage({ type: 'command', messageId: 'ordinary-failure', content: 'Inspect', timestamp: Date.now() });
+
+      const response = ctx.mockWsClient.send.mock.calls.map(([frame]: any[]) => frame)
+        .find((frame: any) => frame.type === 'response' && frame.messageId === 'ordinary-failure');
+      expect(response).toMatchObject({ success: false, error: 'Synthetic backend failure' });
+      expect(response).not.toHaveProperty('requestCancelled');
+    });
+
     it('should respond gracefully when abort returns false (nothing executing)', async () => {
       ctx.mockThreadPool.isThreadBusy = vi.fn().mockReturnValue(false);
       ctx.mockExecutor.abort = vi.fn().mockResolvedValue(false);

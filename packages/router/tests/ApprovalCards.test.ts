@@ -70,6 +70,26 @@ describe('ApprovalCards', () => {
     expect(transport.sendToDevice).not.toHaveBeenCalled();
   });
 
+  it('resumes only when the last displayed approval for that request is resolved', async () => {
+    const pendingChanged = vi.fn();
+    cards = new ApprovalCards({ ...transport, pendingChanged });
+    const first = request();
+    const second = { ...first, messageId: 'approval-2', approval: { ...first.approval, requestId: 'approval-2' } };
+    const other = { ...first, taskMessageId: 'other', messageId: 'approval-3', approval: { ...first.approval, requestId: 'approval-3' } };
+    for (const item of [first, second, other]) await cards.receive(item, 'device', () => true);
+    expect(pendingChanged).toHaveBeenCalledWith(first, 'device', true);
+    pendingChanged.mockClear();
+    const resolve = (messageId: string) => cards.resolve({
+      type: 'approval_resolved', messageId, openId: 'owner', threadId: 'thread-2', status: 'approved', timestamp: 2,
+    }, 'device');
+    await resolve(first.messageId);
+    expect(pendingChanged).not.toHaveBeenCalled();
+    await resolve(second.messageId);
+    expect(pendingChanged.mock.calls).toEqual([[second, 'device', false]]);
+    cards.disconnect('device');
+    expect(pendingChanged).toHaveBeenCalledTimes(1);
+  });
+
   it('expires a request even when the card API finishes after the task', async () => {
     let finish!: (id: string) => void;
     transport.create.mockReturnValue(new Promise(resolve => { finish = resolve; }));

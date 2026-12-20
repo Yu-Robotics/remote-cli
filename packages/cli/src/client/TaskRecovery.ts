@@ -25,7 +25,7 @@ interface TaskState {
   recovered: boolean;
   recoveryFailures: number;
   recoveryPaused: boolean;
-  result?: { success: boolean; error?: string; finishedAt: number; attachmentHints?: AttachmentHints; executionMetadata?: ExecutionMetadata };
+  result?: { success: boolean; error?: string; finishedAt: number; attachmentHints?: AttachmentHints; executionMetadata?: ExecutionMetadata; requestCancelled?: true };
 }
 
 const RESULT_TTL = 24 * 60 * 60 * 1000;
@@ -99,9 +99,11 @@ export class TaskRecovery {
   /** Return local transport acceptance, not a remote delivery acknowledgement. */
   send(message: any): boolean {
     if (message.type === 'response') {
-      const { attachmentHints, ...response } = message;
+      const { attachmentHints, requestCancelled, ...response } = message;
       const hints = this.hintsSupported ? parseAttachmentHints(attachmentHints) : undefined;
-      message = { ...response, ...(hints ? { attachmentHints: hints } : {}) };
+      const cancelled = message.success === false && requestCancelled === true;
+      message = { ...response, ...(hints ? { attachmentHints: hints } : {}),
+        ...(cancelled ? { requestCancelled: true as const } : {}) };
     }
     const entry = this.tasks.get(message.messageId);
     if (!entry) {
@@ -110,7 +112,8 @@ export class TaskRecovery {
     }
     if (message.type === 'response' && typeof message.success === 'boolean') {
       entry.result = { success: message.success, error: message.error?.slice(0, 500), finishedAt: Date.now(),
-        ...(message.attachmentHints ? { attachmentHints: message.attachmentHints } : {}) };
+        ...(message.attachmentHints ? { attachmentHints: message.attachmentHints } : {}),
+        ...(message.requestCancelled === true ? { requestCancelled: true as const } : {}) };
       if (message.executionMetadata?.backend === entry.task.backend) {
         entry.result.executionMetadata = boundExecutionMetadata(message.executionMetadata, entry.task.backend);
       }
@@ -185,7 +188,9 @@ export class TaskRecovery {
         if (entry.result) {
           this.send({ type: 'response', messageId: message.messageId, openId: entry.task.openId,
             threadId: entry.task.threadId, cwd: entry.task.cwd, success: entry.result.success,
-            error: entry.result.error, ...(this.hintsSupported && entry.result.attachmentHints ? { attachmentHints: entry.result.attachmentHints } : {}), timestamp: Date.now() });
+            error: entry.result.error,
+            ...(entry.result.requestCancelled === true ? { requestCancelled: true as const } : {}),
+            ...(this.hintsSupported && entry.result.attachmentHints ? { attachmentHints: entry.result.attachmentHints } : {}), timestamp: Date.now() });
         }
       }
     }
@@ -217,6 +222,7 @@ export class TaskRecovery {
       cwd: task.cwd, preview: task.preview,
       state: result ? (result.success ? 'completed' : 'failed') : 'running', error: result?.error,
       ...(result?.executionMetadata ? { executionMetadata: result.executionMetadata } : {}),
+      ...(result?.success === false && result.requestCancelled === true ? { requestCancelled: true as const } : {}),
       ...(this.hintsSupported && result?.attachmentHints ? { attachmentHints: result.attachmentHints } : {}),
     };
     this.inFlight = { messageId: task.messageId, recoveryId: entry.recoveryId, state: taskResume.state };

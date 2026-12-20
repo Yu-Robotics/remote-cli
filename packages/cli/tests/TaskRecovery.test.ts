@@ -384,3 +384,100 @@ describe('TaskRecovery', () => {
     expect(resumes()[0].taskResume.state).toBe('completed');
   });
 });
+
+describe('TaskRecovery explicit request cancellation signal', () => {
+  const task = { messageId: 'm1', openId: 'u1', threadId: 't1', threadName: 'default',
+    backend: 'claude', cwd: '/workspace', preview: 'Review this change' };
+  let send: ReturnType<typeof vi.fn>;
+  let recovery: TaskRecovery;
+  const resumes = () => send.mock.calls.map(([message]) => message).filter(message => message.type === 'task_resume');
+  const acknowledge = (message = resumes().at(-1), success = true) => recovery.acknowledge({
+    type: 'task_resume_ack', messageId: message.messageId, recoveryId: message.taskResume.recoveryId,
+    state: message.taskResume.state, success,
+  });
+
+  beforeEach(() => {
+    vi.spyOn(console, 'info').mockImplementation(() => {});
+    vi.useFakeTimers();
+    send = vi.fn();
+    recovery = new TaskRecovery(send);
+    recovery.registered(true);
+    recovery.track(task);
+  });
+  afterEach(() => { recovery.destroy(); vi.useRealTimers(); vi.restoreAllMocks(); });
+
+  it('preserves request cancellation on a metadata-only terminal failed task_resume', () => {
+    recovery.disconnected();
+    recovery.send({ type: 'response', messageId: 'm1', success: false, output: 'private transcript',
+      error: 'Request cancelled by conversation recovery.', requestCancelled: true });
+    expect(recovery.hasPendingResults()).toBe(true);
+    recovery.registered(true);
+
+    const resume = resumes()[0];
+    expect(resume.taskResume).toMatchObject({ state: 'failed',
+      error: 'Request cancelled by conversation recovery.', requestCancelled: true });
+    expect(resume.taskResume).not.toHaveProperty('output');
+    expect(JSON.stringify(resumes())).not.toContain('private transcript');
+    acknowledge();
+    expect(recovery.hasPendingResults()).toBe(false);
+  });
+
+  it('preserves request cancellation on the result emitted after a running resume acknowledgement', () => {
+    recovery.disconnected();
+    recovery.registered(true);
+    expect(resumes()[0].taskResume.state).toBe('running');
+    expect(resumes()[0].taskResume).not.toHaveProperty('requestCancelled');
+
+    expect(recovery.send({ type: 'response', messageId: 'm1', success: false, output: 'private transcript',
+      error: 'Request cancelled by conversation recovery.', requestCancelled: true })).toBe(false);
+    acknowledge();
+
+    const emitted = send.mock.calls.at(-1)?.[0];
+    expect(emitted).toMatchObject({ type: 'response', messageId: 'm1', success: false,
+      error: 'Request cancelled by conversation recovery.', requestCancelled: true, output: undefined });
+    expect(JSON.stringify(send.mock.calls)).not.toContain('private transcript');
+    recovery.acknowledge({ type: 'task_result_ack', messageId: 'm1' });
+    expect(recovery.hasPendingResults()).toBe(false);
+  });
+
+  it.each([
+    ['a successful response marked requestCancelled', { type: 'response', messageId: 'm1', success: true, output: 'Done', requestCancelled: true }],
+    ['a failed response marked false', { type: 'response', messageId: 'm1', success: false, error: 'Backend failed', requestCancelled: false }],
+    ['a failed response marked with a string', { type: 'response', messageId: 'm1', success: false, error: 'Backend failed', requestCancelled: 'true' }],
+    ['a failed response marked with a number', { type: 'response', messageId: 'm1', success: false, error: 'Backend failed', requestCancelled: 1 }],
+    ['an ordinary failed response', { type: 'response', messageId: 'm1', success: false, error: 'Backend failed' }],
+  ])('does not preserve cancellation metadata for %s', (_label, response) => {
+    recovery.disconnected();
+    recovery.send(response);
+    recovery.registered(true);
+    expect(resumes()[0].taskResume).not.toHaveProperty('requestCancelled');
+    expect(resumes()[0].taskResume.state).toBe(response.success ? 'completed' : 'failed');
+    acknowledge();
+  });
+
+  it('keeps the normal response shape when cancellation metadata does not qualify', () => {
+    for (const response of [
+      { type: 'response', messageId: 'untracked', success: true, output: 'Done', requestCancelled: true },
+      { type: 'response', messageId: 'untracked', success: false, error: 'Backend failed', requestCancelled: false },
+      { type: 'response', messageId: 'untracked', success: false, error: 'Backend failed', requestCancelled: 'true' },
+      { type: 'response', messageId: 'untracked', success: false, error: 'Backend failed' },
+    ]) {
+      recovery.send(response);
+      const sent = send.mock.calls.at(-1)?.[0];
+      expect(sent).toMatchObject({ type: 'response', messageId: 'untracked', success: response.success });
+      expect(sent).not.toHaveProperty('requestCancelled');
+    }
+  });
+
+  it('does not mark a successful result emitted after a running resume acknowledgement', () => {
+    recovery.disconnected();
+    recovery.registered(true);
+    recovery.send({ type: 'response', messageId: 'm1', success: true, output: 'private transcript', requestCancelled: true });
+    acknowledge();
+    const emitted = send.mock.calls.at(-1)?.[0];
+    expect(emitted).toMatchObject({ type: 'response', messageId: 'm1', success: true, output: undefined });
+    expect(emitted).not.toHaveProperty('requestCancelled');
+    expect(JSON.stringify(send.mock.calls)).not.toContain('private transcript');
+    recovery.acknowledge({ type: 'task_result_ack', messageId: 'm1' });
+  });
+});

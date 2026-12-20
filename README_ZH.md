@@ -2226,6 +2226,12 @@ Interrupting a scheduled occurrence preserves confirmed chat. Queue buttons appl
 
 On startup the CLI can restore a damaged configuration or thread catalog from a verified local copy. If the device and a permitted working directory are known but the original thread catalog cannot be recovered, chat starts with separate thread IDs. The CLI preserves the old history. If device configuration cannot be verified, the CLI stays disconnected.
 
+### Execution Card Status
+
+From Router 1.6.352, the title identifies the thread and the state of that reply. Blue means **Running**, orange means **Awaiting confirmation**, green means **Completed**, and red means **Failed**. Grey labels identify stopped or skipped requests and interrupted or disconnected streams. A disconnected stream may resume on a recovery card. **Stopped** requires a cancellation report from CLI 1.6.352 or later. Background cleanup may continue.
+
+For a long reply, read the status on its last page. Earlier pages have grey **Part 1**, **Part 2** and similar titles. Switching threads or paging through Files keeps the reply's original status.
+
 ### Code Change Previews
 
 From Router 1.6.145, each foreground tool call and its matching result share one collapsed row. The result updates the original row in place instead of adding a second disclosure. Expand it to view Input and Result previews. Independent calls remain separate; missing or placeholder IDs and orphan results are preserved without guessing a match. A new invocation after a completed result gets a separate row even if an adapter reuses its ID. This presentation works with the existing CLI protocol and does not change worker cards or approval flows.

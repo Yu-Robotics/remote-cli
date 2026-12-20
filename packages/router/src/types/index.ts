@@ -80,6 +80,8 @@ export enum MessageType {
 }
 
 export interface TaskResumeInfo {
+  /** Only an explicitly cancelled failed request can carry this marker. */
+  requestCancelled?: true;
   /** Available only for a terminal execution; old CLIs omit it. */
   executionMetadata?: ExecutionMetadata;
   attachmentHints?: AttachmentHints;
@@ -152,6 +154,8 @@ export interface ActivityProgressInfo {
 
 // Response message
 export interface ResponseMessage extends WSMessage {
+  /** Older peers omit this optional classification of the original request. */
+  requestCancelled?: true;
   type: MessageType.RESPONSE;
   /** Thread that produced this response (optional — new CLIs only) */
   threadId?: string;
@@ -173,6 +177,7 @@ export interface ResponseMessage extends WSMessage {
     cwd?: string;
     queueConfirmation?: QueueConfirmationInfo;
     queueReceipt?: QueueReceiptInfo;
+    requestCancelled?: true;
   };
 }
 

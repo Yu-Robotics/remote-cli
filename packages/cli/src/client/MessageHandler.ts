@@ -2446,7 +2446,7 @@ You can also use natural language commands to control Claude Code CLI.`,
       active.cancellation.abort();
       // Complete task-recovery bookkeeping before a newer request can be admitted.
       if (active.messageId) this.sendResponse(active.messageId, threadId,
-        { success: false, error: reason }, true);
+        { success: false, error: reason, requestCancelled: true }, true);
     }
     return active;
   }
@@ -3904,6 +3904,7 @@ You can also use natural language commands to control Claude Code CLI.`,
       settingsMenu?: SettingsMenu;
       scheduleMenu?: ScheduleMenu;
       attachmentHints?: AttachmentHints;
+      requestCancelled?: true;
     },
     metadataOnly = false,
   ): void {
@@ -3940,6 +3941,7 @@ You can also use natural language commands to control Claude Code CLI.`,
         ...(result.executionMetadata ? { executionMetadata: result.executionMetadata } : {}),
         ...(this.scheduleCardsSupported && result.scheduleMenu ? { scheduleMenu: result.scheduleMenu } : {}),
         ...(this.attachmentHintsSupported && result.attachmentHints ? { attachmentHints: result.attachmentHints } : {}),
+        ...(result.requestCancelled === true && !result.success ? { requestCancelled: true as const } : {}),
         ...(this.settingsCardsSupported && result.settingsMenu
           && (result.settingsMenu.kind !== 'delegation' || this.delegationCardsSupported)
           && (result.settingsMenu.kind !== 'directory' || this.directoryCardsSupported) ? { settingsMenu: result.settingsMenu } : {}),

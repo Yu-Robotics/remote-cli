@@ -20,6 +20,7 @@ interface ApprovalCardTransport {
   create(openId: string, elements: any[], header?: Record<string, unknown>): Promise<string | null>;
   update(cardId: string, elements: any[], header?: Record<string, unknown>): Promise<void>;
   captureReplyRoute?(openId: string, deviceId: string): () => boolean;
+  pendingChanged?(request: ApprovalRequestMessage, deviceId: string, waiting: boolean): void;
   registerReplyRoute(cardId: string, threadId: string, deviceId: string, openId: string, current: () => boolean): void | Promise<void>;
 }
 
@@ -61,6 +62,9 @@ export class ApprovalCards {
     })();
     await entry.ready;
     if (entry.status !== 'pending') await this.refresh(entry);
+    else if (entry.cardId && current() && routeCurrent() && this.pending.get(key) === entry) {
+      this.transport.pendingChanged?.(request, deviceId, true);
+    }
   }
 
   async resolve(message: ApprovalResolvedMessage, deviceId: string): Promise<void> {
@@ -86,6 +90,12 @@ export class ApprovalCards {
       this.pending.delete(key);
       this.finished.set(key, Date.now());
       this.prune();
+      // Another approval for this exact execution may still need attention.
+      if (entry.cardId && ![...this.pending.values()].some(other => other.cardId && other.deviceId === deviceId
+        && other.request.openId === entry.request.openId && other.request.threadId === entry.request.threadId
+        && other.request.taskMessageId === entry.request.taskMessageId)) {
+        this.transport.pendingChanged?.(entry.request, deviceId, false);
+      }
     }
     await this.refresh(entry);
   }

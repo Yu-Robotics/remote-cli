@@ -15,6 +15,7 @@ import { v4 as uuidv4 } from 'uuid';
 import { BindingManager, type DeviceEnrollmentBoundary } from '../binding/BindingManager';
 import { ConnectionHub } from '../websocket/ConnectionHub';
 import { MAX_THREADS, MessageType, ThreadSummary, Attachment, QueueConfirmationInfo, canSteerQueue, QUEUE_STEER_ID_PREFIX, QUEUE_ACTION_ID_PREFIX } from '../types';
+import { EXECUTION_HEADER_BYTES, executionHeader, type ExecutionHeader, type ExecutionStatus } from './ExecutionHeader';
 import { queueLabel, queueReceiptCard, type QueueAction, type QueueResult } from './QueueReceipt';
 import type { DeviceBinding, ExecutionMetadata, ActivityProgressInfo } from '../types';
 import { ACTIVITY_ELEMENT_ID, ACTIVITY_TEXT_LIMIT, createActivityElement, parseActivityProgress } from '../utils/ActivityProgress';
@@ -71,9 +72,12 @@ interface MenuContext {
 }
 
 interface ActivityShellState {
-  activity: ActivityProgressInfo;
+  activity?: ActivityProgressInfo;
+  threadName?: string;
+  waiting?: boolean;
   /** Only the delivered active tail needs a snapshot for migration/surplus cleanup. */
-  tail?: { index: number; elements: any[] };
+  tail?: { index: number; elements: any[]; activity?: ActivityProgressInfo };
+  updatedAt?: number;
   finishedAt?: number;
 }
 
@@ -87,10 +91,13 @@ class PageRejection {
 }
 
 interface CardDeliveryOptions {
+  /** A standalone menu on success or an unsent-command notice on failure. */
   bare?: boolean;
   current?: () => Promise<boolean>;
   onDelivered?: (cardIds: string[], queueCardId?: string) => void | Promise<void>;
   skippedBeforeAdmission?: boolean;
+  requestCancelled?: boolean;
+  interrupted?: boolean;
 }
 
 function escapeCardText(value: unknown): string {
@@ -194,7 +201,7 @@ export class FeishuLongConnHandler {
   private readonly cardReflows = new WeakMap<string[], CardReflowState>();
   // Store thread switch card state for re-patching after thread switch.
   // Entries are cleaned up after THREAD_SWITCH_STATE_TTL_MS (1 day).
-  private threadSwitchCardState = new Map<string, { baseElements: any[]; threads: ThreadSummary[]; activeThreadId?: string; sourceDeviceId?: string; replyLabel?: string; replyThreadId?: string; hasDeviceControls?: boolean; createdAt: number }>();
+  private threadSwitchCardState = new Map<string, { header?: ExecutionHeader; baseElements: any[]; threads: ThreadSummary[]; activeThreadId?: string; sourceDeviceId?: string; replyLabel?: string; replyThreadId?: string; hasDeviceControls?: boolean; createdAt: number }>();
   private readonly THREAD_SWITCH_STATE_TTL_MS = 24 * 60 * 60 * 1000; // 1 day
   // Only Feishu delivery IDs identify retries. A fresh click on the same button remains valid.
   private readonly switchEvents = new Map<string, number>();
@@ -650,7 +657,17 @@ export class FeishuLongConnHandler {
     managementReceipt = false,
     routeMode?: 'selected' | 'origin'
   ): Promise<string | void> {
+    let pending: { commandId: string; cardId: string | null; deviceId: string } | undefined;
     const fail = async (message: string) => {
+      if (pending) {
+        try { await this.onCommandNotSent?.(pending.commandId, pending.deviceId); }
+        catch (error) { deliveryEvent('unsent_command_cleanup_failed', safeCardError(error)); }
+        if (pending.cardId) {
+          const delivered = await this.finalizeStreamingMessage(pending.cardId, [{ tag: 'markdown', content: message }],
+            undefined, undefined, undefined, threadName, undefined, undefined, undefined, undefined, false, { bare: true });
+          if (delivered && !fromMenu) return;
+        }
+      }
       if (fromMenu) return message;
       await this.replyToMessage(messageId, message);
     };
@@ -718,7 +735,10 @@ export class FeishuLongConnHandler {
       const commandMessageId = uuidv4();
 
       // Register streaming session BEFORE sending command
-      const feishuMessageId = await this.sendStreamingStart(openId, `🤔 Executing ${command}...`, threadName, undefined, commandMessageId, undefined, activeDevice.deviceId);
+      // A slash command can become a standalone menu. Wait for actual execution output before coloring it.
+      const feishuMessageId = await this.sendStreamingStart(openId, `🤔 Executing ${command}...`, threadName,
+        undefined, commandMessageId, undefined, activeDevice.deviceId, null);
+      pending = { commandId: commandMessageId, cardId: feishuMessageId, deviceId: activeDevice.deviceId };
       const currentBinding = await this.bindingManager.getUserBinding(openId);
       if (!currentBinding?.devices.some((device: any) => device.deviceId === activeDevice.deviceId)) {
         return fail('Device ownership changed before the command could be sent. Reopen /skills.');
@@ -1475,13 +1495,15 @@ Examples:
    * Send streaming message with card update support
    * Returns message_id for updating
    */
-  async sendStreamingStart(openId: string, initialText: string = '🤔 Thinking...', threadName?: string, cwd?: string, diagnosticTaskId?: string, initialElements?: any[], sourceDeviceId?: string): Promise<string | null> {
+  async sendStreamingStart(openId: string, initialText: string = '🤔 Thinking...', threadName?: string, cwd?: string, diagnosticTaskId?: string, initialElements?: any[], sourceDeviceId?: string, initialStatus: ExecutionStatus | null = 'running'): Promise<string | null> {
     let attempted = false;
     try {
       const elements = this.createResponseHeaderElements(threadName || 'Resolving thread...', cwd, sourceDeviceId ? { openId, deviceId: sourceDeviceId } : undefined);
       elements.push(...prepareScheduledResult(initialElements ?? [{ tag: 'markdown', content: initialText }]));
 
-      const content = JSON.stringify({ schema: '2.0', body: { elements } });
+      // Menus and scheduled result placeholders have no live execution to report.
+      const header = initialElements || !initialStatus ? undefined : executionHeader(threadName, initialStatus);
+      const content = JSON.stringify({ schema: '2.0', header, body: { elements } });
       attempted = true;
       const result = await this.cardDiagnostics.deliver({ operation: 'create', taskId: diagnosticTaskId }, content, () => this.client.im.message.create({
         params: { receive_id_type: 'open_id' },
@@ -1492,7 +1514,12 @@ Examples:
         },
       }));
       const cardId = result?.code ? null : result?.data?.message_id || null;
-      if (cardId && sourceDeviceId) this.setCardSource(cardId, openId, sourceDeviceId);
+      if (cardId) {
+        if (sourceDeviceId) this.setCardSource(cardId, openId, sourceDeviceId);
+        if (initialStatus === 'running' && !initialElements) {
+          this.activityShells.set(cardId, { threadName, updatedAt: Date.now(), tail: { index: 0, elements } });
+        }
+      }
       return cardId;
     } catch (error: any) {
       // Actual request failures are already aggregated at the send boundary.
@@ -1567,8 +1594,12 @@ Examples:
     return chunks;
   }
 
-  private cardNodeLimit(reserveFiles = false): number { return this.CARD_ELEMENT_LIMIT - (reserveFiles ? 40 : 0); }
-  private cardByteLimit(reserveFiles = false): number { return reserveFiles ? 2_850_000 : this.CARD_DATA_SIZE_LIMIT - this.CARD_SIZE_BUFFER; }
+  private cardNodeLimit(reserveFiles = false, titled = false): number {
+    return this.CARD_ELEMENT_LIMIT - (reserveFiles ? 40 : 0) - (titled ? 1 : 0);
+  }
+  private cardByteLimit(reserveFiles = false, titled = false): number {
+    return (reserveFiles ? 2_850_000 : this.CARD_DATA_SIZE_LIMIT - this.CARD_SIZE_BUFFER) - (titled ? EXECUTION_HEADER_BYTES : 0);
+  }
   /** Include the body wrapper and current worker decoration, not UTF-16 string length. */
   private cardByteLength(elements: any[]): number {
     const body = JSON.stringify({ schema: '2.0', body: { elements } });
@@ -1618,10 +1649,11 @@ Examples:
    * @returns Array of element chunks, each satisfying Feishu's limits
    */
   private splitElementsIntoChunks(elements: any[], continuationHeaderElements: any[] = [], trailingElements: any[] = [],
-    activityTail?: any, keepCompletionWithBody = false, reserveFiles = false): any[][] {
+    activityTail?: any, keepCompletionWithBody = false, reserveFiles = false,
+    titled = continuationHeaderElements.length > 0): any[][] {
     elements = prepareTableElements(elements);
     // Check if we need to split at all
-    const needsSplitting = this.checkIfElementsNeedSplitting(activityTail ? [...elements, activityTail] : elements, reserveFiles);
+    const needsSplitting = this.checkIfElementsNeedSplitting(activityTail ? [...elements, activityTail] : elements, reserveFiles, titled);
     console.log(`[FeishuHandler] Elements check: count=${elements.length}, needsSplitting=${needsSplitting}`);
 
     if (!needsSplitting) {
@@ -1652,7 +1684,7 @@ Examples:
       ...(reserveActivity ? [ACTIVITY_RESERVE] : [])]);
     // Earlier pages never host Files. Changing the attachment journal must not change
     // their Markdown boundaries or move already delivered tool rows to new owners.
-    elements = this.splitLargeMarkdown(elements, this.cardByteLimit() - continuationIndicatorSize - 1);
+    elements = this.splitLargeMarkdown(elements, this.cardByteLimit(false, titled) - continuationIndicatorSize - 1);
     const continuationIndicatorCount = 2 + continuationHeaderTaggedNodes + (reserveActivity ? 1 : 0);
 
     // Keep the completion block with the final body item when they fit on a
@@ -1666,8 +1698,8 @@ Examples:
     const finalGroup = finalBodyStart >= (hasInitialHeader ? 0 : continuationHeaderElements.length)
       ? elements.slice(finalBodyStart) : [];
     const keepFinalBody = finalGroup.length > trailingElements.length
-      && finalGroup.reduce((sum, item) => sum + this.countTaggedNodes(item, true), 0) + continuationIndicatorCount <= this.cardNodeLimit(reserveFiles)
-      && finalGroup.reduce((sum, item) => sum + this.elementBytes(item) + 1, 0) + continuationIndicatorSize <= this.cardByteLimit(reserveFiles)
+      && finalGroup.reduce((sum, item) => sum + this.countTaggedNodes(item, true), 0) + continuationIndicatorCount <= this.cardNodeLimit(reserveFiles, titled)
+      && finalGroup.reduce((sum, item) => sum + this.elementBytes(item) + 1, 0) + continuationIndicatorSize <= this.cardByteLimit(reserveFiles, titled)
       && countCardTables(finalGroup) + headerTables <= CARD_TABLE_LIMIT;
 
     for (let i = 0; i < elements.length; i++) {
@@ -1693,9 +1725,9 @@ Examples:
       // cannot share the current page, move the complete group to a continuation.
       const fileTail = reserveFiles && i + group.length === elements.length;
       const wouldExceedElementLimit =
-        currentChunkTaggedNodes + groupTaggedNodes > this.cardNodeLimit(fileTail) - continuationIndicatorCount;
+        currentChunkTaggedNodes + groupTaggedNodes > this.cardNodeLimit(fileTail, titled) - continuationIndicatorCount;
       const wouldExceedSizeLimit =
-        currentChunkSize + groupSize + continuationIndicatorSize > this.cardByteLimit(fileTail);
+        currentChunkSize + groupSize + continuationIndicatorSize > this.cardByteLimit(fileTail, titled);
       const wouldExceedTableLimit = currentChunkTables + groupTables + headerTables > CARD_TABLE_LIMIT;
 
       if (currentChunk.length > 0 && (wouldExceedElementLimit || wouldExceedSizeLimit || wouldExceedTableLimit)) {
@@ -1742,7 +1774,7 @@ Examples:
     if (!chunks.length) chunks.push([]);
     if (hasInitialHeader) chunks[0].unshift(...continuationHeaderElements);
     if (activityTail) chunks[chunks.length - 1].push(activityTail);
-    if (chunks.some((chunk, index) => this.checkIfElementsNeedSplitting(chunk, reserveFiles && index === chunks.length - 1))) {
+    if (chunks.some((chunk, index) => this.checkIfElementsNeedSplitting(chunk, reserveFiles && index === chunks.length - 1, titled))) {
       throw new Error('An indivisible card element exceeds the delivery budget.');
     }
     return chunks;
@@ -1798,7 +1830,7 @@ Examples:
    * @param elements Array of elements to check
    * @returns true if splitting is needed
    */
-  private checkIfElementsNeedSplitting(elements: any[], reserveFiles = false): boolean {
+  private checkIfElementsNeedSplitting(elements: any[], reserveFiles = false, titled = false): boolean {
     // Safety check: ensure elements is an array
     if (!Array.isArray(elements)) {
       console.error('[FeishuHandler] checkIfElementsNeedSplitting received non-array:', typeof elements);
@@ -1808,7 +1840,7 @@ Examples:
     // Check element count limit - MUST count ALL nodes with 'tag' property recursively
     const totalTaggedNodes = elements.reduce((sum, element) => sum + this.countTaggedNodes(element, true), 0);
 
-    const nodeLimit = this.cardNodeLimit(reserveFiles);
+    const nodeLimit = this.cardNodeLimit(reserveFiles, titled);
     console.log(`[FeishuHandler] Element count check: top-level=${elements.length}, total tagged nodes=${totalTaggedNodes}, limit=${nodeLimit}`);
 
     if (totalTaggedNodes > nodeLimit) {
@@ -1819,7 +1851,7 @@ Examples:
 
     // Check data size limit
     const jsonSize = this.cardByteLength(elements);
-    const sizeLimit = this.cardByteLimit(reserveFiles);
+    const sizeLimit = this.cardByteLimit(reserveFiles, titled);
 
     console.log(`[FeishuHandler] Card preflight size: ${jsonSize} UTF-8 bytes, limit: ${sizeLimit} bytes`);
 
@@ -2077,37 +2109,86 @@ Examples:
    * @param threadName Thread name shown in continuation card headers
    */
   async updateStreamingMessage(messageId: string, elements: any[], openId?: string, threadName?: string, cwd?: string, activity?: ActivityProgressInfo, current?: () => Promise<boolean>): Promise<boolean> {
-    const headerElements = this.createResponseHeaderElements(threadName || 'Resolving thread...', cwd, this.cardSource(messageId));
     return this.withMessageLock(messageId, async () => {
-      const shell = this.activityShells.get(messageId);
-      // A delayed tool/image/text patch must not reopen a completed activity-bearing card.
-      if (shell?.finishedAt !== undefined) return false;
-      const normalized = parseActivityProgress(activity);
-      if (normalized) {
-        if (shell) shell.activity = normalized;
-        else this.activityShells.set(messageId, { activity: normalized });
-      }
+      const shell = this.activityShells.get(messageId) ?? {};
+      // A delayed patch must not reopen a completed card, even without activity events.
+      if (shell.finishedAt !== undefined) return false;
+      shell.updatedAt = Date.now();
+      shell.threadName = threadName || shell.threadName;
+      shell.activity = parseActivityProgress(activity) ?? shell.activity;
+      this.activityShells.set(messageId, shell);
+      const headerElements = this.createResponseHeaderElements(shell.threadName || 'Resolving thread...', cwd, this.cardSource(messageId));
       const pages = await this.deliverStreamingMessage(messageId, [...headerElements, ...prepareScheduledResult(elements)], openId, headerElements, undefined, current);
       return pages !== false;
+    });
+  }
+
+  private releaseExecutionCard(rootId: string): void {
+    // Keep only a small guard against late output after the final write.
+    this.activityShells.set(rootId, { finishedAt: Date.now() });
+    this.messageChains.delete(rootId);
+    this.cardContentHashes.delete(rootId);
+    this.plainTextCards.delete(rootId);
+    this.toolPageRemainders.delete(rootId);
+  }
+
+  /** Update only the confirmed live tail, serialized with page migration and final delivery. */
+  async updateExecutionStatus(rootId: string, status: 'waiting' | 'running' | 'disconnected' | 'interrupted',
+    current: () => Promise<boolean>): Promise<void> {
+    await this.withMessageLock(rootId, async () => {
+      const shell = this.activityShells.get(rootId);
+      const retiring = status === 'disconnected' || status === 'interrupted';
+      if (!shell || (shell.finishedAt !== undefined && !retiring)) return;
+      try {
+        if (!await current()) return;
+        if (!retiring && !!shell.waiting === (status === 'waiting')) return;
+        shell.waiting = status === 'waiting';
+        shell.updatedAt = Date.now();
+        const tail = shell.tail;
+        if (!tail) return;
+        const index = tail.index;
+        const cardId = index === 0 ? rootId : this.messageChains.get(rootId)?.[index];
+        if (!cardId) return;
+        const elements = status === 'running' && tail.activity
+          ? [...tail.elements, createActivityElement(tail.activity)] : tail.elements;
+        const fallback = this.plainTextCards.get(rootId);
+        const plain = fallback?.has(index);
+        const content = JSON.stringify({ schema: '2.0', header: executionHeader(shell.threadName, status),
+          body: { elements: plain ? plainTextCard(elements) : elements } });
+        const hashes = this.cardContentHashes.get(rootId);
+        if (hashes) hashes[index] = '';
+        await this.sendCardRequest(content, async body => {
+          const result = await this.patchAssistantCard(cardId, rootId, body, current);
+          if (!result?.code) this.workerContexts?.remember(cardId, rootId, body);
+          return result;
+        }, () => fallback?.add(index), !plain, { operation: 'update', rootId, cardId, index });
+        if (hashes && !retiring && !fallback?.has(index)) hashes[index] = createHash('sha256').update(content).digest('hex');
+      } catch (error) {
+        deliveryEvent('execution_status_update_failed', safeCardError(error));
+      } finally {
+        if (retiring) this.releaseExecutionCard(rootId);
+      }
     });
   }
 
   /** Return the exact pages used for delivery. Binding a control must never run the paginator again. */
   private async deliverStreamingMessage(messageId: string, elements: any[], openId: string | undefined,
     header: any[], final?: {
-      trailingElements: any[]; keepCompletionWithBody: boolean; reserveFiles: boolean; current?: () => Promise<boolean>;
+      status?: ExecutionStatus; trailingElements: any[]; keepCompletionWithBody: boolean; reserveFiles: boolean; current?: () => Promise<boolean>;
     }, streamCurrent?: () => Promise<boolean>): Promise<any[][] | false> {
     try {
       const chain = this.messageChains.get(messageId) ?? [messageId];
       this.messageChains.set(messageId, chain);
       const shell = this.activityShells.get(messageId);
-      const activity = shell && shell.finishedAt === undefined ? createActivityElement(shell.activity) : undefined;
+      // Keep the same pagination while approval is pending. Hide the live activity only at delivery.
+      const activity = !final && shell?.activity ? createActivityElement(shell.activity) : undefined;
+      const status = final ? final.status : shell?.waiting ? 'waiting' : 'running';
       const normal = this.splitElementsIntoChunks(elements, header, final?.trailingElements,
-        activity, final?.keepCompletionWithBody, final?.reserveFiles);
+        activity, final?.keepCompletionWithBody, final?.reserveFiles, !!status);
       const tail = final?.trailingElements ?? (activity ? [activity] : []);
       let state = this.cardReflows.get(chain);
       const layout = (choices: CardReflowState) => new CardReflow(choices, (page, last) =>
-        !this.checkIfElementsNeedSplitting(page, last && !!final?.reserveFiles));
+        !this.checkIfElementsNeedSplitting(page, last && !!final?.reserveFiles, !!status));
       let reflow = state ? layout(state) : undefined;
       let chunks = reflow ? reflow.render(normal, header, tail) : normal;
       for (let attempt = 0; ; attempt++) {
@@ -2124,7 +2205,7 @@ Examples:
         }
         try {
           const delivered = await this.writeAssistantPages(messageId, chain, chunks, openId, !!final,
-            activity ? chunks.length - 1 : -1, isolated?.start ?? 0, final?.current ?? (state ? streamCurrent : undefined));
+            status, isolated?.start ?? 0, final?.current ?? streamCurrent);
           return delivered ? chunks : false;
         } catch (error) {
           // No replay on ambiguous outcomes, one-shot menus, or failure of the isolated answer.
@@ -2161,9 +2242,12 @@ Examples:
 
   /** Advance hashes and card indices only after a confirmed write. Recheck moved tool owners on every reflow. */
   private async writeAssistantPages(messageId: string, chain: string[], chunks: any[][], openId: string | undefined,
-    final: boolean, tailIndex: number, start: number, current?: () => Promise<boolean>): Promise<boolean> {
+    final: boolean, status: ExecutionStatus | undefined, start: number, current?: () => Promise<boolean>): Promise<boolean> {
     const diagnosticOperation = final ? 'finalize' : 'update';
     const shell = this.activityShells.get(messageId);
+    const tailIndex = chunks.length - 1;
+    const pageHeader = (index: number) => status
+      ? executionHeader(shell?.threadName, status, index === tailIndex ? undefined : index + 1) : undefined;
     let hashes = this.cardContentHashes.get(messageId);
     if (!hashes) {
       hashes = [];
@@ -2181,7 +2265,8 @@ Examples:
     const clearDeliveredPage = async (index: number, elements: any[]) => {
       const cardId = chain[index];
       const fallback = fallbackCards.has(index);
-      const content = JSON.stringify({ schema: '2.0', body: { elements: fallback ? plainTextCard(elements) : elements } });
+      const header = executionHeader(shell?.threadName, 'running', index + 1);
+      const content = JSON.stringify({ schema: '2.0', header, body: { elements: fallback ? plainTextCard(elements) : elements } });
       await this.sendCardRequest(content, async body => {
         const result = await this.patchAssistantCard(cardId, messageId, body, current);
         if (!result?.code) this.workerContexts?.remember(cardId, messageId, body);
@@ -2199,14 +2284,16 @@ Examples:
       remainders.delete(index);
       if (shell?.tail?.index === index) shell.tail = undefined;
     }
-    // Clear the actual previously delivered tail before moving it, including a
-    // surplus page after content shrinks. Preserve its worker controls/content.
-    if (shell?.tail && shell.tail.index >= start && shell.tail.index !== tailIndex) {
+    // In-order writes below retire the old tail before a new page is created.
+    // Shrink and isolated answers can skip that page, so retire it explicitly.
+    if (shell?.tail && (shell.tail.index > tailIndex || shell.tail.index < start)) {
       const previous = shell.tail;
-      const cardId = chain[previous.index];
-      if (cardId) {
-        // A later ordinary patch must remain eligible after fallback or control decoration.
+      try {
         await clearDeliveredPage(previous.index, previous.elements);
+      } catch (error) {
+        // An isolated answer exists because Feishu rejected an earlier page.
+        // A confirmed rejection there must not block the independent final answer.
+        if (previous.index >= start || !(error instanceof PageRejection)) throw error;
       }
       shell.tail = undefined;
     }
@@ -2218,10 +2305,14 @@ Examples:
         ] });
         this.toolPageRemainders.set(messageId, remainders);
       } else remainders.delete(index);
-      if (shell && index === tailIndex) shell.tail = { index,
+      if (shell?.tail?.index === index) shell.tail = undefined;
+      if (shell && !final && index === tailIndex) shell.tail = { index, activity: shell.activity,
         elements: chunks[index].filter(element => element.element_id !== ACTIVITY_ELEMENT_ID) };
     };
-    const payloadFor = (index: number) => JSON.stringify({ schema: '2.0',
+    if (!final && shell?.waiting) {
+      chunks[tailIndex] = chunks[tailIndex].filter(element => element.element_id !== ACTIVITY_ELEMENT_ID);
+    }
+    const payloadFor = (index: number) => JSON.stringify({ schema: '2.0', header: pageHeader(index),
       body: { elements: fallbackCards.has(index) ? plainTextCard(chunks[index]) : chunks[index] } });
     const payloads = chunks.map((_, index) => payloadFor(index));
     const nextHashes = payloads.map(payload => createHash('sha256').update(payload).digest('hex'));
@@ -2253,7 +2344,7 @@ Examples:
         if (!openId) break; // Legacy callers may patch only the root without a recipient.
         const id = await this.createContinuationCard(openId,
           fallbackCards.has(index) ? plainTextCard(chunks[index]) : chunks[index],
-          () => usePlainText(index), !fallbackCards.has(index), undefined, messageId, index, current);
+          () => usePlainText(index), !fallbackCards.has(index), pageHeader(index), messageId, index, current);
         if (!id) return false;
         const source = this.cardSource(messageId);
         if (source) this.setCardSource(id, source.openId, source.deviceId, messageId);
@@ -2281,23 +2372,29 @@ Examples:
 
   private async _finalizeStreamingMessage(messageId: string, elements: any[], sessionAbbr?: string, openId?: string, cwd?: string, threadName?: string, threads?: ThreadSummary[], replyThreadId?: string, queueConfirmation?: QueueConfirmationInfo, executionMetadata?: ExecutionMetadata, success = true, options?: CardDeliveryOptions): Promise<boolean> {
     try {
-      const shell = this.activityShells.get(messageId);
-      if (shell) shell.finishedAt = Date.now();
+      const shell = this.activityShells.get(messageId) ?? {};
+      shell.finishedAt = Date.now();
+      shell.threadName = threadName || queueConfirmation?.threadName || shell.threadName;
+      this.activityShells.set(messageId, shell);
       const bare = options?.bare === true;
+      const status: ExecutionStatus | undefined = bare ? (success ? undefined : 'notSent')
+        : queueConfirmation ? 'waiting' : options?.skippedBeforeAdmission ? 'skipped'
+        : options?.interrupted ? 'interrupted' : success ? 'completed'
+        : options?.requestCancelled ? 'stopped' : 'failed';
       // File offers can race with delivery. Only a completed, non-bare reply can
       // host the panel, including offers received after the final card is sent.
       const reserveFiles = !bare && !!this.inlineFiles;
       // Build completion note
       let noteContent = queueConfirmation ? '⏳ Awaiting queue confirmation'
-        : options?.skippedBeforeAdmission ? '⏭️ Skipped without execution' : success ? '✅ Completed' : '❌ Failed';
+        : status === 'skipped' ? '⏭️ Skipped without execution' : status === 'interrupted' ? 'Connection interrupted'
+        : status === 'stopped' ? 'Request stopped' : success ? '✅ Completed' : '❌ Failed';
       if (sessionAbbr) {
         noteContent += ` · Session: ${sessionAbbr}`;
       }
 
-      // A bare finalize (interactive settings cards) renders exactly the given
-      // elements: no header/footer/thread-switch rows, so later patches owned by
-      // the settings controller replace the whole body without a visual jump.
-      const headerElements = bare ? [] : this.createResponseHeaderElements(threadName || 'Resolving thread...', cwd, this.cardSource(messageId));
+      // Menus own the whole body. An unsent notice also omits the footer and controls
+      // but explicitly replaces the processing header, without repeating the input.
+      const headerElements = bare ? [] : this.createResponseHeaderElements(shell.threadName || 'Resolving thread...', cwd, this.cardSource(messageId));
       const finalElements: any[] = [...headerElements];
       const footerElements: any[] = bare ? [] : [{ tag: 'markdown', ...(reserveFiles ? { element_id: ASSISTANT_FOOTER_ID } : {}), content: noteContent }];
       const metadataElement = !bare && !queueConfirmation ? createExecutionMetadataElement(executionMetadata) : null;
@@ -2341,7 +2438,7 @@ Examples:
         };
         if (source && this.threadManager) {
           const minimum = cardNodes(sourceElements()) + 18;
-          const budget = this.cardNodeLimit(reserveFiles);
+          const budget = this.cardNodeLimit(reserveFiles, true);
           adaptive = this.threadManager.responseControls(source.openId, source.deviceId, sourceElements,
             Math.max(minimum, Math.min(100, budget - cardNodes(finalElements))),
             Math.max(Buffer.byteLength(JSON.stringify(sourceElements())) + 2000,
@@ -2359,7 +2456,7 @@ Examples:
       // Reuse streaming update logic: only create cards, never delete.
       // Repack changed previews and clear obsolete tool copies without retracting messages.
       const chunks = await this.deliverStreamingMessage(messageId, finalElements, openId, headerElements, {
-        trailingElements: [...footerElements, ...queueElements, ...threadSwitchElements],
+        status, trailingElements: [...footerElements, ...queueElements, ...threadSwitchElements],
         keepCompletionWithBody: !bare && !queueConfirmation, reserveFiles, current: options?.current,
       });
       if (!chunks || (options?.current && !await options.current())) {
@@ -2397,6 +2494,7 @@ Examples:
       if (!bare && threads?.length && lastCardId) {
         const baseElements = chunks[lastChunkIndex].filter((element) => !threadSwitchElements.includes(element));
         this.threadSwitchCardState.set(lastCardId, {
+          header: status && executionHeader(shell.threadName, status),
           baseElements: this.plainTextCards.get(messageId)?.has(lastChunkIndex) ? plainTextCard(baseElements) : baseElements,
           threads,
           activeThreadId, sourceDeviceId: source?.deviceId,
@@ -2405,16 +2503,12 @@ Examples:
         });
         if (adaptive) await this.threadManager!.bindResponse(adaptive.token, lastCardId, (controls, current) =>
           this.patchAdaptiveControls(lastCardId, messageId, controls, reserveFiles, current), {
-            nodes: this.cardNodeLimit(reserveFiles) - this.countTaggedNodes(baseElements, true),
-            bytes: this.cardByteLimit(reserveFiles) - this.cardByteLength(baseElements) - 1,
+            nodes: this.cardNodeLimit(reserveFiles, true) - this.countTaggedNodes(baseElements, true),
+            bytes: this.cardByteLimit(reserveFiles, true) - this.cardByteLength(baseElements) - 1,
           }, order);
       }
 
-      // Clean up tracking state
-      this.messageChains.delete(messageId);
-      this.cardContentHashes.delete(messageId);
-      this.plainTextCards.delete(messageId);
-      this.toolPageRemainders.delete(messageId);
+      this.releaseExecutionCard(messageId);
 
       return true;
     } catch (error: any) {
@@ -2452,7 +2546,9 @@ Examples:
   private createResponseHeaderElements(threadName?: string, cwd?: string, source?: { openId: string; deviceId: string }): any[] {
     const headerParts: string[] = [];
     if (source) headerParts.push(`Device: ${escapeCardSource(this.sourceLabel(source.openId, source.deviceId))}`);
-    if (threadName) {
+    // Keep the full name available if the title is abbreviated. Legacy cards without
+    // a device source still need a stable metadata row for continuation layout.
+    if (threadName && (!source || Array.from(threadName).length > 40)) {
       headerParts.push(`🧵 **${escapeCardSource(threadName)}**`);
     }
     if (cwd) {
@@ -2462,7 +2558,7 @@ Examples:
       headerParts.push(!/[`<>\r\n]/.test(formattedCwd) ? `📂 \`${formattedCwd}\`` : `📂 ${escapeCardSource(formattedCwd)}`);
     }
     return headerParts.length > 0
-      ? [{ tag: 'markdown', content: headerParts.join('  ·  ') }, { tag: 'hr' }]
+      ? [{ tag: 'markdown', ...(source && { text_size: 'notation' }), content: headerParts.join('  ·  ') }, { tag: 'hr' }]
       : [];
   }
 
@@ -2506,9 +2602,9 @@ Examples:
       const state = this.threadSwitchCardState.get(cardId);
       if (!state) throw new Error('This reply view expired. Reopen /thread.');
       const elements = [...state.baseElements, ...controls];
-      if (this.countTaggedNodes(elements, true) > this.cardNodeLimit(reserveFiles)
-        || this.cardByteLength(elements) > this.cardByteLimit(reserveFiles)) throw new Error('Open /thread for more device controls.');
-      const content = JSON.stringify({ schema: '2.0', body: { elements: limitCardTables(elements) } });
+      if (this.countTaggedNodes(elements, true) > this.cardNodeLimit(reserveFiles, true)
+        || this.cardByteLength(elements) > this.cardByteLimit(reserveFiles, true)) throw new Error('Open /thread for more device controls.');
+      const content = JSON.stringify({ schema: '2.0', header: state.header, body: { elements: limitCardTables(elements) } });
       await this.sendCardRequest(content, async body => {
         const result = await this.patchAssistantCard(cardId, rootId, body, current && (async () => current()));
         if (result?.code !== 0) throw new Error('Reply controls update was not confirmed. Reopen /thread.');
@@ -2534,7 +2630,7 @@ Examples:
         ...this.createThreadSwitchElements(state.threads, !state.sourceDeviceId || state.sourceDeviceId === deviceId ? newActiveThreadId : undefined,
           state.replyLabel, [], true, state.replyThreadId),
       ];
-      const response = await this.sendCardRequest(JSON.stringify({ schema: '2.0', body: { elements: updatedElements } }), async content => {
+      const response = await this.sendCardRequest(JSON.stringify({ schema: '2.0', header: state.header, body: { elements: updatedElements } }), async content => {
         const result = await this.patchAssistantCard(cardMessageId, rootId, content);
         if (result?.code === 0) this.workerContexts?.remember(cardMessageId, rootId, content);
         return result;
@@ -3003,7 +3099,10 @@ Examples:
           }
         }
         for (const [id, state] of this.activityShells) {
-          if (state.finishedAt !== undefined && state.finishedAt < cutoff) this.activityShells.delete(id);
+          if ((state.finishedAt ?? state.updatedAt ?? 0) < cutoff && !this.messageLocks.has(id)) {
+            this.releaseExecutionCard(id);
+            this.activityShells.delete(id);
+          }
         }
       }, 60 * 60 * 1000); // every hour
     } catch (error) {
