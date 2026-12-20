@@ -1523,6 +1523,108 @@ describe('MessageHandler', () => {
   });
 
   describe('status command', () => {
+    const query = (content: string, messageId = content) => ctx.handler.handleMessage({
+      type: 'command', messageId, content, isSlashCommand: true, openId: 'owner', timestamp: Date.now(),
+    });
+    const lastResponse = () => ctx.mockWsClient.send.mock.calls.at(-1)?.[0];
+
+    it.each(['claude', 'codex', 'agy', 'pi', 'opencode', 'kimi', 'zcode', 'dsh'] as const)(
+      'reads %s diagnostics without sending input or querying the live session', async backend => {
+        vi.mocked(ctx.mockThreadPool.getBackendKey).mockReturnValue(backend);
+        const executor = ctx.mockExecutor;
+        executor.getSessionId = () => 'active-session';
+        executor.getAccountUsage = vi.fn();
+        executor.getContextUsage = vi.fn();
+        executor.isWaitingInput = () => true;
+        executor.sendInput = vi.fn(() => true);
+        executor.requiresAuthenticatedInput = () => backend === 'agy';
+        vi.mocked(ctx.mockThreadPool.isThreadBusy).mockReturnValue(true);
+        const raw = ctx.handler as any;
+        raw.currentOpenId = 'original-recipient';
+        for (const content of ['/status', '  /context  ']) {
+          await query(content);
+          expect(lastResponse()).toMatchObject({ success: true, messageId: content, openId: 'owner',
+            output: expect.stringContaining('State: waiting for input') });
+          expect(lastResponse().output).toContain('Backend: ' + backend);
+          if (content === '/status') expect(lastResponse().output).toContain('(waiting for input, backend:');
+          expect(lastResponse().output).toContain('pending work');
+        }
+        expect(lastResponse().output).toContain('Session: active-session');
+        expect(raw.currentOpenId).toBe('original-recipient');
+        expect(executor.sendInput).not.toHaveBeenCalled();
+        expect(executor.execute).not.toHaveBeenCalled();
+        expect(executor.getAccountUsage).not.toHaveBeenCalled();
+        expect(executor.getContextUsage).not.toHaveBeenCalled();
+        expect(ctx.mockWsClient.trackTask).not.toHaveBeenCalled();
+        expect(ctx.mockThreadPool.setThreadBusy).not.toHaveBeenCalled();
+      });
+
+    it('does not route an inspection to any of several waiting workers', async () => {
+      const delegation = (ctx.handler as any).delegation;
+      vi.spyOn(delegation, 'hasAmbiguousInput').mockReturnValue(true);
+      await query('/status');
+      expect(lastResponse()).toMatchObject({ success: true, output: expect.stringContaining('waiting for input') });
+      await query('/context');
+      expect(lastResponse().success).toBe(true);
+      await query('/status extra');
+      expect(lastResponse()).toMatchObject({ success: false, error: expect.stringContaining('Multiple workers') });
+    });
+
+    it('preserves status when an optional usage read takes time and excludes automatic upgrades during the read', async () => {
+      let finish!: (usage: string) => void;
+      ctx.mockExecutor.getAccountUsage = vi.fn(() => new Promise<string>(resolve => { finish = resolve; }));
+      const operation = query('/status', 'slow-read');
+      await vi.waitFor(() => expect(ctx.mockExecutor.getAccountUsage).toHaveBeenCalledOnce());
+      try {
+        expect(ctx.handler.tryBeginAutomaticUpdate()).toBe(false);
+        await query('/status', 'second-read');
+        expect(lastResponse()).toMatchObject({ success: true, messageId: 'second-read', output: expect.stringContaining('State: idle') });
+        expect(ctx.mockExecutor.getAccountUsage).toHaveBeenCalledOnce();
+      } finally {
+        finish('Sample usage');
+        await operation;
+      }
+      expect(lastResponse().output).toContain('Sample usage');
+      expect(ctx.mockThreadPool.setThreadBusy).not.toHaveBeenCalled();
+      expect(ctx.handler.tryBeginAutomaticUpdate()).toBe(true);
+    });
+
+    it('drops a delayed usage result after disconnect even when the same owner reconnects', async () => {
+      let finish!: (usage: string) => void;
+      ctx.mockExecutor.getAccountUsage = vi.fn(() => new Promise<string>(resolve => { finish = resolve; }));
+      const operation = query('/status', 'before-disconnect');
+      await vi.waitFor(() => expect(ctx.mockExecutor.getAccountUsage).toHaveBeenCalledOnce());
+      ctx.mockWsClient.onClose.mock.calls[0][0]();
+      await ctx.handler.handleMessage({ type: 'binding_confirm', data: { success: true }, timestamp: Date.now() } as any);
+      finish('Sample usage');
+      await operation;
+      expect(ctx.mockWsClient.send).not.toHaveBeenCalledWith(expect.objectContaining({
+        type: 'response', messageId: 'before-disconnect',
+      }));
+      expect((ctx.handler as any).messageOpenIds.has('before-disconnect')).toBe(false);
+      await query('/context', 'after-reconnect');
+      expect(lastResponse()).toMatchObject({ success: true, messageId: 'after-reconnect' });
+    });
+
+    it('keeps an otherwise idle confirmation pending without requesting live account usage', async () => {
+      ctx.mockExecutor.getAccountUsage = vi.fn();
+      const pending = (ctx.handler as any).pendingQueueConfirmations;
+      pending.set('pending', { info: { threadId: 'default-thread-id', expiresAt: Date.now() + 60000 } });
+      try {
+        await query('/status');
+        expect(lastResponse().output).toContain('0 confirmed, 1 awaiting confirmation');
+        expect(pending.has('pending')).toBe(true);
+        expect(ctx.mockExecutor.getAccountUsage).not.toHaveBeenCalled();
+      } finally { pending.delete('pending'); }
+    });
+
+    it('keeps local context available after a native usage failure', async () => {
+      ctx.mockExecutor.getContextUsage = vi.fn().mockRejectedValue(new Error('Unavailable'));
+      await query('/context');
+      expect(lastResponse()).toMatchObject({ success: true, output: expect.stringContaining('State: idle') });
+      expect(ctx.mockThreadPool.setThreadError).not.toHaveBeenCalled();
+    });
+
     it('should handle /status command', async () => {
       await ctx.handler.handleMessage({ type: 'command', messageId: 'msg-123', content: '/status', timestamp: Date.now() });
 

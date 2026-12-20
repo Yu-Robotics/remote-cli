@@ -13,6 +13,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 - Corrected deployment, protocol, security, backend-switching, and release instructions; marked superseded plans and test reports as historical.
 
+## [1.6.353] - 2026-12-20
+
+### Changed
+- Allow `/status` and `/context` to read the current thread and queue locally while a task is running or waiting for input. Keep these queries from being consumed as answers, marking an idle thread as running, or clearing the previous error state. Busy queries may omit live backend usage.
+- Keep `/model` and `/effort` controls and previews unchanged.
+
 ## [1.6.352] - 2026-12-20
 
 ### Changed

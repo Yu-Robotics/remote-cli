@@ -535,7 +535,54 @@ describe('managed conversation recovery', () => {
     } finally { vi.mocked(executor.destroy).mockResolvedValue(undefined); }
   });
 
-  it.each(['Ordinary request', '/status'])('finishes an invalidated %s waiting for abort cleanup exactly once', async content => {
+  it.each(['/status', '/context'])('preserves idle, error and paused states when reading %s', async query => {
+    const update = vi.spyOn(manager, 'updateThread');
+    const busy = vi.spyOn(pool, 'setThreadBusy');
+    const before = manager.getDefaultThread().lastActiveAt;
+    await command(query, 'idle');
+    expect(response('idle').output).toContain('State: idle');
+    expect(response('idle').output).not.toContain('running');
+
+    pool.setThreadError(threadId, true);
+    const raw = handler as any;
+    const queued = [{ threadId, messageId: 'next', content: 'Do not echo this prompt' }];
+    raw.threadQueues.set(threadId, queued);
+    raw.pausedQueues.add(threadId);
+    raw.pendingQueueConfirmations.set('valid', { info: { threadId, expiresAt: Date.now() + 60000 }, command: queued[0] });
+    raw.pendingQueueConfirmations.set('expired', { info: { threadId, expiresAt: 0 }, command: queued[0] });
+    raw.hostWaiters.set(threadId, [{ cancel: vi.fn() }]);
+    const next = vi.spyOn(raw, 'startNextQueuedCommand');
+    await command(query, 'paused');
+    expect(response('paused').output).toContain('State: error');
+    expect(response('paused').output).toContain('1 confirmed, 1 awaiting confirmation, 1 scheduled waiting');
+    expect(response('paused').output).toContain('Queue paused');
+    expect(response('paused').output).not.toContain(queued[0].content);
+    expect(pool.getStatus(threadId)).toBe('error');
+    expect(raw.pausedQueues.has(threadId)).toBe(true);
+    expect(raw.threadQueues.get(threadId)).toEqual(queued);
+    expect(raw.pendingQueueConfirmations.size).toBe(2);
+    expect(next).not.toHaveBeenCalled();
+    expect(busy).not.toHaveBeenCalled();
+    expect(update).not.toHaveBeenCalled();
+    expect(manager.getDefaultThread().lastActiveAt).toBe(before);
+    expect(executor.execute).not.toHaveBeenCalled();
+  });
+
+  it.each(['/status', '/context'])('reads a cold paused thread without initializing any executor for %s', async query => {
+    await manager.updateThread(threadId, { backend: 'agy', models: { agy: 'saved' } });
+    const raw = handler as any;
+    raw.pausedQueues.add(threadId);
+    raw.threadQueues.set(threadId, [{ threadId, messageId: 'next', content: 'Continue' }]);
+    const create = vi.spyOn(pool, 'getExecutor');
+    await command(query);
+    expect(response(query)).toMatchObject({ success: true, cwd: home, output: expect.stringContaining('State: idle') });
+    expect(response(query).output).toContain('Queue paused');
+    expect(response(query).output).toContain('saved (configured, native confirmation pending)');
+    expect(create).not.toHaveBeenCalled();
+    expect(pool.getExistingExecutor(threadId)).toBeUndefined();
+  });
+
+  it.each(['Ordinary request', '/status', '/context'])('finishes an invalidated %s waiting for abort cleanup exactly once', async content => {
     const cleanup = deferred<void>();
     (handler as any).abortOperations.set(threadId, cleanup.promise);
     const original = command(content, 'waiting-for-abort');

@@ -252,6 +252,53 @@ describe('delegation in the existing thread workflow', () => {
     expect(fs.existsSync(path.join(home, '.remote-cli', 'delegation'))).toBe(false);
   });
 
+  it('keeps status and context outside a running queued turn and preserves FIFO delivery', async () => {
+    const threadId = threads.getDefaultThread().id;
+    await threads.updateThread(threadId, { delegation: false });
+    const first = signal(), second = signal();
+    let finishFirst!: (result: ExecuteResult) => void;
+    let finishSecond!: (result: ExecuteResult) => void;
+    main.execute.mockImplementationOnce(() => heldResult(resolve => { finishFirst = resolve; first.resolve(); }))
+      .mockImplementationOnce(() => heldResult(resolve => { finishSecond = resolve; second.resolve(); }));
+    main.getAccountUsage = vi.fn();
+    main.getContextUsage = vi.fn();
+    const active = handler.handleMessage(message('parent', 'First task'));
+    await observe('first task started', first.promise, active);
+    for (const id of ['second', 'third']) {
+      await handler.handleMessage(message(id, id));
+      await handler.handleMessage(message('confirm-' + id, '/queue confirm ' + responseFor(id).queueConfirmation.id));
+    }
+    finishFirst({ success: true });
+    await active;
+    await phases.run('second task started', () => second.promise);
+    await handler.handleMessage(message('fourth', 'Awaiting a decision'));
+    const before = threads.getDefaultThread().lastActiveAt;
+    const update = vi.spyOn(threads, 'updateThread');
+    for (const command of ['/status', '/context']) {
+      await handler.handleMessage({ ...message(command, command), isSlashCommand: true });
+      const response = responseFor(command);
+      expect(response).toMatchObject({ success: true, threadId, openId: 'owner' });
+      expect(response.output).toContain('State: running');
+      expect(response.output).toContain('Queue: 1 confirmed, 1 awaiting confirmation');
+      expect(response.output).not.toContain('Awaiting a decision');
+      expect(pool.getStatus(threadId)).toBe('running');
+      expect(socket.trackTask).not.toHaveBeenCalledWith(expect.objectContaining({ messageId: command }));
+    }
+    expect(update).not.toHaveBeenCalled();
+    expect(threads.getDefaultThread().lastActiveAt).toBe(before);
+    expect(main.getAccountUsage).not.toHaveBeenCalled();
+    expect(main.getContextUsage).not.toHaveBeenCalled();
+    expect(main.execute).toHaveBeenCalledTimes(2);
+    await handler.handleMessage(message('confirm-fourth', '/queue confirm ' + responseFor('fourth').queueConfirmation.id));
+    finishSecond({ success: true });
+    await phases.run('queue drained', () => sent(value => value.type === 'response' && value.messageId === 'fourth' && value.success));
+    expect(main.execute.mock.calls.map(([prompt]: string[]) => prompt))
+      .toEqual(['First task', 'second', 'third', 'Awaiting a decision']);
+    expect(socket.send.mock.calls.map(([value]: any[]) => value).filter((v: any) => v.type === 'queue_started')
+      .map((v: any) => v.messageId)).toEqual(['second', 'third', 'fourth']);
+    expect(responseFor('second').success).toBe(true);
+  });
+
   it('reports each thread delegation setting without initializing delegation', async () => {
     const delegatedThread = await threads.createThread('delegated', home);
     await threads.updateThread(delegatedThread.id, { delegation: true });
@@ -717,6 +764,11 @@ describe('delegation in the existing thread workflow', () => {
     const active = phases.track(() => handler.handleMessage(message('parent', 'Choose')));
     await observe('worker question delivered', sent(value => value.messageId === 'parent' && value.chunk?.includes('Choose A or B')), active);
     expect(socket.send.mock.calls.some(([value]: any[]) => value.chunk?.includes('Choose A or B'))).toBe(true);
+    for (const command of ['/status', '/context']) {
+      await handler.handleMessage({ ...message(command, command), isSlashCommand: true });
+      expect(responseFor(command)).toMatchObject({ success: true, output: expect.stringContaining('State: waiting for input') });
+      expect(worker.sendInput).not.toHaveBeenCalled();
+    }
     await handler.handleMessage(message('input', 'A'));
     await active;
     expect(worker.sendInput).toHaveBeenCalledWith('A');

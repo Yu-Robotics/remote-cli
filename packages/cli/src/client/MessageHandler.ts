@@ -26,7 +26,7 @@ import { FEISHU_MESSAGE_CLOCK_SKEW_MS, FEISHU_MESSAGE_MAX_AGE_MS, IncomingMessag
 import { ThreadExecutorPool } from '../thread/ThreadExecutorPool';
 import { ThreadManager } from '../thread/ThreadManager';
 import { ThreadActivity, type ActiveThread } from './ThreadActivity';
-import { DEFAULT_THREAD_NAME } from '../thread/types';
+import { DEFAULT_THREAD_NAME, type Thread } from '../thread/types';
 import { isDelegationEnabled } from '../thread/DelegationSettings';
 import type { AgyHumanConfirmation, ExecuteOptions, ExecuteResult, ExecutorContextUsage, ExecutorGoalRunRequest, IExecutor, SteerResult } from '../executor/IExecutor';
 import type { ManagedToolConnection } from '../managed/contract';
@@ -226,13 +226,17 @@ function readPiBinding(threadId: string): PiBindingState | undefined {
   }
 }
 
-function modelDescription(backend: string, executor: IExecutor, configured?: string): string {
+function modelDescription(backend: string, executor: IExecutor | undefined, configured?: string): string {
   if (backend === 'agy') {
-    const meta = executor.getExecutionMetadata?.();
+    const meta = executor?.getExecutionMetadata?.();
     if (meta?.modelSource === 'reported' && meta.model) return `${meta.model} (native)`;
-    if (meta?.model || configured || executor.getSessionId?.()) return `${meta?.model ?? configured ?? 'backend default'} (configured, native confirmation pending)`;
+    if (meta?.model || configured || executor?.getSessionId?.()) return `${meta?.model ?? configured ?? 'backend default'} (configured, native confirmation pending)`;
   }
   return configured ?? 'backend default';
+}
+
+function isThreadQuery(command: string): command is '/status' | '/context' {
+  return command === '/status' || command === '/context';
 }
 
 export class MessageHandler {
@@ -288,6 +292,7 @@ export class MessageHandler {
     piBinding: threadId => readPiBinding(threadId),
   });
   private readonly activeThreadOperations = new Map<string, ActiveThreadOperation>();
+  private activeUsageReads = 0;
   private readonly conversationRevisions = new Map<string, number>();
   private readonly cancelledOperations = new Set<symbol>();
   private readonly coordinatorPreparations = new Map<string, Promise<void>>();
@@ -684,6 +689,7 @@ export class MessageHandler {
       || this.pendingQueueConfirmations.size > 0
       || this.deletingThreads.size > 0
       || this.activeThreadOperations.size > 0
+      || this.activeUsageReads > 0
       || this.abortOperations.size > 0
       || this.scheduleManagement.size > 0 || this.schedules && !this.schedules.canRestartWithoutActiveWork()
       || this.threadManager.listThreads().some(thread => this.settingsAdmission.isBlocked(thread.id)
@@ -730,7 +736,8 @@ export class MessageHandler {
   private async handleCommandMessage(message: IncomingMessage, fileOrder?: number): Promise<void> {
     const threadId = message.threadId ?? this.threadManager.getDefaultThread().id;
     const content = message.content?.trim() ?? '';
-    const queueInput = !content.startsWith('/') || /^\/queue(?:\s|$)/.test(content);
+    const query = isThreadQuery(content);
+    const checkBinding = query || !content.startsWith('/') || /^\/queue(?:\s|$)/.test(content);
     const receivedEpoch = this.imageConnectionEpoch;
     const routeRevision = this.humanRouteRevision;
     const binding = this.scheduleBinding;
@@ -743,7 +750,7 @@ export class MessageHandler {
         && !!this.authenticatedRegistration && source.registrationId === this.authenticatedRegistration
         && binding.epoch === source.bindingEpoch;
     };
-    const routeCurrent = () => (!message.humanSource || humanRouteCurrent()) && (!queueInput || (!this.queueAwaitingRegistration && receivedEpoch === this.imageConnectionEpoch
+    const routeCurrent = () => (!message.humanSource || humanRouteCurrent()) && (!checkBinding || (!this.queueAwaitingRegistration && receivedEpoch === this.imageConnectionEpoch
       && (!this.scheduleBinding || this.scheduleBinding.openId === message.openId)));
     if (!routeCurrent()) return;
     const failExpired = () => this.sendResponse(message.messageId, threadId,
@@ -861,7 +868,7 @@ export class MessageHandler {
       }
     } catch (error) {
       if (sourceCurrent() && !admissionCancelled) this.sendResponse(message.messageId, threadId,
-        { success: false, error: error instanceof Error ? error.message : 'Command admission failed.' }, clearing);
+        { success: false, error: error instanceof Error ? error.message : 'Command admission failed.' }, clearing || query);
     } finally {
       // Native readers retain their exclusion while settling, but an invalidated
       // request that never acquired an operation still needs a terminal response.
@@ -869,7 +876,7 @@ export class MessageHandler {
         if (routeCurrent() && this.messageOpenIds.has(message.messageId)) failExpired();
         this.messageOpenIds.delete(message.messageId);
       } else if (!admissionCurrent()) cancelAdmission();
-      if (this.hostWaiters.has(threadId)) void this.startNextQueuedCommand(threadId);
+      if (!query && this.hostWaiters.has(threadId)) void this.startNextQueuedCommand(threadId);
     }
   }
 
@@ -877,9 +884,13 @@ export class MessageHandler {
     humanRouteCurrent = admissionCurrent): Promise<void> {
     const { messageId, content, attachments, workingDirectory, openId, isSlashCommand, threadId } = message;
 
-    this.currentOpenId = openId;
+    const settingsCommand = content?.trim() ?? '';
+    const query = isThreadQuery(settingsCommand);
     this.messageOpenIds.set(message.messageId, openId);
-    this.notificationAdapter.setCurrentOpenId(openId);
+    if (!query) {
+      this.currentOpenId = openId;
+      this.notificationAdapter.setCurrentOpenId(openId);
+    }
 
     // Resolve target thread — fall back to default if not specified
     const thread = threadId
@@ -904,7 +915,6 @@ export class MessageHandler {
       return;
     }
 
-    const settingsCommand = content?.trim() ?? '';
     if (/^\/schedule(?:\s|$)/.test(settingsCommand)) {
       await this.handleScheduleCommand(message, resolvedThreadId);
       return;
@@ -956,10 +966,31 @@ export class MessageHandler {
       return;
     }
 
+    const goalCommand = parseGoalCommand(settingsCommand);
+    const abortOperation = !goalCommand && this.abortOperations.get(resolvedThreadId);
+    if (abortOperation) {
+      this.sendStreamChunk(messageId, resolvedThreadId, '⏳ Waiting for the current abort to finish...\n');
+      await abortOperation;
+      if (!admissionCurrent()) return;
+      if (this.isDestroyed) {
+        this.sendResponse(messageId, resolvedThreadId, {
+          success: false,
+          error: 'Message handler stopped while waiting for abort cleanup.',
+        }, true);
+        return;
+      }
+    }
+
+    // Queries have their own reply. They must never answer a pending question,
+    // replace the active turn, or change the thread state they are inspecting.
+    if (query) {
+      if (admissionCurrent()) await this.handleThreadQuery(messageId, thread, settingsCommand, admissionCurrent);
+      return;
+    }
+
     let executor = this.threadPool.getExecutor(resolvedThreadId);
     this.sendStreamContext(messageId, resolvedThreadId, executor);
 
-    const goalCommand = parseGoalCommand(settingsCommand);
     let goalRequest: ExecutorGoalRunRequest | undefined;
     if (goalCommand) {
       if (goalCommand.kind === 'invalid' || goalCommand.kind === 'help') {
@@ -1003,20 +1034,6 @@ export class MessageHandler {
         return;
       }
       goalRequest = goalCommand.request;
-    }
-
-    const abortOperation = this.abortOperations.get(resolvedThreadId);
-    if (abortOperation) {
-      this.sendStreamChunk(messageId, resolvedThreadId, '⏳ Waiting for the current abort to finish...\n');
-      await abortOperation;
-      if (!admissionCurrent()) return;
-      if (this.isDestroyed) {
-        this.sendResponse(messageId, resolvedThreadId, {
-          success: false,
-          error: 'Message handler stopped while waiting for abort cleanup.',
-        });
-        return;
-      }
     }
 
     if (!admissionCurrent()) return;
@@ -1485,6 +1502,85 @@ export class MessageHandler {
     return active;
   }
 
+  /** Read thread and queue state without acquiring a turn or draining its queue. */
+  private async handleThreadQuery(messageId: string, thread: Thread, command: '/status' | '/context',
+    current: () => boolean): Promise<void> {
+    const id = thread.id;
+    const backend = this.threadPool.getBackendKey(id);
+    const existing = this.threadPool.getExistingExecutor(id);
+    const waitingForInput = () => existing?.isWaitingInput?.() || existing?.hasStructuredInput?.()
+      || this.delegation.hasUserRequest(id) || this.delegation.hasAmbiguousInput(id) || !!this.delegation.waitingExecutor(id)
+      || [...this.pendingApprovalCards.values()].some(({ request }) => request.threadId === id);
+    const localOnly = waitingForInput() || this.settingsBusy(id, messageId) || this.activeThreadOperations.has(id)
+      || this.hostWaiters.has(id) || this.hostOccurrences.has(id) || this.pausedQueues.has(id)
+      || this.scheduleManagement.has(id) || this.pendingGoalActivations.has(id) || existing?.isGoalRunning?.()
+      || existing?.hasActiveNativeScheduledOccurrence?.() || existing?.hasPendingCancellation?.()
+      || existing?.hasPendingSettingsChange?.() || existing?.hasPendingScheduleMutation?.();
+    const executor = existing ?? (localOnly ? undefined : this.threadPool.getExecutor(id));
+    if (executor) this.sendStreamContext(messageId, id, executor);
+
+    // Some adapters start a helper or contact the live session for usage.
+    // Keep those optional reads out of busy threads, including paused queues.
+    let account: string | undefined;
+    let usage: ExecutorContextUsage | null = null;
+    if (!localOnly && executor) {
+      this.activeUsageReads++;
+      try {
+        if (command === '/status' && executor.getAccountUsage) account = (await executor.getAccountUsage())?.trim();
+        if (command === '/context' && executor.getContextUsage) usage = await executor.getContextUsage();
+      } catch {
+        console.warn(`[MessageHandler] ${backend} usage unavailable for ${command}`);
+      } finally {
+        this.activeUsageReads--;
+      }
+    }
+    if (!current()) return;
+    if (this.isDestroyed) {
+      this.sendResponse(messageId, id, { success: false, error: 'The client stopped during the query.' }, true);
+      return;
+    }
+
+    const threads = this.threadPool.getSummaries();
+    const waiting = waitingForInput();
+    const status = waiting ? 'waiting for input' : threads.find(t => t.id === id)?.status ?? 'idle';
+    const queued = this.threadQueues.get(id)?.length ?? 0;
+    const now = Date.now();
+    const pending = [...this.pendingQueueConfirmations.values()]
+      .filter(({ info }) => info.threadId === id && info.expiresAt > now).length;
+    const scheduled = this.hostWaiters.get(id)?.length ?? 0;
+    const model = thread.models?.[backend] ?? (backend === 'claude' ? thread.model : undefined);
+    const lines = [
+      command === '/status' ? '📊 Status:' : '🧠 Context:',
+      `- Thread: ${thread.name}`,
+      `- State: ${status}`,
+      `- Queue: ${queued} confirmed, ${pending} awaiting confirmation${scheduled ? `, ${scheduled} scheduled waiting` : ''}`,
+      ...(this.pausedQueues.has(id) ? ['- Queue paused after a failed task. Use /queue continue to resume.'] : []),
+      `- Backend: ${backend}`,
+      `- Model: ${modelDescription(backend, executor, model)}`,
+      `- Reasoning effort: ${thread.efforts?.[backend] ?? 'auto'}`,
+      `- Working Directory: ${executor?.getCurrentWorkingDirectory() ?? thread.workingDirectory}`,
+    ];
+    if (command === '/status') {
+      lines.push(`- Delegation: ${isDelegationEnabled(thread) ? 'on' : 'off'} (current thread)`,
+        `- Directory browser and image roots: ${this.directoryGuard.getAllowedDirectories().join(', ') || 'none configured'}`,
+        '- Connection: Active', '- Threads:');
+      for (const t of threads) {
+        const count = this.threadQueues.get(t.id)?.length ?? 0;
+        const suffix = (count ? `, queue: ${count}` : '') + (this.pausedQueues.has(t.id) ? ', paused' : '');
+        const label = t.id === id ? status : t.status;
+        const icon = label === 'waiting for input' ? '⏳' : label === 'running' ? '🔄' : label === 'error' ? '❌' : '✅';
+        lines.push(`  • ${t.name} ${icon} (${label}, backend: ${t.backend ?? 'claude'}${suffix})`);
+      }
+      if (account) lines.push('', `💳 Plan usage (${backendDisplayName(backend)}):`, account);
+      else if (localOnly && executor?.getAccountUsage) lines.push('', 'Live account usage was not queried while the thread has pending work.');
+    } else {
+      lines.push(`- Session: ${executor?.getSessionId?.() ?? 'not started'}`,
+        localOnly && executor?.getContextUsage ? '- Token usage: live lookup skipped while the thread has pending work.' : formatContextUsage(usage));
+      if (!localOnly) lines.push('', 'Use /compact to reduce conversation context or /clear to start a fresh context.');
+    }
+    this.sendResponse(messageId, id, { success: true, output: lines.join('\n') }, true);
+  }
+
   /**
    * Handle status query
    */
@@ -1738,79 +1834,6 @@ export class MessageHandler {
         ? { success: true, output: control.getSandboxStatus() }
         : await control.configureSandbox(trimmed.slice('/sandbox'.length).trim());
       this.sendResponse(messageId, threadId, result);
-      return true;
-    }
-
-    if (trimmed === '/status') {
-      const cwd = executor.getCurrentWorkingDirectory();
-      const allowedDirs = this.directoryGuard.getAllowedDirectories();
-      const threads = this.threadPool.getSummaries();
-      const thread = this.threadManager.getThread(threadId);
-      const backend = this.threadPool.getBackendKey(threadId);
-      const model = thread?.models?.[backend] ?? (backend === 'claude' ? thread?.model : undefined);
-      const effort = thread?.efforts?.[backend] ?? 'auto';
-      const threadList = threads
-        .map(t => {
-          const queued = this.threadQueues.get(t.id)?.length ?? 0;
-          const queueSuffix = queued > 0 ? `, queue: ${queued}` : '';
-          return `  • ${t.name}${t.status === 'running' ? ' 🔄' : t.status === 'error' ? ' ❌' : ' ✅'} (${t.status}, backend: ${t.backend ?? 'claude'}${queueSuffix})`;
-        })
-        .join('\n');
-      let accountUsage: string | null = null;
-      if (typeof executor.getAccountUsage === 'function') {
-        try {
-          accountUsage = (await executor.getAccountUsage())?.trim() || null;
-        } catch (error) {
-          console.warn(`[MessageHandler] Failed to query ${backend} account usage`, error);
-        }
-      }
-      const accountUsageSection = accountUsage
-        ? `\n\n💳 Plan usage (${backendDisplayName(backend)}):\n${accountUsage}`
-        : '';
-
-      this.sendResponse(messageId, threadId, {
-        success: true,
-        output: `📊 Status:
-- Thread: ${thread?.name ?? threadId}
-- Backend: ${backend}
-- Delegation: ${isDelegationEnabled(thread) ? 'on' : 'off'} (current thread)
-- Model: ${modelDescription(backend, executor, model)}
-- Reasoning effort: ${effort}
-- Working Directory: ${cwd}
-- Directory browser and image roots: ${allowedDirs.join(', ') || 'none configured'}
-- Connection: Active
-- Threads:\n${threadList}${accountUsageSection}`,
-      });
-      return true;
-    }
-
-    if (trimmed === '/context') {
-      const thread = this.threadManager.getThread(threadId);
-      const backend = this.threadPool.getBackendKey(threadId);
-      const model = thread?.models?.[backend] ?? (backend === 'claude' ? thread?.model : undefined);
-      const effort = thread?.efforts?.[backend] ?? 'auto';
-      const sessionId = typeof executor.getSessionId === 'function' ? executor.getSessionId() : null;
-      const contextUsage = typeof executor.getContextUsage === 'function'
-        ? await executor.getContextUsage()
-        : null;
-      const queued = this.threadQueues.get(threadId)?.length ?? 0;
-      const pending = Array.from(this.pendingQueueConfirmations.values())
-        .filter((confirmation) => confirmation.info.threadId === threadId).length;
-      const usageLines = formatContextUsage(contextUsage);
-      this.sendResponse(messageId, threadId, {
-        success: true,
-        output: `🧠 Context:
-- Thread: ${thread?.name ?? threadId}
-- Backend: ${backend}
-- Model: ${modelDescription(backend, executor, model)}
-- Reasoning effort: ${effort}
-- Working Directory: ${executor.getCurrentWorkingDirectory()}
-- Session: ${sessionId ?? 'not started'}
-- Queue: ${queued} confirmed, ${pending} awaiting confirmation
-${usageLines}
-
-Use /compact to reduce conversation context or /clear to start a fresh context.`,
-      });
       return true;
     }
 

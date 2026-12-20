@@ -575,6 +575,25 @@ describe('settings cards command integration', () => {
     expect(f.threads[0].backend).toBeUndefined();
   });
 
+  it.each(['model', 'effort'] as const)('keeps busy %s previews and mutations fenced during thread queries', async kind => {
+    f.busy.add('thread-a');
+    const menu = await f.open(kind);
+    expect(menu).toMatchObject({ busy: true, choices: [] });
+    for (const query of ['/status', '/context']) {
+      await f.send(query);
+      expect(f.responses().at(-1)).toMatchObject({ success: true, output: expect.stringContaining('State: running') });
+    }
+    expect(f.reader.read).not.toHaveBeenCalled();
+    expect((await f.action(menu)).success).toBe(false);
+    await f.send(kind === 'model' ? '/model model-a' : '/effort high');
+    expect(f.responses().at(-1)).toMatchObject({ success: false, error: expect.stringContaining('busy') });
+    f.busy.delete('thread-a');
+    await f.send('/status');
+    expect(f.executor.setModel).not.toHaveBeenCalled();
+    expect(f.executor.setEffort).not.toHaveBeenCalled();
+    expect(f.manager.updateThread).not.toHaveBeenCalled();
+  });
+
   it('shows busy state honestly and rechecks work that begins after a menu query', async () => {
     f.busy.add('thread-a');
     const busy = await f.open('model');
