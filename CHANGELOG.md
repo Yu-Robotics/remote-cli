@@ -13,6 +13,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 - Corrected deployment, protocol, security, backend-switching, and release instructions; marked superseded plans and test reports as historical.
 
+## [1.6.351] - 2026-12-20
+
+### Changed
+- Show **Add to queue**, **Add to current turn** and **Cancel** results on the original Feishu confirmation card using colored headers. Send a short text receipt only if the final card update fails. Keep execution progress on its own card and prevent late receipts from overwriting the start notice.
+- Add optional queue receipts for queue position, pause state, cancellation and delivery outcomes. Distinguish Codex acceptance from Claude Code and AGY dispatch, preserve legacy CLI and Router compatibility, and leave command execution and retry policy unchanged.
+
 ## [1.6.350] - 2026-12-19
 
 ### Fixed

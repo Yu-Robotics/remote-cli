@@ -128,6 +128,7 @@ describe('RouterServer', () => {
       sendMessageWithReceipt: vi.fn().mockResolvedValue('delivered-text'),
       sendStreamingStart: vi.fn().mockResolvedValue('execution-card'),
       markQueueCardStarted: vi.fn().mockResolvedValue(undefined),
+      deliverQueueReceipt: vi.fn().mockResolvedValue(true),
       updateStreamingMessage: vi.fn().mockResolvedValue(true),
       uploadImage: vi.fn().mockResolvedValue('img_generated_123'),
       finalizeStreamingMessage: vi.fn().mockResolvedValue(undefined),
@@ -1159,24 +1160,36 @@ describe('RouterServer', () => {
       expect(store.getCardThread('buttons')?.canSteer).toBe(expected);
     });
 
-    it('delivers only authorized steering results as plain text to the original owner', async () => {
+    it.each(['queue-steer-', 'queue-action-'])('delivers only bound %s receipts and acknowledges successful delivery', async prefix => {
       const send = await connect();
+      const ws = mockConnectionHub.registerConnection.mock.calls[0][1];
+      const acks = () => ws.send.mock.calls.map(([frame]: string[]) => JSON.parse(frame))
+        .filter((frame: any) => frame.type === 'task_result_ack');
       mockBindingManager.getActiveDevice.mockResolvedValue({ deviceId: 'other-device' });
-      mockFeishuHandler.isSteerResponseCurrent = vi.fn((id: string, owner: string, device: string, thread: string) =>
-        ['queue-steer-ok', 'queue-steer-error'].includes(id)
+      mockFeishuHandler.isQueueResponseCurrent = vi.fn((id: string, owner: string, device: string, thread: string) =>
+        [prefix + 'ok', prefix + 'error'].includes(id)
         && owner === 'user-1' && device === 'device-1' && thread === 'thread-1');
-      const reply = { type: 'response', messageId: 'queue-steer-ok', openId: 'user-1',
-        threadId: 'thread-1', success: true, output: 'Instruction accepted' };
+      const reply = { type: 'response', messageId: prefix + 'ok', openId: 'user-1',
+        threadId: 'thread-1', success: true, output: 'Legacy result', queueReceipt: { status: prefix === 'queue-steer-' ? 'accepted' : 'cancelled' } };
       await send({ ...reply, openId: 'other-user' });
       await send({ ...reply, threadId: 'other-thread' });
-      await send({ ...reply, messageId: 'queue-steer-expired' });
+      await send({ ...reply, messageId: prefix + 'expired' });
+      await send({ ...reply, success: 'yes' });
+      await send({ ...reply, queueConfirmation: { id: 'foreign' } });
       await send({ ...started, messageId: reply.messageId });
-      expect(mockFeishuHandler.sendMessage).not.toHaveBeenCalled();
+      expect(mockFeishuHandler.deliverQueueReceipt).not.toHaveBeenCalled();
+      mockFeishuHandler.deliverQueueReceipt.mockResolvedValueOnce(false);
       await send(reply);
-      await send({ ...reply, messageId: 'queue-steer-error', success: false, output: undefined, error: 'Turn already ended' });
-      expect(mockFeishuHandler.sendMessage).toHaveBeenCalledTimes(2);
-      expect(mockFeishuHandler.sendMessage).toHaveBeenNthCalledWith(1, 'user-1', expect.stringContaining('Instruction accepted'));
-      expect(mockFeishuHandler.sendMessage).toHaveBeenNthCalledWith(2, 'user-1', expect.stringContaining('Turn already ended'));
+      expect(acks()).toHaveLength(0);
+      await send(reply);
+      expect(acks()).toHaveLength(scheduleCapability ? 1 : 0);
+      await send({ ...reply, messageId: prefix + 'error', success: false, output: undefined, error: 'Private error', queueReceipt: undefined });
+      expect(mockFeishuHandler.deliverQueueReceipt).toHaveBeenCalledTimes(3);
+      expect(mockFeishuHandler.deliverQueueReceipt).toHaveBeenNthCalledWith(2, prefix + 'ok', 'user-1', 'device-1', 'thread-1',
+        { success: true, queueReceipt: reply.queueReceipt }, expect.any(Function));
+      expect(mockFeishuHandler.deliverQueueReceipt).toHaveBeenLastCalledWith(prefix + 'error', 'user-1', 'device-1', 'thread-1',
+        { success: false, queueReceipt: undefined }, expect.any(Function));
+      expect(mockFeishuHandler.sendMessage).not.toHaveBeenCalled();
       expect(mockFeishuHandler.sendStreamingStart).not.toHaveBeenCalled();
       expect(mockFeishuHandler.finalizeStreamingMessage).not.toHaveBeenCalled();
     });

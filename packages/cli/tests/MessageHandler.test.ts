@@ -2457,6 +2457,7 @@ describe('MessageHandler', () => {
       await send('confirm-third', `/queue confirm ${third.id} execute-third`);
       expect(ctx.mockWsClient.send).toHaveBeenCalledWith(expect.objectContaining({
         messageId: 'confirm-third', output: expect.stringContaining('Queue position: 1'),
+        queueReceipt: { status: 'queued', position: 1, paused: false },
       }));
       expect(ctx.mockExecutor.execute).toHaveBeenCalledTimes(2);
       if (outcome === 'rejection') rejectSecond(new Error('Claude command failed'));
@@ -2473,6 +2474,7 @@ describe('MessageHandler', () => {
         await send('confirm-fourth', `/queue confirm ${confirmationFor('fourth').id} execute-fourth`);
         expect(ctx.mockWsClient.send).toHaveBeenCalledWith(expect.objectContaining({
           messageId: 'confirm-fourth', output: expect.stringContaining('/queue continue'),
+          queueReceipt: { status: 'queued', position: 2, paused: true },
         }));
         expect(ctx.mockExecutor.execute).toHaveBeenCalledTimes(2);
         await send('resume', '/queue continue');

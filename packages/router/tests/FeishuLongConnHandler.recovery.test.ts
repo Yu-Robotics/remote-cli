@@ -208,6 +208,7 @@ describe('Feishu recovery after a device switch', () => {
 describe('queue card after switching devices', () => {
   it('binds a split confirmation to the delivered button page and preserves that association on reload', async () => {
     const f = await fixture();
+    f.handler.setCardSource('root-card', 'owner', 'original');
     const info = { id: 'split', threadId: 'first-thread', threadName: 'First', backend: 'codex', cwd: f.directory,
       preview: 'Review draft', pendingCount: 0, expiresAt: Date.now() + 60_000 };
     const rows = Array.from({ length: 250 }, (_, i) => ({ tag: 'markdown', content: 'Row ' + i }));
@@ -227,6 +228,15 @@ describe('queue card after switching devices', () => {
     expect(await f.click('root-card', confirm)).toMatchObject({ toast: { type: 'error' } });
     expect(await f.click(card, confirm)).toMatchObject({ toast: { content: 'Queue confirmation sent' } });
     expect(f.send).toHaveBeenCalledOnce();
+    const { messageId } = f.send.mock.calls[0][1];
+    const { length } = f.sdk.create.mock.calls;
+    expect(await f.handler.deliverQueueReceipt(messageId, 'owner', 'original', info.threadId,
+      { success: true, queueReceipt: { status: 'queued', position: 2, paused: false } }, () => true)).toBe(true);
+    expect(f.sdk.create).toHaveBeenCalledTimes(length);
+    const receipt = f.sdk.patch.mock.lastCall![0];
+    expect(receipt.path.message_id).toBe(card);
+    expect(receipt.data.content).toContain('Queued · Position 2');
+    expect(receipt.data.content).toContain('Codex · First');
   });
 
   it('refuses copied or altered controls and a previous binding of the same device', async () => {

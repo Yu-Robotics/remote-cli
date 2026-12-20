@@ -388,6 +388,15 @@ async function cleanup(root: string, f?: Awaited<ReturnType<typeof fixture>>) {
   }
 }
 
+// Use the original receiver's card state for real Router responses. Only the Feishu HTTP call is stubbed.
+function bindQueueCards(h: Awaited<ReturnType<typeof fixture>>, receiver: FeishuLongConnHandler) {
+  h.feishu.isQueueResponseCurrent.mockImplementation(receiver.isQueueResponseCurrent.bind(receiver));
+  h.feishu.deliverQueueReceipt.mockImplementation(receiver.deliverQueueReceipt.bind(receiver));
+  h.feishu.markQueueCardStarted.mockImplementation(receiver.markQueueCardStarted.bind(receiver));
+  vi.spyOn(receiver, 'sendMessage').mockImplementation(h.feishu.sendMessage);
+  return vi.spyOn(receiver['client'].im.message, 'patch').mockResolvedValue({ code: 0 });
+}
+
 async function confirmFollowUp(h: Awaited<ReturnType<typeof fixture>>) {
   const { receiver, messageId } = await h.sendText(followUp);
   const cardId = `card-${messageId}`;
@@ -397,13 +406,22 @@ async function confirmFollowUp(h: Awaited<ReturnType<typeof fixture>>) {
     return info!;
   }, wait);
   await vi.waitFor(() => expect(h.cardRoute(cardId)).toMatchObject({ queueId: confirmation.id }), wait);
-  vi.spyOn(receiver['client'].im.message, 'patch').mockResolvedValue({ code: 0 });
+  const patch = bindQueueCards(h, receiver);
+  const starts = h.feishu.sendStreamingStart.mock.calls.length;
   expect(await receiver.sendQueueActionFromCardAction(openId, 'confirm', confirmation.id, h.thread.id, cardId)).toBe('sent');
+  await vi.waitFor(() => expect(patch).toHaveBeenCalledTimes(2), wait);
+  expect(patch.mock.calls.map(([req]) => req.path.message_id)).toEqual([cardId, cardId]);
+  expect(JSON.parse(patch.mock.calls[1][0].data.content).header).toMatchObject({
+    template: 'green', title: { content: 'Queued · Position 1' },
+  });
+  expect(h.feishu.sendStreamingStart).toHaveBeenCalledTimes(starts);
+  expect(h.feishu.sendMessage).not.toHaveBeenCalled();
   await vi.waitFor(async () => {
     const queue = (await h.command('/queue')).output;
     expect(queue).toContain('awaiting confirmation: 0');
     expect(queue).toContain(followUp);
   }, wait);
+  return { cardId, patch };
 }
 
 async function advanceTo(timestamp: number) {
@@ -495,9 +513,11 @@ describe('Host-timed scheduled turns over the local Router', () => {
     receiver.setOnStartStreaming(registerExecution);
     const cardId = `card-${messageId}`;
     await vi.waitFor(() => expect(h.cardRoute(cardId)).toMatchObject({ queueId: confirmation.id }), wait);
-    const patch = vi.spyOn(receiver['client'].im.message, 'patch').mockResolvedValue({ code: 0 });
+    const patch = bindQueueCards(h, receiver);
     expect(await receiver.sendQueueActionFromCardAction(openId, 'confirm', confirmation.id, h.thread.id, cardId)).toBe('sent');
-    expect(patch).toHaveBeenCalledWith(expect.objectContaining({ path: { message_id: cardId } }));
+    await vi.waitFor(() => expect(patch).toHaveBeenCalledTimes(2), wait);
+    expect(patch.mock.calls[1][0].path.message_id).toBe(cardId);
+    expect(JSON.parse(patch.mock.calls[1][0].data.content).header.title.content).toBe('Queued · Position 1');
     expect(registerExecution).toHaveBeenCalledOnce();
     const executionId = registerExecution.mock.calls[0][0];
     await vi.waitFor(async () => {
@@ -550,11 +570,14 @@ describe('Host-timed scheduled turns over the local Router', () => {
       const card = 'card-' + messageId;
       await vi.waitFor(() => expect(h.cardRoute(card)?.canSteer).toBe(true), wait);
       const id = h.cardRoute(card)!.queueId!;
-      vi.spyOn(receiver['client'].im.message, 'patch').mockResolvedValue({ code: 0 });
-      h.feishu.isSteerResponseCurrent.mockImplementation(receiver.isSteerResponseCurrent.bind(receiver));
+      const patch = bindQueueCards(h, receiver);
       expect(await receiver.sendQueueActionFromCardAction(openId, 'steer', id, h.thread.id, card)).toBe('sent');
-      await vi.waitFor(() => expect(h.feishu.sendMessage).toHaveBeenCalledWith(openId,
-        expect.stringContaining(backend === 'codex' ? 'accepted your instruction' : 'Instruction sent to')), wait);
+      await vi.waitFor(() => expect(patch).toHaveBeenCalledTimes(2), wait);
+      expect(patch.mock.calls.map(([req]) => req.path.message_id)).toEqual([card, card]);
+      expect(JSON.parse(patch.mock.calls[1][0].data.content).header).toMatchObject(backend === 'codex'
+        ? { template: 'green', title: { content: 'Update accepted' } }
+        : { template: 'blue', title: { content: 'Update sent' } });
+      expect(h.feishu.sendMessage).not.toHaveBeenCalled();
       expect(h.steerTurn).toHaveBeenCalledWith('fixture-turn', followUp);
       expect(h.steerTurn).toHaveBeenCalledOnce();
       expect(h.turns).toHaveLength(1);
@@ -563,6 +586,33 @@ describe('Host-timed scheduled turns over the local Router', () => {
     }
     await vi.waitFor(() => expect(h.resultAttempts).toHaveLength(1), wait);
     expect(h.turns.map(turn => turn.prompt)).toEqual([expect.stringContaining('Hold the thread'), task]);
+  });
+
+  it('updates the same card on cancellation without admitting a follow-up to a busy thread', async () => {
+    const h = f = await fixture(root, 'codex');
+    expect(await h.selectThread()).toBe(true);
+    await h.create('cron "1 8 * * *" --tz UTC');
+    const reply = h.holdReply();
+    try {
+      await advanceTo(hour + minute);
+      await vi.waitFor(() => expect(h.turns).toHaveLength(1), wait);
+      const { receiver, messageId } = await h.sendText(followUp);
+      const card = 'card-' + messageId;
+      await vi.waitFor(() => expect(h.cardRoute(card)?.queueId).toBeTruthy(), wait);
+      const patch = bindQueueCards(h, receiver);
+      const starts = h.feishu.sendStreamingStart.mock.calls.length;
+      expect(await receiver.sendQueueActionFromCardAction(openId, 'cancel', h.cardRoute(card)!.queueId!, h.thread.id, card)).toBe('sent');
+      await vi.waitFor(() => expect(patch).toHaveBeenCalledTimes(2), wait);
+      expect(patch.mock.calls.map(([req]) => req.path.message_id)).toEqual([card, card]);
+      expect(JSON.parse(patch.mock.calls[1][0].data.content).header).toMatchObject({
+        template: 'grey', title: { content: 'Cancelled' },
+      });
+      expect(h.feishu.sendStreamingStart).toHaveBeenCalledTimes(starts);
+      expect(h.feishu.sendMessage).not.toHaveBeenCalled();
+      expect((await h.command('/queue')).output).toContain('Confirmed: 0; awaiting confirmation: 0');
+    } finally { reply.release(); }
+    await vi.waitFor(() => expect(h.resultAttempts).toHaveLength(1), wait);
+    expect(h.turns.map(turn => turn.prompt)).toEqual([task]);
   });
 
   it.each(['codex', 'agy', 'claude'] as const)('never offers instructions during an active %s timer', async backend => {
@@ -596,8 +646,7 @@ describe('Host-timed scheduled turns over the local Router', () => {
     await vi.waitFor(() => expect(h.turns).toHaveLength(1), wait);
     await advanceTo(hour + minute);
 
-    await confirmFollowUp(h);
-
+    const { cardId, patch } = await confirmFollowUp(h);
     await advanceTo(hour + 6 * minute);
     expect(h.turns).toHaveLength(1);
     reply.release();
@@ -605,6 +654,9 @@ describe('Host-timed scheduled turns over the local Router', () => {
       expect.stringContaining('Hold the thread'), first, expect.stringContaining(followUp), second,
     ]), wait);
     await vi.waitFor(() => expect(h.resultAttempts).toHaveLength(2), wait);
+    await vi.waitFor(() => expect(patch).toHaveBeenCalledTimes(3), wait);
+    expect(patch.mock.calls[2][0].path.message_id).toBe(cardId);
+    expect(JSON.parse(patch.mock.calls[2][0].data.content).header.title.content).toBe('Task started');
     expect(h.turns.every(turn => turn.sessionId === h.sessionId)).toBe(true);
   });
 

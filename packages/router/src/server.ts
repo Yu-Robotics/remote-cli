@@ -43,7 +43,7 @@ import { FeishuLongConnHandler } from './feishu/FeishuLongConnHandler';
 import { ConnectionHub, type RegisteredConnection } from './websocket/ConnectionHub';
 import { BindingManager } from './binding/BindingManager';
 import { ThreadSelectionManager, isCompleteThreadCatalog, type SelectionFence } from './binding/ThreadSelectionManager';
-import { MessageType, ToolUseInfo, ToolResultInfo, DelegationProgressInfo, PROTOCOL_VERSION, MIN_SUPPORTED_CLI_VERSION, ROUTER_VERSION, ThreadSummary, QueueConfirmationInfo, QueueStartedInfo, TaskResumeInfo, ImageBlock, canSteerQueue, QUEUE_STEER_ID_PREFIX } from './types';
+import { MessageType, ToolUseInfo, ToolResultInfo, DelegationProgressInfo, PROTOCOL_VERSION, MIN_SUPPORTED_CLI_VERSION, ROUTER_VERSION, ThreadSummary, QueueConfirmationInfo, QueueStartedInfo, TaskResumeInfo, ImageBlock, canSteerQueue, QUEUE_STEER_ID_PREFIX, QUEUE_ACTION_ID_PREFIX } from './types';
 import { DELEGATION_PROGRESS_ELEMENT_COUNT, DELEGATION_RESULT_SUMMARY_LIMIT, DelegationProgressCardState, FeishuCardElement, type ToolCallCardState, createToolCallSummary, createToolCallElement, createDelegationProgressElements, createDividerElement, createToolUseElement, createToolResultElement, createMarkdownElement, createRedactedThinkingElement, createPlanModeElement, createImageElement } from './utils/ToolFormatter';
 
 interface ToolCallProgressState extends ToolCallCardState {
@@ -1004,8 +1004,10 @@ export class RouterServer {
           const imageDevice = deviceId;
           const imageCurrent = () => !socketClosed && ws.readyState === WebSocket.OPEN
             && !!imageDevice && this.connectionHub.isCurrentConnection(imageDevice, ws);
-          const steerReply = typeof message.messageId === 'string' && message.messageId.startsWith(QUEUE_STEER_ID_PREFIX);
-          if (steerReply && (message.type !== MessageType.RESPONSE || message.queueStarted
+          const queueReply = typeof message.messageId === 'string'
+            && (message.messageId.startsWith(QUEUE_STEER_ID_PREFIX) || message.messageId.startsWith(QUEUE_ACTION_ID_PREFIX));
+          if (queueReply && (message.type !== MessageType.RESPONSE || message.queueStarted || message.data?.queueStarted
+            || message.queueConfirmation || message.data?.queueConfirmation || message.scheduleMenu || message.data?.scheduleMenu
             || typeof (message.success ?? message.data?.success) !== 'boolean')) return;
           if ([MessageType.RESPONSE,
             'task_resume', 'stream', 'stream_context', 'queue_started'].includes(message.type)
@@ -1355,7 +1357,7 @@ export class RouterServer {
 
             case MessageType.RESPONSE:
               // Recheck the original request after binding lookup and any earlier output.
-              if (steerReply && (!imageCurrent() || !this.feishuLongConnHandler.isSteerResponseCurrent(
+              if (queueReply && (!imageCurrent() || !this.feishuLongConnHandler.isQueueResponseCurrent(
                 message.messageId, message.openId || message.data?.openId, deviceId!, message.threadId ?? message.data?.threadId))) break;
               deliveryEvent('task_result_received', { task: taskCorrelation(message.messageId), connectionEpoch });
               const scheduledSession = this.streamingMessages.get(executionKey(deviceId!, message.messageId));
@@ -1490,8 +1492,12 @@ export class RouterServer {
               if (responseMessageId && responseOpenId) {
                 if (requestedMenu && (!menuOwned || !await menuOwned()
                   || this.streamingMessages.get(executionKey(deviceId!, responseMessageId)) !== responseSession)) break;
-                // Check if this was a streaming message (stream chunks were sent)
-                if (responseSession) {
+                if (queueReply) {
+                  const delivered = await this.feishuLongConnHandler.deliverQueueReceipt(
+                    responseMessageId, responseOpenId, deviceId!, responseThreadId,
+                    { success: responseSuccess, queueReceipt: message.queueReceipt ?? message.data?.queueReceipt }, imageCurrent);
+                  if (!delivered) break;
+                } else if (responseSession) {
                   if (this.streamingMessages.get(executionKey(deviceId!, responseMessageId)) !== responseSession) break;
                   const delivered = await this.finalizeStreamingMessage(
                     deviceId!, responseMessageId,

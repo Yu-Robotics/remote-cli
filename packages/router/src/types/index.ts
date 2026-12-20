@@ -164,12 +164,15 @@ export interface ResponseMessage extends WSMessage {
   settingsMenu?: import('./Settings').SettingsMenu;
   /** Optional scheduleCardsV1 view; legacy peers receive text only. */
   scheduleMenu?: import('./ScheduleCards').ScheduleMenu;
+  /** Optional result for a Router-issued confirmation card action. */
+  queueReceipt?: QueueReceiptInfo;
   data: {
     success: boolean;
     output?: string;
     error?: string;
     cwd?: string;
     queueConfirmation?: QueueConfirmationInfo;
+    queueReceipt?: QueueReceiptInfo;
   };
 }
 
@@ -249,6 +252,10 @@ export function canSteerQueue(info: QueueConfirmationInfo): boolean {
 }
 
 export const QUEUE_STEER_ID_PREFIX = 'queue-steer-';
+export const QUEUE_ACTION_ID_PREFIX = 'queue-action-';
+
+export type QueueReceiptInfo = { status: 'queued'; position: number; paused: boolean }
+  | { status: 'cancelled' | 'invalid' | 'full' | 'accepted' | 'submitted' | 'unavailable' | 'unknown' };
 
 // Tool use information
 export interface ToolUseInfo {

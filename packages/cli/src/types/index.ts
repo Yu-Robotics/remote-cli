@@ -319,6 +319,9 @@ export interface OutgoingMessage {
   threads?: ThreadSummary[];
   /** Queue confirmation requested for a busy thread. */
   queueConfirmation?: QueueConfirmationInfo;
+  /** Optional outcome for the clicked queue card. Older routers still receive output or error. */
+  queueReceipt?: { status: 'queued'; position: number; paused: boolean }
+    | { status: 'cancelled' | 'invalid' | 'full' | import('../executor/IExecutor').SteerResult };
   /** Metadata for a fresh execution card when type is queue_started. */
   queueStarted?: QueueStartedInfo;
   /** Bounded task metadata; never contains buffered stream output. */

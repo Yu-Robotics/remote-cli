@@ -2095,6 +2095,121 @@ describe('FeishuLongConnHandler', () => {
   });
 
   describe('queue confirmation cards', () => {
+    function prepareAction() {
+      (handler as any).store.getCardThread('card-1').canSteer = true;
+      mockBindingManager.getUserDevices.mockResolvedValue([{ deviceId: 'device-1' }]);
+      mockConnectionHub.isDeviceOnline.mockReturnValue(true);
+      mockConnectionHub.supportsQueueStarted.mockReturnValue(true);
+      mockConnectionHub.sendToDevice.mockResolvedValue(true);
+      mockClient.im.message.patch.mockResolvedValue({ code: 0 });
+      handler.deviceLabel = () => 'Laptop';
+    }
+
+    function receive(success: boolean, queueReceipt?: unknown, current = () => true) {
+      const { messageId } = mockConnectionHub.sendToDevice.mock.calls[0][1];
+      return handler.deliverQueueReceipt(messageId, 'ou_123', 'device-1', 't1', { success, queueReceipt }, current);
+    }
+
+    it.each([
+      ['steer', 'codex', undefined, 'Update accepted'],
+      ['steer', 'claude', undefined, 'Update sent'],
+      ['steer', 'agy', { status: 'submitted' }, 'Update sent'],
+      ['confirm', 'opencode', { status: 'queued', position: 2, paused: false }, 'Queued · Position 2'],
+      ['cancel', 'pi', { status: 'cancelled' }, 'Cancelled'],
+    ] as const)('updates the original %s card in place for %s', async (action, backend, receipt, title) => {
+      prepareAction();
+      handler.setCardSource('card-1', 'ou_123', 'device-1');
+      const queue = { id: 'q-1', threadId: 't1', threadName: 'thread-3', backend, canSteer: action === 'steer',
+        preview: 'Private prompt', cwd: 'private-directory', pendingCount: 1, expiresAt: Date.now() + 60_000 };
+      const onDelivered = vi.fn();
+      expect(await handler.finalizeStreamingMessage('card-1', [], undefined, 'ou_123', undefined, undefined,
+        undefined, 't1', queue, undefined, false, { onDelivered })).toBe(true);
+      expect(onDelivered).toHaveBeenCalledWith(['card-1'], 'card-1');
+      mockClient.im.message.patch.mockClear();
+      expect(await handler.sendQueueActionFromCardAction('ou_123', action, 'q-1', 't1', 'card-1')).toBe('sent');
+      expect(await receive(true, receipt)).toBe(true);
+      expect(await receive(true, receipt)).toBe(true);
+      expect(mockClient.im.message.create).not.toHaveBeenCalled();
+      expect(mockClient.im.message.patch).toHaveBeenCalledTimes(2);
+      for (const [req] of mockClient.im.message.patch.mock.calls) {
+        expect(req.path.message_id).toBe('card-1');
+        expect(req.data.content).toContain('thread-3 · Laptop');
+        expect(req.data.content).not.toMatch(/Private prompt|private-directory|device-1|queue_steer|queue_confirm|Device:/);
+      }
+      const card = JSON.parse(mockClient.im.message.patch.mock.calls[1][0].data.content);
+      expect(card.header.title.content).toBe(title);
+      expect(mockConnectionHub.sendToDevice).toHaveBeenCalledOnce();
+    });
+
+    it('serializes an early receipt behind the pending card and joins duplicate replies', async () => {
+      prepareAction();
+      let release!: () => void;
+      mockClient.im.message.patch.mockReturnValueOnce(new Promise(resolve => {
+        release = () => resolve({ code: 0 });
+      }));
+      const clicked = handler.sendQueueActionFromCardAction('ou_123', 'steer', 'q-1', 't1', 'card-1');
+      await vi.waitFor(() => expect(mockClient.im.message.patch).toHaveBeenCalledOnce());
+      const first = receive(true, { status: 'accepted' });
+      const second = receive(true, { status: 'accepted' });
+      await Promise.resolve();
+      expect(mockClient.im.message.patch).toHaveBeenCalledOnce();
+      release();
+      expect(await Promise.all([clicked, first, second])).toEqual(['sent', true, true]);
+      expect(mockClient.im.message.patch).toHaveBeenCalledTimes(2);
+      expect(mockClient.im.message.patch.mock.calls[1][0].data.content).toContain('Update accepted');
+      expect(mockClient.im.message.create).not.toHaveBeenCalled();
+    });
+
+    it('never overwrites a fast execution start with a late confirmation', async () => {
+      prepareAction();
+      await handler.sendQueueActionFromCardAction('ou_123', 'confirm', 'q-1', 't1', 'card-1');
+      await handler.markQueueCardStarted('card-1');
+      expect(await receive(true, { status: 'queued', position: 1, paused: false })).toBe(true);
+      expect(mockClient.im.message.patch).toHaveBeenCalledTimes(2);
+      expect(mockClient.im.message.patch.mock.calls[1][0].data.content).toContain('Task started');
+      expect(mockClient.im.message.create).not.toHaveBeenCalled();
+    });
+
+    it.each(['nonzero', 'throw', 'missing'])('sends one safe fallback for a %s final patch result', async failure => {
+      prepareAction();
+      await handler.sendQueueActionFromCardAction('ou_123', 'steer', 'q-1', 't1', 'card-1');
+      if (failure === 'throw') mockClient.im.message.patch.mockRejectedValueOnce(new Error('Private reason'));
+      else mockClient.im.message.patch.mockResolvedValueOnce(failure === 'nonzero' ? { code: 4 } : {});
+      mockClient.im.message.create.mockResolvedValue({ code: 0, data: { message_id: 'text' } });
+      expect(await receive(false, { status: 'unknown', detail: 'Private error' })).toBe(true);
+      expect(await receive(false, { status: 'unknown' })).toBe(true);
+      expect(mockClient.im.message.create).toHaveBeenCalledOnce();
+      const { data } = mockClient.im.message.create.mock.calls[0][0];
+      expect(data).toMatchObject({ receive_id: 'ou_123', msg_type: 'text' });
+      expect(JSON.parse(data.content).text).toBe('Delivery unconfirmed\nCheck the original task before resending.\nLaptop');
+      expect(mockConnectionHub.sendToDevice).toHaveBeenCalledOnce();
+    });
+
+    it('allows redelivery of an undelivered receipt without resending the instruction', async () => {
+      prepareAction();
+      await handler.sendQueueActionFromCardAction('ou_123', 'cancel', 'q-1', 't1', 'card-1');
+      mockClient.im.message.patch.mockResolvedValueOnce({ code: 4 });
+      mockClient.im.message.create.mockResolvedValueOnce({ code: 5 });
+      expect(await receive(true)).toBe(false);
+      expect(await receive(true)).toBe(true);
+      expect(mockClient.im.message.patch.mock.calls.at(-1)[0].data.content).toContain('Cancelled');
+      expect(mockConnectionHub.sendToDevice).toHaveBeenCalledOnce();
+    });
+
+    it.each(['route', 'binding', 'socket'])('drops the fallback when the %s changed during patch', async change => {
+      prepareAction();
+      await handler.sendQueueActionFromCardAction('ou_123', 'steer', 'q-1', 't1', 'card-1');
+      let current = true;
+      mockClient.im.message.patch.mockImplementationOnce(async () => {
+        if (change === 'route') (handler as any).store.getCardThread('card-1').queueId = 'different';
+        if (change === 'binding') mockBindingManager.getCardThreadEpoch.mockReturnValue('different');
+        if (change === 'socket') current = false;
+        return { code: 4 };
+      });
+      expect(await receive(true, { status: 'accepted' }, () => current)).toBe(false);
+      expect(mockClient.im.message.create).not.toHaveBeenCalled();
+    });
+
     it.each([
       ['codex', true, true],
       ['codex', false, false],
@@ -4665,16 +4780,16 @@ describe('FeishuLongConnHandler', () => {
       expect(mockClient.im.message.create).not.toHaveBeenCalled();
       const patch = mockClient.im.message.patch.mock.calls[0][0];
       expect(patch.path.message_id).toBe('card-1');
-      expect(patch.data.content).toContain('Current turn update requested');
+      expect(JSON.parse(patch.data.content).header).toMatchObject({ template: 'blue', title: { content: 'Sending update…' } });
       expect(patch.data.content).not.toMatch(/queue_steer|Added to|Running/);
       const { messageId } = mockConnectionHub.sendToDevice.mock.calls[0][1];
-      expect(handler.isSteerResponseCurrent(messageId, 'ou_123', 'device-1', 't1')).toBe(true);
-      expect(handler.isSteerResponseCurrent(messageId, 'ou_123', 'device-1')).toBe(false);
-      expect(handler.isSteerResponseCurrent(messageId, 'other', 'device-1', 't1')).toBe(false);
-      expect(handler.isSteerResponseCurrent(messageId, 'ou_123', 'other-device', 't1')).toBe(false);
-      expect(handler.isSteerResponseCurrent(messageId, 'ou_123', 'device-1', 'other')).toBe(false);
+      expect(handler.isQueueResponseCurrent(messageId, 'ou_123', 'device-1', 't1')).toBe(true);
+      expect(handler.isQueueResponseCurrent(messageId, 'ou_123', 'device-1')).toBe(false);
+      expect(handler.isQueueResponseCurrent(messageId, 'other', 'device-1', 't1')).toBe(false);
+      expect(handler.isQueueResponseCurrent(messageId, 'ou_123', 'other-device', 't1')).toBe(false);
+      expect(handler.isQueueResponseCurrent(messageId, 'ou_123', 'device-1', 'other')).toBe(false);
       mockBindingManager.getCardThreadEpoch.mockReturnValue('rebound');
-      expect(handler.isSteerResponseCurrent(messageId, 'ou_123', 'device-1', 't1')).toBe(false);
+      expect(handler.isQueueResponseCurrent(messageId, 'ou_123', 'device-1', 't1')).toBe(false);
     });
 
     it('rejects forged steering eligibility and a binding changed during dispatch', async () => {
@@ -4719,7 +4834,7 @@ describe('FeishuLongConnHandler', () => {
       });
       const receipt = JSON.parse(mockClient.im.message.patch.mock.calls[0][0].data.content);
       expect(JSON.stringify(receipt)).not.toContain('queue_confirm');
-      expect(JSON.stringify(receipt)).toContain('/queue continue');
+      expect(receipt.header).toMatchObject({ template: 'blue', title: { content: 'Adding to queue…' } });
     });
 
     it('defers card creation for a capable CLI until execution starts', async () => {
@@ -4729,7 +4844,7 @@ describe('FeishuLongConnHandler', () => {
       mockConnectionHub.isDeviceOnline.mockReturnValue(true);
       mockConnectionHub.supportsQueueStarted.mockReturnValue(true);
       mockConnectionHub.sendToDevice.mockResolvedValue(true);
-      mockClient.im.message.patch.mockResolvedValue({});
+      mockClient.im.message.patch.mockResolvedValue({ code: 0 });
       const onStart = vi.fn();
       handler.setOnStartStreaming(onStart);
 
@@ -4743,7 +4858,7 @@ describe('FeishuLongConnHandler', () => {
       }));
       await handler.markQueueCardStarted('card-1');
       const card = JSON.parse(mockClient.im.message.patch.mock.calls.at(-1)[0].data.content);
-      expect(JSON.stringify(card)).toContain('Running');
+      expect(card.header.title.content).toBe('Task started');
       expect(JSON.stringify(card)).toContain('new execution card');
     });
 
@@ -4783,7 +4898,7 @@ describe('FeishuLongConnHandler', () => {
       mockBindingManager.getUserDevices.mockResolvedValue([{ deviceId: 'device-1' }]);
       mockConnectionHub.isDeviceOnline.mockReturnValue(true);
       mockConnectionHub.supportsQueueStarted.mockReturnValue(true);
-      mockClient.im.message.patch.mockResolvedValue({});
+      mockClient.im.message.patch.mockResolvedValue({ code: 0 });
       let sent!: (success: boolean) => void;
       mockConnectionHub.sendToDevice.mockReturnValue(new Promise(resolve => { sent = resolve; }));
       const confirmation = handler.sendQueueActionFromCardAction('ou_123', 'confirm', 'q-1', 't1', 'card-1');
@@ -4793,8 +4908,8 @@ describe('FeishuLongConnHandler', () => {
       expect(mockClient.im.message.patch).not.toHaveBeenCalled();
       sent(true);
       await Promise.all([confirmation, started]);
-      expect(mockClient.im.message.patch.mock.calls[0][0].data.content).toContain('/queue');
-      expect(mockClient.im.message.patch.mock.calls[1][0].data.content).toContain('Running');
+      expect(mockClient.im.message.patch.mock.calls[0][0].data.content).toContain('Adding to queue');
+      expect(mockClient.im.message.patch.mock.calls[1][0].data.content).toContain('Task started');
     });
 
     it('allows queue confirmation retry after durable card registration fails', async () => {

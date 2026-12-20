@@ -376,11 +376,14 @@ describe('Integration: Message Flow', () => {
         expect(JSON.stringify(info)).not.toContain('private-target');
         const command = '/queue steer ' + info.id;
         await send('foreign', command, { openId: 'another-owner' });
+        expect(response('foreign').queueReceipt).toEqual({ status: 'invalid' });
         expect(executor.steerTurn).not.toHaveBeenCalled();
         await Promise.all([send('first', command), send('duplicate', command)]);
         expect(executor.steerTurn).toHaveBeenCalledOnce();
         expect(executor.steerTurn).toHaveBeenCalledWith('private-target', text);
         expect([response('first').success, response('duplicate').success].sort()).toEqual([false, true]);
+        expect([response('first'), response('duplicate')].find(reply => reply.success).queueReceipt)
+          .toEqual({ status: 'accepted' });
         await send('late', '/queue confirm ' + info.id);
         expect(response('late').success).toBe(false);
         expect(mockThreadPool.isThreadBusy('default-id')).toBe(true);
@@ -395,6 +398,7 @@ describe('Integration: Message Flow', () => {
         await send('dispatch', '/queue steer ' + response('update').queueConfirmation.id);
         expect(response('dispatch').output).toContain('Instruction sent to ' + (backend === 'agy' ? 'AGY CLI' : 'Claude Code'));
         expect(response('dispatch').output).not.toContain('accepted');
+        expect(response('dispatch').queueReceipt).toEqual({ status: 'submitted' });
       }, backend, true);
       expect(executor.compactWhenFull).not.toHaveBeenCalled();
     });
@@ -413,6 +417,7 @@ describe('Integration: Message Flow', () => {
           expect(response('invalid-' + id).success).toBe(false);
           await send('cancel-' + id, '/queue cancel ' + info.id);
           expect(response('cancel-' + id).success).toBe(true);
+          expect(response('cancel-' + id).queueReceipt).toEqual({ status: 'cancelled' });
         }
         expect(executor.steerTurn).not.toHaveBeenCalled();
       });
@@ -453,11 +458,13 @@ describe('Integration: Message Flow', () => {
         await send('lost', '/queue steer ' + id);
         expect(response('lost').error).toContain('could not be confirmed');
         expect(response('lost').error).not.toContain('private');
+        expect(response('lost').queueReceipt).toEqual({ status: 'unknown' });
         await send('retry', '/queue steer ' + id);
         await send('second', 'Stop after review');
         executor.getSteerTarget.mockReturnValue('next-turn');
         await send('stale', '/queue steer ' + response('second').queueConfirmation.id);
         expect(response('stale').error).toContain('no longer available');
+        expect(response('stale').queueReceipt).toEqual({ status: 'unavailable' });
         expect(executor.steerTurn).toHaveBeenCalledOnce();
       });
     });

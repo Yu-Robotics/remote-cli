@@ -2160,7 +2160,8 @@ You can also use natural language commands to control Claude Code CLI.`,
       if (!pending || pending.info.threadId !== threadId || !this.queueBindingMatches(pending.command)
         || (pending.command.openId && pending.command.openId !== this.messageOpenIds.get(messageId))
         || (action === 'steer' && (!pending.steer || parts.length !== 3))) {
-        this.sendResponse(messageId, threadId, { success: false, error: 'Queue confirmation is no longer valid. The message was not queued.' });
+        this.sendResponse(messageId, threadId, { success: false, queueReceipt: { status: 'invalid' },
+          error: 'Queue confirmation is no longer valid. The message was not queued.' });
         return;
       }
       const executor = this.threadPool.getExecutor(threadId);
@@ -2168,7 +2169,8 @@ You can also use natural language commands to control Claude Code CLI.`,
       if (pending.info.expiresAt <= Date.now() || pending.info.backend !== this.threadPool.getBackendKey(threadId) || pending.info.cwd !== currentCwd) {
         this.fileInbox?.release(pending.command.messageId);
         this.pendingQueueConfirmations.delete(id);
-        this.sendResponse(messageId, threadId, { success: false, error: 'Queue confirmation is no longer valid. The message was not queued.' });
+        this.sendResponse(messageId, threadId, { success: false, queueReceipt: { status: 'invalid' },
+          error: 'Queue confirmation is no longer valid. The message was not queued.' });
         return;
       }
       this.pendingQueueConfirmations.delete(id);
@@ -2184,19 +2186,23 @@ You can also use natural language commands to control Claude Code CLI.`,
           catch { result = 'unknown'; }
         }
         if (this.queueAwaitingRegistration || !this.queueBindingMatches(pending.command) || this.isDestroyed) return;
-        this.sendResponse(messageId, threadId, result === 'accepted'
-          ? { success: true, output: `${name} accepted your instruction for the original turn. Follow progress on its execution card.` }
-          : result === 'submitted'
-          ? { success: true, output: `Instruction sent to ${name}. It may take effect after the current reply. Follow the original execution card.` }
-          : { success: false, error: result === 'unknown'
+        const success = result === 'accepted' || result === 'submitted';
+        this.sendResponse(messageId, threadId, {
+          success, queueReceipt: { status: result },
+          ...(success ? { output: result === 'accepted'
+            ? `${name} accepted your instruction for the original turn. Follow progress on its execution card.`
+            : `Instruction sent to ${name}. It may take effect after the current reply. Follow the original execution card.` }
+          : { error: result === 'unknown'
             ? `${name} delivery could not be confirmed. Check the original task before resending. No retry or queue entry was created.`
-            : `The original ${name} turn is no longer available for instructions. Nothing was sent or queued.` }, true);
+            : `The original ${name} turn is no longer available for instructions. Nothing was sent or queued.` }),
+        }, true);
         return;
       }
       const queue = this.threadQueues.get(threadId) ?? [];
       if (queue.length >= MAX_THREAD_QUEUE_LENGTH) {
         this.fileInbox?.release(pending.command.messageId);
-        this.sendResponse(messageId, threadId, { success: false, error: `This thread queue is full (${MAX_THREAD_QUEUE_LENGTH} messages).` });
+        this.sendResponse(messageId, threadId, { success: false, queueReceipt: { status: 'full' },
+          error: `This thread queue is full (${MAX_THREAD_QUEUE_LENGTH} messages).` });
         return;
       }
       this.fileInbox?.moveClaim(pending.command.messageId, parts[3] || pending.command.messageId);
@@ -2205,6 +2211,7 @@ You can also use natural language commands to control Claude Code CLI.`,
       console.log(`[MessageHandler] Queued message ${parts[3] || pending.command.messageId} in thread ${threadId}: position=${queue.length}, paused=${this.pausedQueues.has(threadId)}`);
       this.sendResponse(messageId, threadId, {
         success: true,
+        queueReceipt: { status: 'queued', position: queue.length, paused: this.pausedQueues.has(threadId) },
         output: `✅ Added to queue for ${pending.info.threadName}.\nQueue position: ${queue.length}\nPending messages for this thread: ${queue.length}${this.pausedQueues.has(threadId) ? '\n⏸️ Queue paused after a failed task. Use /queue continue to resume, or /queue clear to discard pending messages.' : ''}`,
       });
       void this.startNextQueuedCommand(threadId);
@@ -2217,9 +2224,9 @@ You can also use natural language commands to control Claude Code CLI.`,
         && (!pending.command.openId || pending.command.openId === this.getMessageOpenId(messageId))) {
         this.fileInbox?.release(pending.command.messageId);
         this.pendingQueueConfirmations.delete(id);
-        this.sendResponse(messageId, threadId, { success: true, output: '❌ Message was not queued.' });
+        this.sendResponse(messageId, threadId, { success: true, queueReceipt: { status: 'cancelled' }, output: '❌ Message was not queued.' });
       } else {
-        this.sendResponse(messageId, threadId, { success: false, error: 'Queue confirmation is no longer valid.' });
+        this.sendResponse(messageId, threadId, { success: false, queueReceipt: { status: 'invalid' }, error: 'Queue confirmation is no longer valid.' });
       }
       return;
     }
@@ -3892,6 +3899,7 @@ You can also use natural language commands to control Claude Code CLI.`,
       sessionAbbr?: string;
       threads?: import('../thread/types').ThreadSummary[];
       queueConfirmation?: QueueConfirmationInfo;
+      queueReceipt?: OutgoingMessage['queueReceipt'];
       executionMetadata?: ExecutionMetadata;
       settingsMenu?: SettingsMenu;
       scheduleMenu?: ScheduleMenu;
@@ -3928,6 +3936,7 @@ You can also use natural language commands to control Claude Code CLI.`,
         threadId,
         threads: result.threads,
         queueConfirmation: result.queueConfirmation,
+        ...(result.queueReceipt ? { queueReceipt: result.queueReceipt } : {}),
         ...(result.executionMetadata ? { executionMetadata: result.executionMetadata } : {}),
         ...(this.scheduleCardsSupported && result.scheduleMenu ? { scheduleMenu: result.scheduleMenu } : {}),
         ...(this.attachmentHintsSupported && result.attachmentHints ? { attachmentHints: result.attachmentHints } : {}),

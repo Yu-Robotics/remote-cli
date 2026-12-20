@@ -2202,13 +2202,15 @@ The default storage preference is unchanged.
 
 每个 thread 同时只执行一条命令，因为 Claude Code、AGY、Codex、OpenCode、Kimi Code、ZCode 和 Pi 的会话都按顺序处理。如果在线程忙碌时发送普通消息，remote-cli 会先发送飞书确认卡片，不会直接入队。只有点击 **Add to queue** 后消息才会入队；点击 **Cancel** 或确认超时都会丢弃消息。
 
-While a task is running, send plain text in the same Feishu thread and choose **Add to current turn** to update that task. Follow the original execution card for progress. Choose **Add to queue** for a separate task or **Cancel** to discard the message.
+While a task is running, send plain text in the same Feishu thread. Choose **Add to current turn** to update the running task, **Add to queue** for a separate task, or **Cancel** to discard the message.
 
-Codex accepts updates to a confirmed turn with CLI and Router 1.6.339 or later. From 1.6.340, Claude Code and AGY allow one update per eligible foreground execution. A sent receipt confirms dispatch only. The backend may finish its current reply before processing your update on the same execution card. An update cannot stop a running command or undo changes.
+From Router 1.6.351, the confirmation card changes color and shows the result in place. A short text receipt is sent only if the card update fails. CLI 1.6.351 also reports the queue position at confirmation and flags a paused queue. Use `/queue continue` to resume it.
+
+With CLI and Router 1.6.339 or later, **Update accepted** means Codex accepted the instruction for the original turn. From 1.6.340, Claude Code and AGY allow one update per eligible foreground execution. **Update sent** confirms dispatch only. The backend may finish its reply before processing your update. Follow progress on the original execution card. An update cannot stop a running command or undo changes.
 
 The extra button requires an active supported chat. Claude Code must report message lifecycle events and AGY must have an active ordinary ACP request. Attachments, pending approvals, scheduled runs, delegated workers and native goals are excluded. A stale card cannot target a later task. If delivery is uncertain, check the original task before resending. The CLI never retries or queues an update automatically.
 
-With a CLI and Router that support queue-start notifications, confirming a message keeps a static queue receipt. When the task actually starts, a new execution card appears at the bottom of the chat with its thread, working directory, task preview, and remaining queue count. Progress and results stay on that new card, and the old receipt points to it. Older clients retain the waiting-card behavior. Queued work remains in memory; this does not make queues persistent across service restarts.
+With queue-start notifications, the confirmation card changes to **Task started** when the queued task begins. A new execution card then appears at the bottom of the chat with the thread, working directory, task preview and remaining queue count. Progress and results stay on that new card. Older clients without queue-start notifications still need a separate waiting card. Queued work remains in memory and does not survive a service restart.
 
 `/queue` 会列出正在执行和等待中的队列。`/queue clear` 清除当前 thread 中已确认和等待确认的消息。在 abort 清理尚未结束时发送的新消息会等待清理完成，然后正常开始执行，不会跟随旧任务一起被丢弃。thread 忙碌时不允许切换 backend 或修改执行上下文；成功切换 backend 后会清除受影响的队列。`/thread list` 和 `/thread new` 不受 thread 忙碌状态影响，因为它们不触碰该 thread 的执行上下文，所以即使 default thread 正在运行，卡片上的 **+ New** 按钮也能正常创建新 thread。当前任务结束后，即使它因模型容量等 backend 错误而失败，也会开始执行第一条已确认的排队消息。如果从队列中取出的任务失败，该 thread 的剩余队列会暂停；可以使用 `/queue continue` 继续，或使用 `/abort` 丢弃剩余消息。队列只保存在内存中，服务重启后会丢失。
 
