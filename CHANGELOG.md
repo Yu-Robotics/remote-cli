@@ -13,6 +13,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 - Corrected deployment, protocol, security, backend-switching, and release instructions; marked superseded plans and test reports as historical.
 
+## [1.6.355] - 2026-12-21
+
+### Fixed
+- Allow gaps in retired AGY transcript step numbers, failed or cancelled text replies and variations in senderless reminders when recovering CLI timers. Keep native step IDs, positional tool receipts, checkpoint digests, schedule ownership and live turn validation intact. Never replay earlier work.
+- Preserve existing CLI timer eligibility after AGY confirms a model, effort or mode change on the same idle session. Pending or unconfirmed settings still block timers. This change grants no native scheduling authority.
+
 ## [1.6.354] - 2026-12-20
 
 ### Changed

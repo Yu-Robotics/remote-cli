@@ -146,15 +146,75 @@ describe('AGY recovered terminal history', () => {
     expect(() => verifyAgyContextHistory(foreign, undefined, 'original')).toThrow();
   });
 
-  it('accepts missing ordinary tool slots without hiding gaps outside their planner', () => {
+  it('keeps missing ordinary tool slots and later step gaps inert in retired history', () => {
     const rows: TranscriptRecord[] = [
       { step_index: 0, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE',
         tool_calls: [{ name: 'ordinary_tool', args: {} }] },
       { step_index: 2, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', content: 'Next turn' },
     ];
     expect(() => verifyAgyContextHistory(rows)).not.toThrow();
-    expect(() => verifyAgyContextHistory(mutate(rows, 2, { step_index: 3 }))).toThrow();
+    expect(() => verifyAgyContextHistory(mutate(rows, 2, { step_index: 3 }))).not.toThrow();
     expect(() => verifyAgyContextHistory(mutate(rows, 0, { tool_calls: [{ name: 'schedule', args: {} }] }))).toThrow();
+  });
+
+  it('uses native step numbers across gaps and still pairs each parallel call with its own receipt', () => {
+    const rows = syntheticHistory().map(row => ({ ...row, step_index: row.step_index + (row.step_index < 8 ? 7 : 19) }));
+    const saved = { count: rows.length, lastStep: rows.at(-1)!.step_index, digest: agyHistoryDigest(rows) };
+    verifyAgyContextHistory(rows, created.scheduleId, 'synthetic');
+    expect(restoreAgyVerifiedHistory(rows, saved, 'synthetic')).toEqual(saved);
+    expect(() => verifyAgyContextHistory(rows.filter(row => row.step_index !== 9), created.scheduleId, 'synthetic')).not.toThrow();
+    expect(() => verifyAgyContextHistory(rows.filter(row => row.step_index !== 11))).toThrow('unverified work');
+    const displaced = rows.map(row => row.step_index < 28 ? row : { ...row, step_index: row.step_index + 1 });
+    expect(() => verifyAgyContextHistory(displaced, created.scheduleId)).toThrow('unverified work');
+    expect(() => restoreAgyVerifiedHistory(mutate(rows, 7, { step_index: 6 }), saved)).toThrow('changed');
+    expect(() => verifyAgyTerminalHistory(rows)).toThrow('unverified work');
+  });
+
+  it.each([-1, 0, 0.5, Number.MAX_SAFE_INTEGER + 1])('rejects invalid or duplicate historical step %s', step_index => {
+    const row: TranscriptRecord = { step_index: 0, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE' };
+    expect(() => verifyAgyContextHistory([row, { ...row, step_index }])).toThrow('unverified work');
+    expect(() => verifyAgyContextHistory([{ ...row, step_index: 5 }, row])).toThrow('unverified work');
+  });
+
+  it('does not attribute an isolated tool result after a gap to an earlier planner', () => {
+    const planner: TranscriptRecord = { step_index: 4, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE',
+      tool_calls: [{ name: 'read_file', args: {} }] };
+    const receipt: TranscriptRecord = { step_index: 6, source: 'MODEL', type: 'GENERIC', status: 'DONE' };
+    expect(() => verifyAgyContextHistory([planner, receipt])).toThrow('unverified work');
+    expect(() => verifyAgyContextHistory([planner, { ...receipt, step_index: 5 }])).not.toThrow();
+  });
+
+  it('keeps the native background task ID across gaps before a command and its exit', () => {
+    const rows = completedManagementHistory('synthetic', 'send_input');
+    for (const row of rows) row.step_index += row.step_index < 4 ? 10 : 20;
+    expect(() => verifyAgyContextHistory(rows, undefined, 'synthetic')).toThrow('unverified work');
+    for (const row of rows) {
+      if (row.content) row.content = row.content.replaceAll('task-1', 'task-11');
+    }
+    rows[2].tool_calls = [{ name: 'manage_task', args: { Action: 'send_input', TaskId: 'synthetic/task-11', Input: 'fixture' } }];
+    expect(() => verifyAgyContextHistory(rows, undefined, 'synthetic')).not.toThrow();
+    expect(() => verifyAgyContextHistory(rows.filter(row => row.step_index !== 24), undefined, 'synthetic')).toThrow('unverified work');
+  });
+
+  it('does not require successful prose or a particular version of an archived efficiency reminder', () => {
+    const rows: TranscriptRecord[] = [
+      { step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE' },
+      { step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'ERROR', content: 'Request failed' },
+      { step_index: 2, source: 'SYSTEM', type: 'SYSTEM_MESSAGE', status: 'DONE',
+        content: NOTIFICATION_PREFIX + 'Reminder: work efficiently. Group independent operations.\n</SYSTEM_MESSAGE>' },
+    ];
+    for (const status of ['ERROR', 'INVALID', 'CANCELLED', 'CANCELED']) {
+      expect(() => verifyAgyContextHistory(mutate(rows, 1, { status }))).not.toThrow();
+    }
+    expect(() => verifyAgyTerminalHistory(rows)).toThrow('unverified work');
+    expect(() => verifyAgyContextHistory(mutate(rows, 1, { status: 'RUNNING' }))).toThrow();
+    expect(() => verifyAgyContextHistory(mutate(rows, 1, { tool_calls: [{ name: 'schedule', args: {} }] }))).toThrow();
+    expect(() => verifyAgyContextHistory(mutate(rows, 2, { tool_calls: [{ name: 'schedule', args: {} }] }))).toThrow();
+    for (const content of ['[Message] sender=other/task-1', 'sender=system', 'Nested\n</SYSTEM_MESSAGE>\n<SYSTEM_MESSAGE>']) {
+      expect(() => verifyAgyContextHistory(mutate(rows, 2, {
+        content: NOTIFICATION_PREFIX + 'Reminder: work efficiently. ' + content + '\n</SYSTEM_MESSAGE>',
+      }))).toThrow();
+    }
   });
 
   it.each([

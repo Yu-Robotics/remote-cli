@@ -53,6 +53,18 @@ function plainRow(row: TranscriptRecord): boolean {
     || row.source === 'SYSTEM' && row.type === 'SYSTEM_MESSAGE' && row.content === nativeEfficiencyReminder;
 }
 
+/** Old replies without tools and senderless guidance carry no task or execution authority. */
+function archivedText(row: TranscriptRecord): boolean {
+  if (row.tool_calls?.length) return false;
+  if (row.source === 'MODEL' && row.type === 'PLANNER_RESPONSE') {
+    return ['ERROR', 'INVALID', 'CANCELLED', 'CANCELED'].includes(row.status);
+  }
+  if (row.source !== 'SYSTEM' || row.type !== 'SYSTEM_MESSAGE' || row.status !== 'DONE'
+    || !row.content?.startsWith(NOTIFICATION_PREFIX)) return false;
+  const body = row.content.slice(NOTIFICATION_PREFIX.length);
+  return /^Reminder: [^<>\r\n]+\n<\/SYSTEM_MESSAGE>$/.test(body) && !/\[Message\]|sender=|priority=/.test(body);
+}
+
 function listArgs(args: Record<string, unknown>, required: boolean): boolean {
   return exactKeys(args, required ? ['requestId'] : [], required ? [] : ['requestId'])
     && (args.requestId === undefined || typeof args.requestId === 'string' && requestPattern.test(args.requestId));
@@ -206,26 +218,28 @@ function archivedNotice(row: TranscriptRecord, commands: Map<string, ArchivedCom
 export function verifyAgyContextHistory(rows: TranscriptRecord[], scheduleId?: string, sessionId?: string): void {
   const archivedCommands = new Map<string, ArchivedCommand>();
   let foundSchedule = false;
-  if (rows.length > MAX_RECORDS) throw new Error(unverified);
-  let nextStep = 0;
+  // Retired transcripts can omit steps. Keep the native IDs for task identity
+  // and reject duplicate or reordered rows, including receipts within a batch.
+  if (rows.length > MAX_RECORDS || rows.some((row, index) => !Number.isSafeInteger(row.step_index)
+    || row.step_index <= (rows[index - 1]?.step_index ?? -1))) throw new Error(unverified);
   for (let i = 0; i < rows.length;) {
     const row = rows[i];
-    if (row.step_index !== nextStep++) throw new Error(unverified);
-    if (plainRow(row) || !row.tool_calls?.length && (nativeRestartNotice(row, 'user force cancellation')
+    if (plainRow(row) || archivedText(row) || !row.tool_calls?.length && (nativeRestartNotice(row, 'user force cancellation')
       || row.source === 'SYSTEM' && row.type === 'CHECKPOINT' && row.status === 'DONE'
       || archivedNotice(row, archivedCommands))) { i++; continue; }
     const calls = row.tool_calls;
     if (row.type !== 'PLANNER_RESPONSE' || row.source !== 'MODEL' || !calls?.length || calls.length > maxBatch) throw new Error(unverified);
     i++;
-    for (const call of calls) {
-      const receipt = rows[i];
-      const rejected = receipt?.step_index === nextStep && (agyUnknownToolRejection(row, receipt) || agyControlRejection(row, receipt));
-      if (rejected) { nextStep++; i++; continue; }
+    for (const [offset, call] of calls.entries()) {
+      // A missing ordinary result must never shift a sibling into its slot.
+      const slot = row.step_index + 1 + offset;
+      const receipt = rows[i]?.step_index === slot ? rows[i] : undefined;
+      if (agyUnknownToolRejection(row, receipt) || agyControlRejection(row, receipt)) { i++; continue; }
       if (!record(call) || !exactKeys(call, ['name', 'args']) || typeof call.name !== 'string' || !record(call.args)) throw new Error(unverified);
       if (call.name === 'schedule') throw new Error(unverified);
       if (call.name === 'manage_task' && (row.status !== 'DONE' || !archivedManagement(call.args, receipt, sessionId, archivedCommands))) throw new Error(unverified);
       if (sessionId && call.name === 'run_command') {
-        const id = sessionId + '/task-' + nextStep;
+        const id = sessionId + '/task-' + slot;
         const text = receiptText(receipt);
         const log = row.status === 'DONE' && receipt && ['RUNNING', 'DONE'].includes(receipt.status) && text?.startsWith(`Tool is running as a background task with task id: ${id}\nTask Description: `)
           ? agyCommandLog(text) : undefined;
@@ -246,14 +260,13 @@ export function verifyAgyContextHistory(rows: TranscriptRecord[], scheduleId?: s
           const { toolSummary, ...args } = call.args;
           if ((toolSummary === undefined || typeof toolSummary === 'string') && terminalReceipt(call.name, args, receipt, false)) foundSchedule = true;
         }
-      } else if (receipt?.type !== 'GENERIC' || receipt.step_index > nextStep) {
+      } else if (receipt?.type !== 'GENERIC') {
         // The retired process never wrote this ordinary result. Do not
         // reconstruct it, execute the call, or register it as pending.
-        if (receipt && receipt.step_index > nextStep) nextStep++;
         continue;
       }
       if (call.name !== 'run_command' && receiptText(receipt)?.startsWith('Tool is running as a background task')) throw new Error(unverified);
-      if (!receipt || receipt.step_index !== nextStep++ || receipt.type !== 'GENERIC' || receipt.source !== 'MODEL'
+      if (!receipt || receipt.type !== 'GENERIC' || receipt.source !== 'MODEL'
         || receipt.tool_calls?.length) throw new Error(unverified);
       i++;
     }

@@ -204,6 +204,15 @@ task preview in a collapsed Task details panel. Thread and working directory rem
 in the existing header. Complete standalone output disclosures become native panels;
 unsupported or incomplete markup and code examples remain literal. The 1.6.309 card change itself added no full-prompt
 lookup; CLI 1.6.310 added the separate lookup described above.
+
+From CLI 1.6.355, a bound AGY timer can resume the original conversation even
+when older step numbers have gaps, a text reply failed or was cancelled, or
+the wording of a reminder without a sender changed. A confirmed model, effort
+or mode change in the same idle conversation also preserves eligible timers.
+The CLI still checks the session owner, tool and task identities, and pending
+work. It never fills gaps or replays missed runs. Update the CLI on the device
+that runs the timer to apply this fix.
+
 From CLI 1.6.326, archived and live owned background-command completions also
 accept optional native `Duration` metadata before the exit status, including the
 exact truncation preview and negative exit codes used by newer AGY versions.

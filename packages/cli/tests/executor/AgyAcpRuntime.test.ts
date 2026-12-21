@@ -3226,8 +3226,9 @@ describe('AGY production fresh-session entry (synthetic native records)', () => 
         await expect(executor.setModel('synthetic-next')).resolves.toMatchObject({ success: true });
         expect(last().controls.at(-1)).toEqual(['model', 'synthetic-next']);
         expect(last().session).toBe(id);
-        expect(() => executor.checkHostScheduleSession(id)).toThrow();
-        await expect(executor.execute('scheduled after model change', { hostScheduleSessionId: id })).rejects.toThrow();
+        executor.checkHostScheduleSession(id);
+        await expect(executor.execute('scheduled after model change', { hostScheduleSessionId: id })).resolves.toMatchObject({ success: true });
+        expect(client.prompts.at(-1)).toBe('scheduled after model change');
         await expect(executor.execute('human after model change', { agyHumanMessage: true })).resolves.toMatchObject({ success: true });
         return;
       }
@@ -3455,6 +3456,43 @@ describe('AGY production fresh-session entry (synthetic native records)', () => 
     await expect(executor.execute('next slot', { hostScheduleSessionId: id })).resolves.toMatchObject({ success: true });
     (executor as any).acp.chat.restrictAutomation('Synthetic private detail');
     expect(() => executor.checkHostScheduleSession(id)).toThrow('live observation is unconfirmed');
+  });
+
+  it('recovers a bound timer after missing prose, then preserves the original sparse history across a clean restart', async () => {
+    const { id, pointer, threadHome } = await savedManualChat();
+    await resume('establish the main session');
+    const previous = last();
+    native.confirmTranscript.mockResolvedValueOnce(false);
+    await saveTranscript(previous, id);
+    await executor.destroy();
+    const offset = previous.cursor;
+    native.loadedRows = [...structuredClone(previous.rows),
+      { step_index: offset, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE',
+        tool_calls: [{ name: 'run_command', args: { CommandLine: 'echo earlier' } }] },
+      { step_index: offset + 1, source: 'MODEL', type: 'GENERIC', status: 'DONE',
+        content: 'Command exited with code 0.\n\nCommand output:\nearlier' },
+      { step_index: offset + 3, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', content: 'Next user input' },
+      { step_index: offset + 4, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'ERROR', content: 'Usage limit' },
+    ];
+    const original = structuredClone(native.loadedRows);
+    await fs.writeFile(transcriptPath(threadHome, id), original.map(row => JSON.stringify(row)).join('\n'));
+    executor = make();
+    const beforeHostScheduleDispatch = vi.fn();
+    await expect(executor.execute('only the new slot', { hostScheduleSessionId: id, beforeHostScheduleDispatch,
+      resolvePrompt: () => 'only the new slot' })).resolves.toMatchObject({ success: true });
+    expect(beforeHostScheduleDispatch).toHaveBeenCalledOnce();
+    expect(last().prompts).toEqual(['only the new slot']);
+    expect(last().tasks.size).toBe(0);
+    expect(last().rows.slice(0, original.length)).toEqual(original);
+    native.loadedRows = structuredClone(last().rows);
+    await saveTranscript(last(), id);
+    await executor.destroy();
+    const checkpoint = JSON.parse(await fs.readFile(pointer, 'utf8')).hostScheduleCheckpoint;
+    expect(checkpoint.verifiedHistory).toMatchObject({ count: original.length, lastStep: offset + 4 });
+    executor = make();
+    await expect(executor.execute('second slot', { hostScheduleSessionId: id })).resolves.toMatchObject({ success: true });
+    expect(last().session).toBe(id);
+    expect(last().prompts).toEqual(['second slot']);
   });
 
   it('bound cold timer accepts Duration completion through the hooks startup stage', async () => {
@@ -5202,12 +5240,44 @@ describe('AGY production fresh-session entry (synthetic native records)', () => 
     await expect(executor.execute('continue original', { agyHumanMessage: true })).resolves.toMatchObject({ success: true });
     expect(native.clients).toHaveLength(1);
   });
-  it.each(['setModel', 'setEffort', 'clearModel'] as const)('confirms %s on the same ACP host and permanently removes schedule admission', async operation => {
-    await executor.execute('hello'); const session = executor.getSessionId();
-    if (operation === 'setModel') await executor.setModel('other');
-    if (operation === 'setEffort') await executor.setEffort('low');
+  it.each([
+    ['setModel', 'model', 'other'],
+    ['setEffort', 'thought_level', 'medium'],
+    ['clearModel', 'model', 'synthetic-default'],
+    ['resetEffort', 'thought_level', 'low'],
+    ['setMode', 'mode', 'plan'],
+  ])('preserves an eligible host timer after confirmed %s', async (operation, option, value) => {
+    const { id } = await captureTimedSession();
+    const client = last();
+    const before = client.controls.length;
+    if (operation === 'setModel') await executor.setModel(value);
+    if (operation === 'setEffort') await executor.setEffort(value);
     if (operation === 'clearModel') await executor.clearModel();
-    expect(last().closed).toBe(false); expect(executor.getSessionId()).toBe(session);
+    if (operation === 'resetEffort') await executor.setEffort('auto');
+    if (operation === 'setMode') await executor.setMode(value);
+    expect(client.controls.slice(before)).toEqual([[option, value]]);
+    expect(client.token).toBeUndefined();
+    executor.checkHostScheduleSession(id);
+    await expect(executor.execute('new slot', { hostScheduleSessionId: id })).resolves.toMatchObject({ success: true });
+    expect(last()).toBe(client);
+    expect(executor.getSessionId()).toBe(id);
+    expect(client.prompts).toEqual(['hold', 'new slot']);
+  });
+  it('blocks host timers during a control and keeps unconfirmed settings blocked after a later success', async () => {
+    const { id } = await captureTimedSession();
+    let release!: () => void;
+    native.settingWait = new Promise(resolve => { release = resolve; });
+    native.settingFailure = true;
+    const control = executor.setModel('unconfirmed');
+    try {
+      await vi.waitFor(() => expect(last().controls.at(-1)).toEqual(['model', 'unconfirmed']));
+      expect(() => executor.checkHostScheduleSession(id)).toThrow();
+    } finally { release(); }
+    await expect(control).rejects.toThrow();
+    native.settingFailure = false;
+    await executor.setModel('confirmed');
+    expect(() => executor.checkHostScheduleSession(id)).toThrow();
+    expect(last().prompts).toEqual(['hold']);
   });
   it('refreshes inactivity only for tools in the active session, without extending the absolute deadline', async () => {
     const { runtime } = initialRuntime({ hostScheduleChat: true });

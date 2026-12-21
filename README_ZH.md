@@ -627,6 +627,15 @@ existing header identifies the thread and working directory. Complete standalone
 `<details><summary>...</summary>` output blocks use native collapsed panels.
 Nested, incomplete, attributed, and code-example markup stays literal. This
 presentation does not retrieve the full task prompt or change task execution.
+
+From CLI 1.6.355, a bound AGY timer can resume the original conversation even
+when older step numbers have gaps, a text reply failed or was cancelled, or
+the wording of a reminder without a sender changed. A confirmed model, effort
+or mode change in the same idle conversation also preserves eligible timers.
+The CLI still checks the session owner, tool and task identities, and pending
+work. It never fills gaps or replays missed runs. Update the CLI on the device
+that runs the timer to apply this fix.
+
 From CLI 1.6.326, archived and live owned background-command completions also
 accept optional native `Duration` metadata before the exit status, including the
 exact truncation preview and negative exit codes used by newer AGY versions.

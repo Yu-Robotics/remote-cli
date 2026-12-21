@@ -1180,8 +1180,8 @@ export class AgyAcpRuntime {
         effort: requested.resetEffort ? this.defaults?.effort : requested.effort };
       if (requested.resetModel && !selection.model) throw new AgyModelDefaultUnavailable();
       if (requested.resetEffort && !selection.effort) throw new Error('AGY native setting default is unavailable.');
-      if (this.prompted) this.hostScheduleUnsafe = true;
-      // Controls revoke the original scheduling token. No later setting recreates it.
+      // A confirmed control preserves existing CLI timer eligibility on this
+      // session. It never grants native scheduling or clears an earlier restriction.
       if (!this.chat) this.chat = new AgyChatHost(this.client!, this.sessionId!, this.options.cwd, this.options.threadId, this.latestRecords, [], this.nativeVersion, !this.options.worker);
       this.host = undefined;
       this.confirmedModel = await applyAgySessionSettings(this.settings!, async (id, value) => {

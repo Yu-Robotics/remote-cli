@@ -932,15 +932,28 @@ describe('MessageHandler schedule management and delivery', () => {
     expect(f.executor.execute).toHaveBeenCalledOnce();
   });
 
-  it('delivers a confirmed native AGY failure and executes the next cron slot on the same conversation', async () => {
+  it.each([false, true])('delivers a confirmed native AGY failure and executes the next cron slot on the same conversation (model change=%s)', async changeModel => {
     f.setBackend('agy');
     vi.spyOn(hooks, 'installAgyScheduleHooks').mockImplementation(syntheticAgyHooks.installAgyScheduleHooks);
     vi.spyOn(hooks, 'AgyHookRelay').mockImplementation((home, accept) =>
       new syntheticAgyHooks.AgyHookRelay(home, accept) as unknown as hooks.AgyHookRelay);
-    const runs: string[] = [];
+    const runs: { session: string; model: string }[] = [];
     class Client extends SyntheticAgyActivityClient {
+      model = 'initial-model';
+      config() { return [{ id: 'model', name: 'Model', type: 'select', currentValue: this.model }]; }
+      async newSessionWithSetup(cwd: string, servers: unknown, setup?: acp.AcpSessionSetup) {
+        return super.newSessionWithSetup(cwd, servers, async (state, configure) => {
+          state.configOptions = this.config();
+          await setup?.(state, configure);
+        });
+      }
+      async setConfigOption(session: string, key: string, value: string) {
+        expect([session, key]).toEqual([this.session, 'model']);
+        this.model = value;
+        return { sessionId: session, configOptions: this.config() };
+      }
       async prompt(session: string, blocks: { text: string }[]) {
-        if (blocks[0].text === 'Synthetic scheduled task') runs.push(session);
+        if (blocks[0].text === 'Synthetic scheduled task') runs.push({ session, model: this.model });
         const failed = runs.length === 1;
         this.hook('SessionStart');
         const invocation = { initialNumSteps: this.rows.length, invocationNum: 0 };
@@ -974,12 +987,20 @@ describe('MessageHandler schedule management and delivery', () => {
         dueAt: job.nextDueAt, status: 'failed', error: 'Provider failure' } }]);
       const nextDue = job.nextDueAt! + 24 * 60 * 60 * 1000;
       expect((await service.list(job))[0].nextDueAt).toBe(nextDue);
+      if (changeModel) {
+        vi.spyOn(executor, 'listModels').mockResolvedValue([{ id: 'next-model', displayName: 'Next' }]);
+        await f.send('/model next-model');
+        expect(f.manager.updateThread).toHaveBeenCalledWith('thread-a', expect.objectContaining({ models: { agy: 'next-model' } }));
+      }
       now.mockReturnValue(nextDue);
       await service['wakeHosts']();
       await vi.waitFor(() => expect(f.scheduledResults()).toHaveLength(2));
       expect(f.scheduledResults()[1]).toMatchObject({ success: true, output: 'Ready' });
-      expect(runs).toEqual([job.sessionId, job.sessionId]);
-    } finally { await executor.destroy(); }
+      expect(runs).toEqual([
+        { session: job.sessionId, model: 'initial-model' },
+        { session: job.sessionId, model: changeModel ? 'next-model' : 'initial-model' },
+      ]);
+    } finally { await executor.destroy(); agyActivity.clients.length = 0; }
   });
 
   it.each([

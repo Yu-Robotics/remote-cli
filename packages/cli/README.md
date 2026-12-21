@@ -361,6 +361,15 @@ Backend availability uses colored status badges: blue for the coordinator, green
 From CLI 1.6.310, use `/schedule show <id>` or
 `remote_cli_schedule_get({scheduleId})` for the exact stored task prompt and its
 UTF-8 byte count. List and scheduled-result cards keep their short previews.
+
+From CLI 1.6.355, a bound AGY timer can resume the original conversation even
+when older step numbers have gaps, a text reply failed or was cancelled, or
+the wording of a reminder without a sender changed. A confirmed model, effort
+or mode change in the same idle conversation also preserves eligible timers.
+The CLI still checks the session owner, tool and task identities, and pending
+work. It never fills gaps or replays missed runs. Update the CLI on the device
+that runs the timer to apply this fix.
+
 From CLI 1.6.326, archived and live owned background-command completions also
 accept optional native `Duration` metadata before the exit status, including the
 exact truncation preview and negative exit codes used by newer AGY versions.
