@@ -73,7 +73,7 @@ export function validAgyDeletionTarget(value: any): value is AgyDeletionTarget {
 }
 
 /** Read a bounded regular file through a checked descriptor, rejecting swaps and links. */
-async function bytes(file: string, limit: number): Promise<Buffer> {
+export async function readAgyMetadata(file: string, limit: number): Promise<Buffer> {
   const before = await historyIdentity(file, 'file');
   if (BigInt(before.size) > BigInt(limit)) throw new Error('AGY metadata exceeds the inspection limit');
   const handle = await fs.open(file, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
@@ -106,7 +106,7 @@ export async function captureAgyDeletionTarget(input: {
     home: await historyDirectory(input.home), nativeHome: await historyDirectory(nativeHome),
     scope: await historyDirectory(path.join(nativeHome, '.gemini', 'antigravity-cli')),
     createdFile: await historyIdentity(path.join(nativeHome, '.gemini', 'antigravity-cli', 'conversations', `${input.sessionId}.db`), 'file'),
-    pointerRoot: await historyDirectory(pointerRoot), pointer, pointerHash: hash((await bytes(pointer, 65536)).toString('utf8')) };
+    pointerRoot: await historyDirectory(pointerRoot), pointer, pointerHash: hash((await readAgyMetadata(pointer, 65536)).toString('utf8')) };
   // A legacy shared cache prevents deletion, but not ownership observation or
   // ordinary execution. Preserve the receipt so cleanup can report that boundary.
   await verifyAgyDeletionTarget(target, false, false, true);
@@ -131,7 +131,7 @@ export async function verifyAgyDeletionTarget(
     const file = path.join(target.pointerRoot.path, name);
     // Keep bounded file-shape and I/O checks outside tolerant parsing so
     // EACCES/EIO, oversize files, symlinks, hardlinks and non-regular files still throw.
-    const text = (await bytes(file, 65536)).toString('utf8');
+    const text = (await readAgyMetadata(file, 65536)).toString('utf8');
     const isSibling = file !== target.pointer;
     let parsed: unknown;
     try {
@@ -252,7 +252,7 @@ async function verifyExclusiveIndex(target: AgyDeletionTarget, files: HistoryEnt
       const source = index + suffix;
       if (!files.some(file => file.path === source)) continue;
       // Private bounded snapshot, so SQLite cannot mutate the original SHM or follow native links.
-      await fs.writeFile(path.join(scratch, `index.db${suffix}`), await bytes(source, 32 * 1024 * 1024), { mode: 0o600 });
+      await fs.writeFile(path.join(scratch, `index.db${suffix}`), await readAgyMetadata(source, 32 * 1024 * 1024), { mode: 0o600 });
     }
     database = new sqlite.DatabaseSync(path.join(scratch, 'index.db'), { readOnly: true, allowExtension: false });
     database.exec('PRAGMA trusted_schema=OFF');

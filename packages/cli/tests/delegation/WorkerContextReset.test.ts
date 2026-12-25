@@ -291,6 +291,55 @@ describe('Worker context reset', () => {
     expect((await fs.stat(pointer)).isDirectory()).toBe(true);
   });
 
+  it.each(['missing exit', 'unsafe proof', 'invalid JSON', 'unknown policy', 'wrong generation', 'capture conflict'])
+    ('preserves the AGY selection and proof when a clear lacks reliable evidence (%s)', async reason => {
+      const agy = { ...identity, backend: 'agy' as const };
+      const { lane } = await store.acquire(agy);
+      const sessions = path.join(testHome, '.remote-cli', 'agy-sessions');
+      const pointer = path.join(sessions, lane.executorThreadId + '.json');
+      const session = JSON.stringify({ id: 'synthetic-session', transport: 'acp', retired: false });
+      const proof = reason === 'invalid JSON' ? 'invalid-private-marker' : JSON.stringify({
+        sessionId: 'synthetic-session', closed: true, settled: false,
+        policy: reason === 'unknown policy' ? 'unknown' : 'hook-denial-v2',
+        recoveredGeneration: reason === 'wrong generation' ? 5 : undefined,
+      });
+      await fs.mkdir(sessions, { recursive: true });
+      await fs.writeFile(pointer, session);
+      await fs.writeFile(pointer + '.worker-policy', proof);
+      if (reason === 'unsafe proof') await fs.link(pointer + '.worker-policy', path.join(testHome, 'linked-proof'));
+      await store.markRunning(lane.id);
+      if (reason === 'capture conflict') await store.recordNativeCaptureFailure(lane.id, 0);
+      await store.markShutdownConfirmed(lane.id, 0, reason !== 'missing exit');
+      await store.markReady(lane.id);
+      await expect(store.clearContext(lane.id, 0, agy, clearDelegatedWorkerContext)).rejects.toThrow('continuation proof');
+      expect(await fs.readFile(pointer, 'utf8')).toBe(session);
+      expect(await fs.readFile(pointer + '.worker-policy', 'utf8')).toBe(proof);
+      expect(await store.getLane(lane.id)).toMatchObject({ state: 'dirty', contextResetPending: true });
+      expect((await store.acquire(agy)).lane.id).not.toBe(lane.id);
+    });
+
+  it.each(['worker-abort-v1', 'hook-denial-v1'])('archives a matching %s policy only for the requested worker', async policy => {
+    const agy = { ...identity, backend: 'agy' as const };
+    const { lane } = await store.acquire(agy, { pooled: true });
+    const sessions = path.join(testHome, '.remote-cli', 'agy-sessions');
+    const pointer = path.join(sessions, lane.executorThreadId + '.json');
+    const other = path.join(sessions, 'parent.json.worker-policy');
+    await fs.mkdir(sessions, { recursive: true });
+    await fs.writeFile(pointer, JSON.stringify({ id: 'synthetic-session', transport: 'acp', retired: false }));
+    await fs.writeFile(other, 'retained');
+    const proof = JSON.stringify({ sessionId: 'synthetic-session', policy, settled: true, closed: true });
+    await fs.writeFile(pointer + '.worker-policy', proof);
+    await store.markRunning(lane.id);
+    await store.markShutdownConfirmed(lane.id, 0, true);
+    await store.markReady(lane.id);
+    await store.clearContext(lane.id, 0, agy, clearDelegatedWorkerContext);
+    const archive = pointer + '.recovery-records';
+    const [batch] = await fs.readdir(archive);
+    expect(await fs.readFile(path.join(archive, batch, path.basename(pointer) + '.worker-policy'), 'utf8')).toBe(proof);
+    expect(await fs.readFile(other, 'utf8')).toBe('retained');
+    await expect(fs.lstat(pointer + '.worker-policy')).rejects.toMatchObject({ code: 'ENOENT' });
+  });
+
   it('starts a fresh Claude executor after clearing while leaving the parent conversation intact', async () => {
     vi.stubEnv('HOME', testHome); vi.spyOn(os, 'homedir').mockReturnValue(testHome);
     vi.spyOn(console, 'log').mockImplementation(() => {});

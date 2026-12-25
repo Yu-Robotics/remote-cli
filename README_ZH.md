@@ -1940,6 +1940,13 @@ peers retain their existing behavior. Card controls expire on Router restart,
 after 24 hours, or when their bounded cache is evicted; use a newer card or the
 existing thread-scoped `/delegation reset [backend]` command when idle.
 
+From CLI 1.6.356, **Clear context** also archives the AGY worker's continuation
+proof. If an earlier CLI acknowledged the clear but left that proof behind,
+the next assignment can finish the clear after verifying the original session,
+its archived selection and process exit. A mismatch keeps the history protected.
+No earlier task is replayed. For AGY hook failures, the local CLI log records
+the failing stage and a diagnostic code without including request or chat text.
+
 From CLI 1.6.177, `/clear` and its `/new` alias reset the entire current
 thread's conversation context: all direct backend session bindings and every
 managed worker conversation, across backends and parallel worker lanes. The

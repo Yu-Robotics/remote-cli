@@ -3,6 +3,8 @@ import path from 'path';
 import { isWorkerLaneExecutorId, type DelegatedWorkerLane } from '../../delegation/DelegatedWorkerSessionStore';
 import { createHash, randomUUID } from 'crypto';
 import { syncDirectory } from '../../delegation/OwnershipRuntime';
+import { readAgyMetadata, verifyAgyDeletionTarget, type AgyDeletionTarget } from '../../delegation/AgySessionDeletion';
+import { historyIdentity } from '../../delegation/NativeHistoryFiles';
 
 export const agyOwnershipReview = 'Keep this thread and ask the device operator to inspect AGY ownership. Use /thread list to choose another thread if needed.';
 export const agySavedSelectionDeletion = 'AGY ACP host retirement is unconfirmed. To delete the thread, run /clear in the target thread to reset its conversation and archive its AGY selection, then retry /thread delete <name>.';
@@ -161,6 +163,10 @@ export function agyHostScheduleHistory(home: string, session: string, beforeFirs
 export function archiveAgyRecoveryRecords(pointer: string): void {
   const records = ['.allocation-unconfirmed', '.checkpoint.lock', '.native-schedules']
     .map(suffix => pointer + suffix).filter(present);
+  archiveRecords(pointer, records);
+}
+
+function archiveRecords(pointer: string, records: string[]): void {
   if (!records.length) return;
   const parent = path.dirname(pointer);
   if (fs.realpathSync(parent) !== parent) throw new Error('AGY recovery directory is redirected.');
@@ -169,11 +175,79 @@ export function archiveAgyRecoveryRecords(pointer: string): void {
   if (!fs.lstatSync(archive).isDirectory() || fs.realpathSync(archive) !== archive) throw new Error('AGY recovery archive is redirected.');
   const batch = path.join(archive, randomUUID());
   fs.mkdirSync(batch, { mode: 0o700 });
+  syncDirectory(archive); syncDirectory(parent);
   for (const record of records) {
     fs.renameSync(record, path.join(batch, path.basename(record)));
     syncDirectory(batch); syncDirectory(parent);
   }
-  syncDirectory(archive);
+}
+
+async function matchesDetachedWorker(target: AgyDeletionTarget): Promise<boolean> {
+  await verifyAgyDeletionTarget(target, true, false, true);
+  const database = await historyIdentity(target.createdFile.path, 'file');
+  if (database.dev !== target.createdFile.dev || database.ino !== target.createdFile.ino) return false;
+  const file = detachedSelectionFile(target.pointer, target.sessionId);
+  const saved = JSON.parse((await readAgyMetadata(file, 1024 * 1024)).toString('utf8'));
+  return saved?.retirement === 'unconfirmed' && saved.session?.transport === 'acp' && !saved.session.adopted
+    && saved.session.id === target.sessionId
+    && createHash('sha256').update(JSON.stringify(saved.session)).digest('hex') === target.pointerHash;
+}
+
+/** Only a persisted Worker clear may disconnect a continuation proof. Normal
+ * ACP startup also archives recovery records and must keep this file live. */
+export async function archiveClearedAgyWorkerPolicy(lane: DelegatedWorkerLane, pointer: string, action: 'clear' | 'repair'): Promise<void> {
+  const policy = pointer + '.worker-policy';
+  const current = lane.contextGeneration ?? 0;
+  const cleared = lane.lastClearedGeneration !== undefined && lane.lastClearedGeneration < current
+    && !lane.nativeSession && !lane.initializedPrompt;
+  const authorized = action === 'clear' ? lane.state === 'dirty' && lane.contextResetPending
+    : cleared && lane.state === 'ready' && !lane.contextResetPending && !lane.cleanupPending;
+  const refused = new Error('AGY worker clear could not verify the saved continuation proof. Original history was retained.');
+  try {
+    if (!present(policy)) return;
+    const selected = present(pointer);
+    if (action === 'repair' && selected) {
+      // Never reset a later selection based on a stale card. A restored
+      // pointer to the cleared conversation cannot authorize its reuse.
+      const session = JSON.parse((await readAgyMetadata(pointer, Number(MAX_POINTER_BYTES))).toString('utf8'));
+      if (lane.nativeSessionHistory?.some(target => target.sessionId === session?.id)) throw refused;
+      return;
+    }
+    if (!authorized || lane.backend !== 'agy' || !isWorkerLaneExecutorId(lane.executorThreadId)
+      || path.basename(pointer) !== lane.executorThreadId + '.json'
+      || lane.nativeGroupExitGeneration !== current || lane.nativeHistoryExitUnconfirmed || lane.nativeMaintenanceExitUnconfirmed
+      || lane.nativeSessionConflict || lane.nativeDeleteRequested || lane.contextRetired || lane.workspaceDiscarded) throw refused;
+
+    const raw = await readAgyMetadata(policy, Number(MAX_POINTER_BYTES));
+    const proof = JSON.parse(raw.toString('utf8'));
+    const generation = !selected && cleared ? lane.lastClearedGeneration! : current;
+    // An obsolete policy may be explicitly disconnected, never resumed.
+    const supported = proof?.policy === 'hook-denial-v2' || proof?.policy === 'worker-abort-v1'
+      || selected && proof?.policy === 'hook-denial-v1';
+    if (!proof || typeof proof.sessionId !== 'string' || !AGY_SESSION_ID_RE.test(proof.sessionId)
+      || !supported || typeof proof.closed !== 'boolean' || typeof proof.settled !== 'boolean'
+      || proof.recoveredGeneration !== undefined && (!Number.isSafeInteger(proof.recoveredGeneration)
+        || proof.recoveredGeneration < 1 || proof.recoveredGeneration > generation)) throw refused;
+
+    // An interrupted clear still owns nativeSession. A completed pre-fix
+    // clear moved that same receipt to history, even if later retries failed.
+    const target = lane.nativeSession ?? (!selected && cleared ? lane.nativeSessionHistory?.at(-1) : undefined);
+    if (target && (target.backend !== 'agy' || target.executorThreadId !== lane.executorThreadId
+      || target.pointer !== pointer || target.sessionId !== proof.sessionId)) throw refused;
+    if (selected) {
+      const bytes = await readAgyMetadata(pointer, Number(MAX_POINTER_BYTES));
+      const session = JSON.parse(bytes.toString('utf8'));
+      if (session?.transport !== 'acp' || session.id !== proof.sessionId || session.adopted
+        || target && createHash('sha256').update(bytes).digest('hex') !== target.pointerHash) throw refused;
+    } else if (target?.backend !== 'agy' || !proof.closed || !await matchesDetachedWorker(target)) throw refused;
+    if (!(await readAgyMetadata(policy, Number(MAX_POINTER_BYTES))).equals(raw) || present(pointer) !== selected) throw refused;
+    // Move the proof first. A failed detach leaves the lane pending and the
+    // original pointer available to finish the same clear after restart.
+    archiveRecords(pointer, [policy]);
+  } catch {
+    // Filesystem and JSON exceptions can contain native paths or history.
+    throw refused;
+  }
 }
 
 export function assertAgyHistoryDeletable(pointer: string): void {
@@ -181,6 +255,10 @@ export function assertAgyHistoryDeletable(pointer: string): void {
   if (present(pointer + '.allocation-unconfirmed')) throw new Error('AGY allocation ownership is unconfirmed; retained evidence cannot be discarded.');
   if (present(pointer + '.checkpoint.lock')) throw new Error('AGY checkpoint transition is unconfirmed; retained state cannot be discarded.');
   if (present(pointer + '.native-schedules')) throw new Error('AGY native schedule ownership remains; keep the original selection and use a new thread.');
+}
+
+function detachedSelectionFile(pointer: string, id: string): string {
+  return path.join(pointer + '.detached-acp', createHash('sha256').update(id).digest('hex') + '.json');
 }
 
 /** Archive an unconfirmed ACP selection before unlinking it. Returns false for
@@ -193,8 +271,7 @@ export function detachAgySelection(pointer: string): boolean {
   if (session.transport !== 'acp') return false;
   const archive = pointer + '.detached-acp';
   fs.mkdirSync(archive, { recursive: true, mode: 0o700 });
-  const key = createHash('sha256').update(session.id).digest('hex');
-  const file = path.join(archive, key + '.json'), temporary = file + '.tmp';
+  const file = detachedSelectionFile(pointer, session.id), temporary = file + '.tmp';
   const evidence = { session, retirement: 'unconfirmed',
     ...(fs.existsSync(pointer + '.checkpoint') ? { legacyCheckpoint: fs.readFileSync(pointer + '.checkpoint', 'utf8') } : {}) };
   const fd = fs.openSync(temporary, 'w', 0o600);

@@ -1,5 +1,5 @@
 import fs from 'fs/promises';
-import { detachAgySelection, shouldRetainAgyWorkerLaneFiles } from '../executor/agy/AgySessionSelection';
+import { archiveClearedAgyWorkerPolicy, detachAgySelection, shouldRetainAgyWorkerLaneFiles } from '../executor/agy/AgySessionSelection';
 import os from 'os';
 import path from 'path';
 import type { DelegatedWorkerLane } from './DelegatedWorkerSessionStore';
@@ -79,7 +79,11 @@ export async function clearDelegatedWorkerContext(lane: DelegatedWorkerLane, hom
   for (const candidate of homes) {
     const directory = path.join(candidate, '.remote-cli', `${lane.backend}-sessions`);
     const pointer = path.join(directory, `${lane.executorThreadId}.json`);
-    if (lane.backend !== 'agy' || !detachAgySelection(pointer)) await unlinkFile(pointer);
+    if (lane.backend === 'agy') {
+      await archiveClearedAgyWorkerPolicy(lane, pointer, 'clear');
+      if (detachAgySelection(pointer)) continue;
+    }
+    await unlinkFile(pointer);
     if (lane.backend === 'dsh') await unlinkFile(path.join(directory, `${lane.executorThreadId}.handoff.json`));
   }
 }

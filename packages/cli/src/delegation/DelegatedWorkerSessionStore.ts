@@ -280,20 +280,29 @@ export class DelegatedWorkerSessionStore {
           state: 'dirty', cleanupPending: false, updatedAt: Date.now(),
           cleanupError: 'Multiple delegated worker lanes matched one identity.' });
       } else if (ready.length >= 1) {
-        const lane = { ...ready[0], state: 'preparing' as const, updatedAt: Date.now(),
+        // Older Worker cards detached the selection but left its proof live.
+        // Complete only a recorded clear, while the idle generation is locked.
+        const prior = ready[0];
+        if (prior.backend === 'agy' && prior.lastClearedGeneration !== undefined && !prior.nativeSession) {
+          const target = prior.nativeSessionHistory?.at(-1);
+          if (target?.backend === 'agy' && await this.isNativeIdentityExclusive(prior.id, target)) {
+            const { archiveClearedAgyWorkerPolicy } = await import('../executor/agy/AgySessionSelection');
+            const pointer = path.join(os.homedir(), '.remote-cli', 'agy-sessions', prior.executorThreadId + '.json');
+            await archiveClearedAgyWorkerPolicy(prior, pointer, 'repair');
+          }
+        }
+        const generation = prior.contextGeneration ?? 0;
+        const lane = { ...prior, state: 'preparing' as const, updatedAt: Date.now(),
           shutdownConfirmedGeneration: undefined,
           // Preparation starts no native worker. Carry the last exit proof
           // until markRunning durably invalidates it before executor creation.
-          nativeGroupExitGeneration: ready[0].nativeGroupExitGeneration === (ready[0].contextGeneration ?? 0)
-            ? (ready[0].contextGeneration ?? 0) + 1 : undefined,
-          nativeHistoryExitUnconfirmed: ready[0].nativeHistoryExitUnconfirmed ||
-            (!!ready[0].nativeSession || !!ready[0].nativeSessionHistory?.length)
-              && ready[0].nativeGroupExitGeneration !== (ready[0].contextGeneration ?? 0),
-          contextGeneration: (ready[0].contextGeneration ?? 0) + 1, pooled };
+          nativeGroupExitGeneration: prior.nativeGroupExitGeneration === generation ? generation + 1 : undefined,
+          nativeHistoryExitUnconfirmed: prior.nativeHistoryExitUnconfirmed ||
+            (!!prior.nativeSession || !!prior.nativeSessionHistory?.length) && prior.nativeGroupExitGeneration !== generation,
+          contextGeneration: generation + 1, pooled };
         await this.writeAndRemember(lane);
         // The preparing record clears shutdown confirmation and advances the
         // group marker. Keep the original pair only for this exact acquisition.
-        const prior = ready[0];
         if (prior.nativeSession?.backend === 'agy' && prior.contextGeneration !== undefined
           && prior.nativeGroupExitGeneration === prior.contextGeneration && shutdownConfirmed(prior)) {
           this.previousAgyExits.set(lane, prior.contextGeneration);

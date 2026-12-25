@@ -27,9 +27,27 @@ describe('private AGY event relay and hook overlay', () => {
     await fs.writeFile(target, JSON.stringify({ step_index: 0, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', content: 'Synthetic result' }) + '\n');
     relay = new AgyHookRelay(home, accept, fault); descriptor = await relay.start(); relay.bindSession('synthetic-session');
     descriptorFile = path.join(home, 'relay.json'); await fs.writeFile(descriptorFile, JSON.stringify(descriptor));
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
   });
   afterEach(async () => { await relay.close(); vi.restoreAllMocks(); accept.mockClear(); fault.mockClear(); await fs.rm(home, { recursive: true, force: true }); });
   const payload = (locator: string, session = 'synthetic-session') => JSON.stringify({ conversationId: session, transcriptPath: locator });
+  const diagnostics = () => vi.mocked(console.warn).mock.calls;
+  const hookBody = (event: string, locator = target, session = 'synthetic-session') =>
+    Buffer.from(JSON.stringify({ event, payload: JSON.parse(payload(locator, session)) }));
+  const deliver = async (chunks: readonly (Buffer | Error)[]) => {
+    const request = {
+      method: 'POST', url: '/hook', headers: { authorization: `Bearer ${descriptor.token}` },
+      destroy: vi.fn(),
+      async *[Symbol.asyncIterator]() { for (const chunk of chunks) { if (chunk instanceof Error) throw chunk; yield chunk; } },
+    };
+    const response = {
+      status: 0, body: undefined as string | undefined,
+      writeHead(status: number) { this.status = status; return this; },
+      end(body?: string) { this.body = body; return this; },
+    };
+    await (relay as any).receive(request, response);
+    return { request, response };
+  };
 
   it('reads only on an authenticated callback and returns the actual decision', async () => {
     expect(accept).not.toHaveBeenCalled();
@@ -51,11 +69,13 @@ describe('private AGY event relay and hook overlay', () => {
       request.end('{}');
     });
     expect(status).toBe(403); expect(accept).not.toHaveBeenCalled(); expect(fault).not.toHaveBeenCalled();
+    expect(diagnostics()).toEqual([]);
   });
   it('refuses cross-session/outside locators and returns deny on relay errors', async () => {
     expect(await relayHook(descriptorFile, 'PreInvocation', payload(target, 'other-session'))).toEqual({ terminationBehavior: 'terminate' });
     expect(await relayHook(descriptorFile, 'PreToolUse', payload(descriptorFile))).toMatchObject({ decision: 'deny' });
     expect(fault).toHaveBeenCalledTimes(2); expect(accept).not.toHaveBeenCalled();
+    expect(diagnostics().at(-1)?.[1]).toMatchObject({ stage: 'transcript-read', code: 'transcript-location' });
     expect(() => relay.bindSession('other')).toThrow('rebound');
   });
   it('rejects a symlink locator even to another synthetic file inside its HOME', async () => {
@@ -101,7 +121,13 @@ describe('private AGY event relay and hook overlay', () => {
     await fs.truncate(target, 8 * 1024 * 1024 + 1);
     await relayHook(descriptorFile, 'Stop', payload(target)); expect(fault).toHaveBeenCalledTimes(2);
     expect(fault).toHaveBeenLastCalledWith(expect.stringContaining('8 MiB record'));
+    expect(diagnostics().map(([, detail]) => detail)).toEqual(expect.arrayContaining([
+      expect.objectContaining({ stage: 'transcript-read', status: 409, event: 'Stop', code: 'transcript-json' }),
+      expect.objectContaining({ stage: 'transcript-read', status: 409, event: 'Stop', code: 'transcript-limit-record' }),
+    ]));
     await fs.truncate(target, MAX_TRANSCRIPT + 1);
+    await relayHook(descriptorFile, 'Stop', payload(target));
+    expect(diagnostics().at(-1)?.[1]).toMatchObject({ stage: 'transcript-read', code: 'transcript-limit-snapshot' });
     const error = await relay.readCheckpointTranscript().catch(reason => reason);
     expect(new AgyAcpStartupError('session-load', error).message).toBe('AGY transcript exceeds the 64 MiB snapshot limit.');
     expect(accept).not.toHaveBeenCalled();
@@ -137,5 +163,95 @@ describe('private AGY event relay and hook overlay', () => {
     expect(await relayHook(descriptorFile, 'PreToolUse', '{}')).toMatchObject({ decision: 'deny' });
     expect(await relayHook(descriptorFile, 'PreInvocation', '{}')).toEqual({ terminationBehavior: 'terminate' });
     expect(await relayHook(descriptorFile, 'Stop', '{}')).toEqual({});
+  });
+  it('keeps successful authenticated hooks silent while returning the original decision', async () => {
+    const { response } = await deliver([hookBody('PreToolUse')]);
+    expect(response).toMatchObject({ status: 200, body: JSON.stringify({ decision: 'allow' }) });
+    expect(accept).toHaveBeenCalledOnce(); expect(fault).not.toHaveBeenCalled(); expect(diagnostics()).toEqual([]);
+  });
+  it.each([
+    ['request read arbitrary code', [Object.assign(new Error('private-message-sentinel'), {
+      code: 'SECRET_CODE_sentinel', path: path.join(os.tmpdir(), 'private-path'), name: 'SecretName' })], 'request-read', undefined, 'request-read-failed'],
+    ['JSON parsing', [Buffer.from('{"event":"PreToolUse","secret":"private-body-sentinel"')], 'json-parse', undefined, 'invalid-json'],
+    ['envelope validation with unknown event', [Buffer.from(JSON.stringify({ event: 'SecretEvent-sentinel',
+      payload: { conversationId: 'synthetic-session' } }))], 'envelope-validation', undefined, 'invalid-envelope'],
+    ['envelope validation with known event', [Buffer.from(JSON.stringify({ event: 'PreToolUse',
+      payload: { conversationId: 'private-session-sentinel' } }))], 'envelope-validation', 'PreToolUse', 'invalid-envelope'],
+    ['body overflow', [Buffer.alloc(256 * 1024 + 1, 0x78)], 'body-overflow', undefined, 'body-limit'],
+  ] as const)('diagnoses authenticated %s without leaking request or error data', async (_name, chunks, stage, event, code) => {
+    const { request, response } = await deliver(chunks);
+    expect(response.status).toBe(stage === 'body-overflow' ? 413 : 409);
+    expect(fault).toHaveBeenCalledOnce();
+    if (stage === 'body-overflow') { expect(fault.mock.calls[0]).toEqual([]); expect(request.destroy).toHaveBeenCalledOnce(); }
+    else expect(fault).toHaveBeenLastCalledWith(undefined);
+    expect(diagnostics()).toEqual([['[AgyHookRelay] Authenticated hook failure',
+      { stage, status: response.status, ...(event ? { event } : {}), code }]]);
+    expect(JSON.stringify(diagnostics())).not.toMatch(/private-|SecretEvent|SECRET_CODE|SecretName/);
+  });
+  it('keeps allowlisted request-read codes while redacting other error fields', async () => {
+    const hostile = Object.assign(new Error('private-read-message'), { code: 'EACCES', path: target });
+    await deliver([hostile]);
+    expect(diagnostics()).toEqual([['[AgyHookRelay] Authenticated hook failure',
+      { stage: 'request-read', status: 409, code: 'EACCES' }]]);
+    expect(JSON.stringify(diagnostics())).not.toMatch(/private-read-message|transcript_full/);
+  });
+  it('deduplicates identical authenticated failure diagnostics', async () => {
+    const invalid = Buffer.from('{');
+    await deliver([invalid]); await deliver([invalid]);
+    expect(fault).toHaveBeenCalledTimes(2);
+    expect(diagnostics()).toHaveLength(1);
+    expect(diagnostics()[0][1]).toMatchObject({ stage: 'json-parse', status: 409, code: 'invalid-json' });
+  });
+  it('keeps authenticated failure fencing and response behavior if local logging throws', async () => {
+    vi.mocked(console.warn).mockImplementationOnce(() => { throw new Error('Synthetic logger failure'); });
+    const result = await deliver([Buffer.from('{')]);
+    expect(result.response.status).toBe(409);
+    expect(fault).toHaveBeenCalledOnce();
+    expect(fault).toHaveBeenLastCalledWith(undefined);
+  });
+  it('classifies transcript read failures using static codes without logging path or transcript content', async () => {
+    await fs.unlink(target);
+    let result = await deliver([hookBody('PreToolUse')]);
+    expect(result.response.status).toBe(409);
+    expect(fault).toHaveBeenLastCalledWith(undefined);
+    expect(diagnostics().at(-1)?.[1]).toEqual({ stage: 'transcript-read', status: 409, event: 'PreToolUse', code: 'ENOENT' });
+    expect(JSON.stringify(diagnostics())).not.toContain(home);
+
+    await fs.mkdir(path.dirname(target), { recursive: true });
+    await fs.writeFile(target, JSON.stringify({ step_index: 'private-schema-sentinel', source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', content: 'private-transcript-sentinel' }) + '\n');
+    result = await deliver([hookBody('PreInvocation')]);
+    expect(result.response.status).toBe(409);
+    expect(fault).toHaveBeenCalledTimes(2);
+    expect(diagnostics().at(-1)?.[1]).toEqual({ stage: 'transcript-read', status: 409, event: 'PreInvocation', code: 'invalid-transcript' });
+    expect(JSON.stringify(diagnostics())).not.toMatch(/private-schema|private-transcript|synthetic-session|transcript_full/);
+  });
+  it('classifies accept-callback and response-encoding failures while preserving 409 and fence calls', async () => {
+    accept.mockImplementationOnce(() => { throw Object.assign(new Error('private-accept-message'), {
+      code: 'ARBITRARY_CODE', path: target, name: 'PrivateName' }); });
+    let result = await deliver([hookBody('PreInvocation')]);
+    expect(result.response.status).toBe(409);
+    expect(fault).toHaveBeenCalledTimes(1); expect(fault).toHaveBeenLastCalledWith(undefined);
+    expect(diagnostics()).toEqual([['[AgyHookRelay] Authenticated hook failure',
+      { stage: 'accept-callback', status: 409, event: 'PreInvocation', code: 'accept-callback-failed' }]]);
+    expect(JSON.stringify(diagnostics())).not.toMatch(/private-accept|ARBITRARY_CODE|PrivateName|transcript_full/);
+
+    accept.mockImplementationOnce(() => { const circular: any = { decision: 'allow' }; circular.self = circular; return circular; });
+    result = await deliver([hookBody('PostToolUse')]);
+    expect(result.response.status).toBe(409);
+    expect(fault).toHaveBeenCalledTimes(2); expect(fault).toHaveBeenLastCalledWith(undefined);
+    expect(diagnostics().at(-1)?.[1]).toEqual({ stage: 'response-encode', status: 409, event: 'PostToolUse', code: 'response-encode-failed' });
+    expect(result.response.body).toBeUndefined();
+  });
+  it('distinguishes a changing snapshot from invalid JSON without inspecting exception getters', async () => {
+    const get = vi.fn(() => { throw new Error('Private diagnostic getter'); });
+    vi.spyOn(relay as any, 'read')
+      .mockRejectedValueOnce(new Error('Output changed during snapshot.'))
+      .mockRejectedValueOnce(Object.defineProperty({}, 'code', { get }));
+    await deliver([hookBody('PostToolUse')]);
+    await deliver([hookBody('PostToolUse')]);
+    expect(get).not.toHaveBeenCalled();
+    expect(diagnostics().map(([, detail]) => detail.code)).toEqual(['transcript-changed', 'transcript-read-failed']);
+    expect(fault).toHaveBeenCalledTimes(2);
+    expect(accept).not.toHaveBeenCalled();
   });
 });

@@ -13,6 +13,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 - Corrected deployment, protocol, security, backend-switching, and release instructions; marked superseded plans and test reports as historical.
 
+## [1.6.356] - 2026-12-25
+
+### Fixed
+- Archive the matching AGY worker continuation proof on explicit context reset. Preserve it during ordinary reuse. Before reusing a previously cleared worker, verify the archived selection, creation receipt, database identity and process exit before retiring a leftover proof. Keep native history and never replay an earlier assignment.
+- Record the failure stage, status and a bounded error category for authenticated AGY hook relay failures in the local CLI log. Omit private request data and native error text and keep the existing failure handling.
+
 ## [1.6.355] - 2026-12-21
 
 ### Fixed

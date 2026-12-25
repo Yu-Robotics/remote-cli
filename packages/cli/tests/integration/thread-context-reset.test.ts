@@ -1,4 +1,7 @@
 import { AgyAcpRuntime } from '../../src/executor/agy/AgyAcpRuntime';
+import { AgyExecutor } from '../../src/executor/AgyExecutor';
+import { detachAgySelection } from '../../src/executor/agy/AgySessionSelection';
+import { captureAgyDeletionTarget } from '../../src/delegation/AgySessionDeletion';
 import { crashAgyOverlay } from '../scheduling/agyHookCrashFixture';
 import { randomUUID } from 'crypto';
 import { captureCodexDeletionTarget } from '../../src/delegation/NativeSessionDeletion';
@@ -168,6 +171,190 @@ describe('thread-wide conversation reset', () => {
     const next = await delegation.laneStore.acquire({ threadId, backend: 'agy', workingDirectory: project, workspaceGeneration: 3 }, { pooled: true });
     expect(next.lane.id).toBe(worker.id); expect(next.lane.contextGeneration).toBe(2);
     await delegation.laneStore.markReady(next.lane.id);
+  });
+
+  async function savedAgyWorker(settled: boolean) {
+    const worker = await lane('agy');
+    const id = randomUUID();
+    const selection = pointer('agy', worker.executorThreadId);
+    const policy = selection + '.worker-policy';
+    const proof = JSON.stringify({ sessionId: id, policy: 'hook-denial-v2', settled, closed: true, claim: randomUUID() });
+    const history = await write(path.join(home, '.remote-cli', 'agy-homes', worker.executorThreadId,
+      '.gemini', 'antigravity-cli', 'conversations', id + '.db'), 'Original database');
+    await write(selection, JSON.stringify({ id, transport: 'acp', retired: false, savedAt: new Date().toISOString() }));
+    await write(policy, proof);
+    const target = await captureAgyDeletionTarget({ sessionId: id, executorThreadId: worker.executorThreadId,
+      home, cwd: project, command: 'synthetic-never-spawn' });
+    const store = delegation.laneStore;
+    await store.markRunning(worker.id);
+    await store.captureNativeSession(worker.id, 0, target);
+    await store.markShutdownConfirmed(worker.id, 0, true);
+    await ready(worker);
+    const identity = { threadId, backend: 'agy' as const, workingDirectory: project, workspaceGeneration: 3 };
+    return { worker, selection, policy, proof, target, history, identity };
+  }
+
+  it.each([true, false])('clears a real worker proof and admits fresh AGY allocation (settled: %s)', async settled => {
+    const { worker, selection, policy, proof, target, history, identity } = await savedAgyWorker(settled);
+    (handler as any).workerContextResetSupported = true;
+    await handler.handleMessage({ type: 'worker_context_reset', messageId: 'clear-proof', threadId, laneId: worker.id, generation: 0 } as any);
+    expect(sent).toContainEqual(expect.objectContaining({ type: 'worker_context_reset_result', messageId: 'clear-proof', success: true }));
+    expect(existsSync(selection)).toBe(false);
+    expect(existsSync(policy)).toBe(false);
+    const archive = selection + '.recovery-records';
+    const [batch] = await fs.readdir(archive);
+    expect(await fs.readFile(path.join(archive, batch, path.basename(policy)), 'utf8')).toBe(proof);
+    await reload();
+    const next = await delegation.laneStore.acquire(identity, { pooled: true });
+    expect(next.lane).toMatchObject({ id: worker.id, contextGeneration: 2, nativeSessionHistory: [target] });
+    await delegation.laneStore.markRunning(worker.id);
+    const executor = new AgyExecutor(new DirectoryGuard([home]), { threadId: worker.executorThreadId,
+      delegationWorker: true, initialWorkingDirectory: project, agyCommand: 'synthetic-never-spawn' });
+    try {
+      const runtime: AgyAcpRuntime = await (executor as any).runtime();
+      await runtime.start();
+      expect(JSON.parse(await fs.readFile(policy, 'utf8')).sessionId).toBe('synthetic-new-worker');
+    } finally { await executor.destroy(); }
+    await delegation.laneStore.markShutdownConfirmed(worker.id, 2, true);
+    await ready(worker);
+    await delegation.resetWorkerContext(threads.getThread(threadId)!, worker.id, 0);
+    expect(JSON.parse(await fs.readFile(selection, 'utf8')).id).toBe('synthetic-new-worker');
+    expect(await fs.readFile(history, 'utf8')).toBe('Original database');
+  });
+
+  it('repairs a verified pre-upgrade Clear even after a failed retry and restart', async () => {
+    const { worker, selection, policy, proof, identity, history, target } = await savedAgyWorker(false);
+    const store = delegation.laneStore;
+    await store.clearContext(worker.id, 0, identity, async () => { expect(detachAgySelection(selection)).toBe(true); });
+    // Model a previous release advancing the generation without ever starting a new native session.
+    await fs.rename(policy, policy + '.held');
+    const retry = await store.acquire(identity, { pooled: true });
+    await store.markRunning(retry.lane.id);
+    await store.markShutdownConfirmed(worker.id, 2, true);
+    await ready(worker);
+    await fs.rename(policy + '.held', policy);
+    await reload();
+    const next = await delegation.laneStore.acquire(identity, { pooled: true });
+    expect(next.lane).toMatchObject({ id: worker.id, contextGeneration: 3, lastClearedGeneration: 0, nativeSessionHistory: [target] });
+    expect(existsSync(policy)).toBe(false);
+    const archive = selection + '.recovery-records';
+    const [batch] = await fs.readdir(archive);
+    expect(await fs.readFile(path.join(archive, batch, path.basename(policy)), 'utf8')).toBe(proof);
+    expect(await fs.readFile(history, 'utf8')).toBe('Original database');
+    await ready(worker);
+  });
+
+  it('finishes an interrupted pre-upgrade detach with the pending creation receipt after restart', async () => {
+    const { worker, selection, policy, identity, history, target } = await savedAgyWorker(false);
+    await expect(delegation.laneStore.clearContext(worker.id, 0, identity, async () => {
+      expect(detachAgySelection(selection)).toBe(true);
+      throw new Error('Synthetic interruption');
+    })).rejects.toThrow('Synthetic interruption');
+    await reload();
+    expect(await delegation.laneStore.getLane(worker.id)).toMatchObject({
+      state: 'dirty', contextResetPending: true, nativeSession: target,
+    });
+    await delegation.resetWorkerContext(threads.getThread(threadId)!, worker.id, 0);
+    expect(existsSync(policy)).toBe(false);
+    expect(await delegation.laneStore.getLane(worker.id)).toMatchObject({
+      contextResetPending: false, nativeSessionHistory: [target], lastClearedGeneration: 0,
+    });
+    expect(await fs.readFile(history, 'utf8')).toBe('Original database');
+  });
+
+  it.each([true, false])('never rewrites a selection that appeared after Clear (original: %s)', async original => {
+    const { worker, selection, policy, proof, identity } = await savedAgyWorker(true);
+    const store = delegation.laneStore;
+    const prior = JSON.parse(await fs.readFile(selection, 'utf8'));
+    await store.clearContext(worker.id, 0, identity, async () => { expect(detachAgySelection(selection)).toBe(true); });
+    const id = original ? prior.id : randomUUID();
+    const replacement = JSON.stringify({ ...prior, id });
+    const nextProof = JSON.stringify({ ...JSON.parse(proof), sessionId: id });
+    await write(selection, replacement);
+    await write(policy, nextProof);
+    const acquire = store.acquire(identity, { pooled: true });
+    if (original) await expect(acquire).rejects.toThrow('continuation proof');
+    else {
+      await expect(acquire).resolves.toMatchObject({ reused: true });
+      await ready(worker);
+    }
+    expect(await fs.readFile(selection, 'utf8')).toBe(replacement);
+    expect(await fs.readFile(policy, 'utf8')).toBe(nextProof);
+    expect(existsSync(selection + '.recovery-records')).toBe(false);
+  });
+
+  it('keeps a mismatched live proof and the selected session together on a refused Clear', async () => {
+    const { worker, selection, policy, proof } = await savedAgyWorker(false);
+    const saved = await fs.readFile(selection);
+    const other = JSON.stringify({ ...JSON.parse(proof), sessionId: randomUUID() });
+    await write(policy, other);
+    await expect(delegation.resetWorkerContext(threads.getThread(threadId)!, worker.id, 0)).rejects.toThrow('continuation proof');
+    expect(await fs.readFile(selection)).toEqual(saved);
+    expect(await fs.readFile(policy, 'utf8')).toBe(other);
+    expect(existsSync(selection + '.detached-acp')).toBe(false);
+    expect(existsSync(selection + '.recovery-records')).toBe(false);
+  });
+
+  it.each(['.recovery-records', '.detached-acp'])('never acknowledges a partial clear at %s and permits a retry', async suffix => {
+    const { worker, selection, policy, proof, history } = await savedAgyWorker(true);
+    const obstruction = await write(selection + suffix);
+    (handler as any).workerContextResetSupported = true;
+    await handler.handleMessage({ type: 'worker_context_reset', messageId: 'blocked-clear', threadId, laneId: worker.id, generation: 0 } as any);
+    expect(sent).toContainEqual(expect.objectContaining({ type: 'worker_context_reset_result', messageId: 'blocked-clear', success: false }));
+    expect(await delegation.laneStore.getLane(worker.id)).toMatchObject({ state: 'dirty', contextResetPending: true });
+    expect(existsSync(selection)).toBe(true);
+    if (suffix === '.recovery-records') expect(await fs.readFile(policy, 'utf8')).toBe(proof);
+    await fs.unlink(obstruction);
+    await reload();
+    await delegation.resetWorkerContext(threads.getThread(threadId)!, worker.id, 0);
+    expect(existsSync(selection)).toBe(false);
+    expect(existsSync(policy)).toBe(false);
+    const archive = selection + '.recovery-records';
+    const batches = await fs.readdir(archive);
+    expect(batches).toHaveLength(1);
+    expect(await fs.readFile(path.join(archive, batches[0], path.basename(policy)), 'utf8')).toBe(proof);
+    expect(await fs.readFile(history, 'utf8')).toBe('Original database');
+  });
+
+  it.each(['missing archive', 'changed archive', 'replaced database', 'different session', 'newer proof', 'unclosed proof'])
+    ('keeps an ambiguous pre-upgrade proof in place after a %s', async fault => {
+      const { worker, selection, policy, proof, identity, history } = await savedAgyWorker(false);
+      await delegation.laneStore.clearContext(worker.id, 0, identity, async () => {
+        expect(detachAgySelection(selection)).toBe(true);
+      });
+      const directory = selection + '.detached-acp';
+      const file = path.join(directory, (await fs.readdir(directory))[0]);
+      if (fault === 'missing archive') await fs.unlink(file);
+      if (fault === 'changed archive') {
+        const saved = JSON.parse(await fs.readFile(file, 'utf8'));
+        saved.session.retired = true;
+        await write(file, JSON.stringify(saved));
+      }
+      if (fault === 'replaced database') {
+        await fs.rename(history, history + '.original');
+        await write(history, 'Replacement database');
+      }
+      if (fault === 'different session') await write(policy, JSON.stringify({ ...JSON.parse(proof), sessionId: randomUUID() }));
+      if (fault === 'newer proof') await write(policy, JSON.stringify({ ...JSON.parse(proof), recoveredGeneration: 1 }));
+      if (fault === 'unclosed proof') await write(policy, JSON.stringify({ ...JSON.parse(proof), closed: false }));
+      const before = await fs.readFile(policy);
+      await expect(delegation.laneStore.acquire(identity, { pooled: true })).rejects.toThrow('continuation proof');
+      expect(await fs.readFile(policy)).toEqual(before);
+      expect(await delegation.laneStore.getLane(worker.id)).toMatchObject({ state: 'ready', contextGeneration: 1 });
+      expect(existsSync(selection + '.recovery-records')).toBe(false);
+    });
+
+  it('preserves an ordinary continuation and refuses an unrelated missing selection', async () => {
+    const { worker, selection, policy, proof, identity } = await savedAgyWorker(true);
+    await delegation.laneStore.acquire(identity, { pooled: true });
+    expect(await fs.readFile(policy, 'utf8')).toBe(proof);
+    await fs.unlink(selection);
+    const executor = new AgyExecutor(new DirectoryGuard([home]), { threadId: worker.executorThreadId,
+      delegationWorker: true, initialWorkingDirectory: project, agyCommand: 'synthetic-never-spawn' });
+    try { await expect(executor.execute('No replacement')).rejects.toThrow('saved AGY worker selection is missing'); }
+    finally { await executor.destroy(); }
+    expect(await fs.readFile(policy, 'utf8')).toBe(proof);
+    await ready(worker);
   });
 
   it('recovers crash-left hooks after the real worker-card clear without replacing history', async () => {
