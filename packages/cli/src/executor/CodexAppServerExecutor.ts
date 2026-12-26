@@ -67,7 +67,7 @@ interface ActiveTurn {
   sideEffectsStarted: boolean;
   emittedTools: Map<string, { title?: string; description?: string; fallback?: boolean; completed?: boolean }>;
   itemPhases: Map<string, string>;
-  assistantText: Map<string, string>;
+  assistantText: Map<string, { text: string; textItemId?: number }>;
   temporaryFiles: string[];
   images: CodexImages;
   timeoutTimer?: ReturnType<typeof setTimeout>;
@@ -220,6 +220,8 @@ export class CodexAppServerExecutor implements IExecutor {
   private threadReady = false;
   private preparingSchedule?: { cancelled: boolean };
   private activeTurn: ActiveTurn | null = null;
+  // Keep the ordinal distinct across native turns of one goal or coordinator request.
+  private nextTextItemId = 1;
   private compactWaiter: CompactWaiter | null = null;
   private transportStop: Promise<void> | null = null;
   private pendingUserInputs: PendingUserInput[] = [];
@@ -1604,8 +1606,7 @@ export class CodexAppServerExecutor implements IExecutor {
       case 'item/agentMessage/delta':
         if (this.activeTurn && typeof params.delta === 'string') {
           const itemId = typeof params.itemId === 'string' ? params.itemId : '';
-          this.activeTurn.assistantText.set(itemId, (this.activeTurn.assistantText.get(itemId) ?? '') + params.delta);
-          this.emitAssistantText(this.activeTurn, params.delta);
+          this.emitAssistantText(this.activeTurn, itemId, params.delta);
           const phase = params.itemId ? this.activeTurn.itemPhases.get(params.itemId) : undefined;
           if (phase === 'commentary') {
             this.activityTracker.emitPublicText(params.delta);
@@ -1827,13 +1828,20 @@ export class CodexAppServerExecutor implements IExecutor {
     }
   }
 
-  private emitAssistantText(active: ActiveTurn, text: string): void {
+  private emitAssistantText(active: ActiveTurn, itemId: string, text: string): void {
+    let item = active.assistantText.get(itemId);
+    if (!item) {
+      item = { text: '', textItemId: itemId ? this.nextTextItemId++ : undefined };
+      active.assistantText.set(itemId, item);
+    }
+    item.text += text;
     active.output.push(text);
     if (this.goalRun && active.output.reduce((size, part) => size + part.length, 0) > 65_536) {
       active.output = ['[Earlier native goal output omitted from this diagnostic buffer]\n',
         active.output.join('').slice(-65_536)];
     }
-    active.options.onStream?.(text);
+    if (item.textItemId !== undefined) active.options.onStream?.(text, item.textItemId);
+    else active.options.onStream?.(text);
     active.options.onDisplayText?.(text);
   }
 
@@ -1851,12 +1859,16 @@ export class CodexAppServerExecutor implements IExecutor {
     switch (item.type) {
       case 'agentMessage': {
         // Completed native assistant items can arrive without any delta events.
-        const displayed = active.assistantText.get(id) ?? active.assistantText.get('') ?? '';
+        const previous = active.assistantText.get(id) ?? active.assistantText.get('');
+        const displayed = previous?.text ?? '';
         if (typeof item.text === 'string' && item.text.startsWith(displayed)) {
           const suffix = item.text.slice(displayed.length);
-          if (!active.assistantText.has(id)) active.assistantText.delete('');
-          active.assistantText.set(id, item.text);
-          if (suffix) this.emitAssistantText(active, suffix);
+          // A delta without an ID already used the legacy stream. Keep its suffix there.
+          if (previous && !active.assistantText.has(id)) {
+            active.assistantText.delete('');
+            active.assistantText.set(id, previous);
+          }
+          if (suffix) this.emitAssistantText(active, id, suffix);
         }
         break;
       }

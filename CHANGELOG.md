@@ -13,6 +13,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 - Corrected deployment, protocol, security, backend-switching, and release instructions; marked superseded plans and test reports as historical.
 
+## [1.6.358] - 2026-12-26
+
+### Fixed
+- Keep streamed assistant text together when a tool label or result updates an existing Feishu card row. This also applies to older clients.
+- Keep each identified Codex message in its original position as concurrent tools start and finish. The CLI sends an optional numeric text item ID on protocol v1. The Router updates the corresponding Markdown block, preserves independent tool rows and seals earlier text at a connection gap.
+
 ## [1.6.357] - 2026-12-26
 
 ### Fixed

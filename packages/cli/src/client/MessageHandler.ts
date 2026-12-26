@@ -2831,7 +2831,7 @@ You can also use natural language commands to control Claude Code CLI.`,
       await this.assertNativeCommandReady(threadId, executor);
       this.markExecuting(this.activeThreadOperations.get(threadId), executor);
       const result = await executor.execute(backendCommand, {
-        onStream: (chunk) => this.sendStreamChunk(messageId, threadId, chunk),
+        onStream: (chunk, textItemId) => this.sendStreamChunk(messageId, threadId, chunk, textItemId),
         onToolUse: (toolUse) => this.sendToolUse(messageId, threadId, toolUse),
         onToolResult: (toolResult) => this.sendToolResult(messageId, threadId, toolResult),
         onPlanMode: (plan) => this.sendPlanMode(messageId, threadId, plan),
@@ -3246,9 +3246,9 @@ You can also use natural language commands to control Claude Code CLI.`,
         onApprovalResolved: (requestId: string, status: ApprovalStatus) => { if (isCurrent()) this.resolveApprovalCard(requestId, status); },
         onTaskNotification,
         onDisplayText: (chunk: string) => outputLinks.append(chunk),
-        onStream: (chunk: string) => {
+        onStream: (chunk: string, textItemId?: number) => {
           streamedAny = true;
-          if (this.sendStreamChunk(messageId, threadId, chunk)) imageDelivery?.offerStream(chunk, imageEligible());
+          if (this.sendStreamChunk(messageId, threadId, chunk, textItemId)) imageDelivery?.offerStream(chunk, imageEligible());
           else imageTextDropped = true;
         },
         onToolUse: (toolUse: ToolUseInfo) => {
@@ -3339,18 +3339,18 @@ You can also use natural language commands to control Claude Code CLI.`,
             } else if (canPublish()) options.onActivity?.(snapshot);
             else if (scope && !scope.isClosed()) showState('Waiting for worker results');
           } : undefined,
-          onStream: chunk => {
+          onStream: (chunk, textItemId) => {
             if (!isCurrent() || !active || scope?.isClosed()) return;
             queueMicrotask(() => {
               if (isCurrent() && active && !requestFinished && executor.isWaitingInput?.()) showState('Waiting for your input');
             });
-            if (canPublish()) options.onStream?.(chunk);
+            if (canPublish()) options.onStream?.(chunk, textItemId);
             else {
               suppressed = true;
               // ACP and Pi may set their pending-input flag just after emitting
               // the prompt. Keep real questions/approvals visible, not stale prose.
               queueMicrotask(() => {
-                if (isCurrent() && active && !scope?.isClosed() && executor.isWaitingInput?.()) options.onStream?.(chunk);
+                if (isCurrent() && active && !scope?.isClosed() && executor.isWaitingInput?.()) options.onStream?.(chunk, textItemId);
               });
             }
           },
@@ -3761,12 +3761,13 @@ You can also use natural language commands to control Claude Code CLI.`,
     }
   }
 
-  private sendStreamChunk(messageId: string, threadId: string | undefined, chunk: string): boolean {
+  private sendStreamChunk(messageId: string, threadId: string | undefined, chunk: string, textItemId?: number): boolean {
     try {
       return this.wsClient.send({
         type: 'stream',
         messageId,
         chunk,
+        ...(textItemId !== undefined && { textItemId }),
         streamType: 'text',
         openId: this.getMessageOpenId(messageId),
         threadId,

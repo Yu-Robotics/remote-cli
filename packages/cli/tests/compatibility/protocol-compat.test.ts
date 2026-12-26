@@ -53,6 +53,14 @@ describe('CLI wire compatibility', () => {
     expect(JSON.parse(socket.send.mock.calls.at(-1)![0])).toEqual(message);
   });
 
+  it.each([{}, { textItemId: 7 }])('keeps assistant identity optional on protocol v1 text frames (%j)', extra => {
+    const message: OutgoingMessage = {
+      type: 'stream', messageId: 'message-1', streamType: 'text', chunk: 'Update', timestamp: 1000, ...extra,
+    };
+    client.send(message);
+    expect(JSON.parse(socket.send.mock.calls.at(-1)![0])).toEqual(message);
+  });
+
   it('sends the heartbeat wire format without a message id', async () => {
     await vi.advanceTimersByTimeAsync(15000);
     expect(JSON.parse(socket.send.mock.calls.at(-1)![0])).toEqual({

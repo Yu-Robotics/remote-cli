@@ -299,6 +299,8 @@ export interface OutgoingMessage {
   openId?: string;
   /** Stream chunk (for streaming messages) */
   chunk?: string;
+  /** Positive local ordinal shared by text deltas of one assistant item. Never a native ID. */
+  textItemId?: number;
   /** Stream type (for typed streaming) */
   streamType?: StreamType;
   /** Tool use info (when streamType === 'tool_use') */

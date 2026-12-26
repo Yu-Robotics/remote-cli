@@ -306,6 +306,30 @@ describe('main activity card tail', () => {
     expect(runningCards().map(([id]) => id)).toEqual(hasActivity ? ['page-1'] : []);
   });
 
+  it('moves a tool just once when the same preceding assistant message grows across pages', async () => {
+    (handler as any).CARD_DATA_SIZE_LIMIT = 16000;
+    (handler as any).CARD_SIZE_BUFFER = 2000;
+    const tool = pairedTool(1);
+    const prefix = 'Checking ';
+    const content = prefix + 'more text '.repeat(1850);
+    await update([{ tag: 'markdown', content: prefix }, tool.pending], activity);
+    expect(delivered.get('root')!.some(row => row.element_id === 'tc_1')).toBe(true);
+    const body = [{ tag: 'markdown', content }, tool.small];
+    await update(body, activity);
+    expect(delivered.size).toBeGreaterThan(1);
+    expect(delivered.get('root')!.some(row => row.element_id === 'tc_1')).toBe(false);
+    expect(toolRows()).toHaveLength(1);
+    expect(toolRows()[0].header.title.content).toContain("color='red'");
+    const text = () => [...delivered.values()].flat()
+      .filter(row => row.tag === 'markdown' && typeof row.content === 'string' && row.content.includes('more text'))
+      .map(row => row.content).join('');
+    expect(text()).toBe(content);
+    await handler.finalizeStreamingMessage('root', body, undefined, 'owner');
+    expect(text()).toBe(content);
+    expect(toolRows()).toHaveLength(1);
+    expect(runningCards()).toHaveLength(0);
+  });
+
   it('clears a root-card owner before a forward migration and retries a failed destination patch', async () => {
     const tool = pairedTool(165);
     const body = (row: any) => [...elements(165), row, ...elements(20)];

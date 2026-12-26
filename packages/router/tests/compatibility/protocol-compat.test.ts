@@ -102,6 +102,21 @@ describe('Router wire compatibility', () => {
     expect(hub.supportsQueueStarted('device-1')).toBe(false);
   });
 
+  it.each([undefined, 7])('accepts v1 text with optional item identity and no new handshake (%s)', async textItemId => {
+    await receive({ type: 'binding_request', data: { deviceId: 'device-1', protocolVersion: 1 } });
+    expect(JSON.parse(socket.send.mock.calls[0][0]).data.capabilities).toBeUndefined();
+    const feishu = vi.mocked(FeishuLongConnHandler).mock.instances[0];
+    await vi.mocked(feishu.setOnStartStreaming).mock.calls[0][0]('task', 'owner', 'card', 'device-1');
+    const frame = { type: 'stream', messageId: 'task', openId: 'owner' };
+    await receive({ ...frame, streamType: 'text', textItemId, chunk: 'Before' });
+    await receive({ ...frame, streamType: 'tool_use', toolUse: { id: 'tool', name: 'Read', input: {} } });
+    await receive({ ...frame, streamType: 'text', textItemId, chunk: 'After' });
+    await receive({ ...frame, streamType: 'tool_result', toolResult: { tool_use_id: 'tool', content: 'ok' } });
+    const body = vi.mocked(feishu.updateStreamingMessage).mock.calls.at(-1)![1];
+    expect(body.map(row => row.content ?? row.tag)).toEqual(textItemId
+      ? ['BeforeAfter', 'collapsible_panel'] : ['Before', 'collapsible_panel', 'After']);
+  });
+
   it('opts into early streaming context without changing the protocol baseline', async () => {
     await receive({ type: 'binding_request', messageId: 'registration', data: {
       deviceId: 'device-1', protocolVersion: 1, capabilities: { streamingContext: true },

@@ -53,6 +53,13 @@ From CLI and Router 1.6.133, each managed delegated worker also shows its own mo
 
 ### Public Activity
 
+From Router 1.6.358, updates to an existing tool row leave the surrounding
+text together. With CLI 1.6.358 or later, a streamed Codex message also keeps
+its place when a new tool starts mid-sentence. You can read the message as
+it grows and check the tool status below it. Older clients and backends
+without message identifiers still start a new paragraph after a new tool row.
+A connection gap always separates earlier text from resumed output.
+
 From Router 1.6.158, completion pagination keeps the final body item (or complete worker group) with the completion note, optional model metadata and thread controls when they fit together. This avoids preventable footer-only continuations, including replies without model metadata. Indivisible oversized groups still split according to node, size and table limits; thread-button refreshes preserve the final body. This does not change streaming completion timing or the wire protocol.
 
 From CLI and Router 1.6.144, the latest active reply card ends with one mutable

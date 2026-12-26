@@ -2299,6 +2299,27 @@ describe('MessageHandler', () => {
   });
 
   describe('streaming output', () => {
+    it('forwards opaque text item IDs through coordinator guards without tagging tools or anonymous notices', async () => {
+      ctx.mockThreadManager.getDefaultThread().delegation = false;
+      ctx.mockExecutor.execute.mockImplementation(async (_prompt: string, options: any) => {
+        options.onStream('Pro', 1);
+        options.onToolUse({ id: 'tool', name: 'Read', input: {} });
+        options.onStream('gress', 1);
+        options.onToolResult({ tool_use_id: 'tool', content: 'ok' });
+        options.onStream('Notice');
+        options.onStream('Answer', 2);
+        return { success: true, output: 'Progress' };
+      });
+      await ctx.handler.handleMessage({ type: 'command', messageId: 'text-identity', content: 'Go', timestamp: Date.now() });
+      const frames = ctx.mockWsClient.send.mock.calls.map(([frame]) => frame)
+        .filter(frame => frame.type === 'stream' && ['text', 'tool_use', 'tool_result'].includes(frame.streamType));
+      expect(frames.map(frame => [frame.streamType, frame.chunk, frame.textItemId])).toEqual([
+        ['text', 'Pro', 1], ['tool_use', undefined, undefined], ['text', 'gress', 1],
+        ['tool_result', undefined, undefined], ['text', 'Notice', undefined], ['text', 'Answer', 2],
+      ]);
+      expect(frames[4]).not.toHaveProperty('textItemId');
+    });
+
     it('sends public pre-tool commentary before the tool and before executor completion', async () => {
       ctx.mockThreadManager.getDefaultThread().delegation = false;
       let framesBeforeCompletion: unknown[] = [];
@@ -3566,7 +3587,10 @@ describe('MessageHandler', () => {
 
     it('should map the cross-backend /skills command to ZCode /skill', async () => {
       useBackend({ type: 'zcode' });
-      ctx.mockExecutor.execute.mockResolvedValue({ success: true, output: 'skill list' });
+      ctx.mockExecutor.execute.mockImplementation(async (_prompt: string, options: any) => {
+        options.onStream('skill list');
+        return { success: true, output: 'skill list' };
+      });
 
       await ctx.handler.handleMessage({
         type: 'command',
@@ -3577,6 +3601,9 @@ describe('MessageHandler', () => {
       } as any);
 
       expect(ctx.mockExecutor.execute).toHaveBeenCalledWith('/skill', expect.anything());
+      const frame = ctx.mockWsClient.send.mock.calls.map(([message]) => message).find(message => message.chunk === 'skill list');
+      expect(frame).toMatchObject({ type: 'stream', streamType: 'text' });
+      expect(frame).not.toHaveProperty('textItemId');
       expect(ctx.mockWsClient.send).toHaveBeenCalledWith(
         expect.objectContaining({ success: true, output: 'skill list' })
       );

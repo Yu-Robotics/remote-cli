@@ -202,6 +202,168 @@ describe('RouterServer', () => {
     }
     const use = (id: string | undefined, name = 'Read', input: any = { file_path: '/project/example.ts' }) => ({ ...envelope, streamType: 'tool_use', toolUse: { id, name, input } });
     const result = (id: string | undefined, content = 'Example output', is_error = false) => ({ ...envelope, streamType: 'tool_result', toolResult: { tool_use_id: id, content, is_error } });
+    const text = (chunk: string, textItemId?: unknown) => ({ ...envelope, streamType: 'text', chunk, textItemId });
+    const liveBody = () => mockFeishuHandler.updateStreamingMessage.mock.calls.at(-1)[1];
+
+    it('keeps 62 deltas of one message together across old results and new parallel tools', async () => {
+      const { send, stream } = await connect();
+      for (const id of ['a', 'b', 'c', 'd']) await send(use(id));
+      const parts = ['Checking', ' 4 ', 'items. Inspecting co', 'ntact and reviewing the', ' remaining items today.'];
+      const widths = ['2111111', '12', '1111221111112121', '11121111121111211111', '11122112111211221'];
+      const write = async (part: number) => {
+        let pos = 0;
+        for (const size of widths[part]) {
+          const end = pos + Number(size);
+          await send(text(parts[part].slice(pos, end), 1));
+          pos = end;
+        }
+        expect(pos).toBe(parts[part].length);
+      };
+      await write(0);
+      await send(result('b'));
+      await send(result('c'));
+      expect(liveBody()[4].content).toBe(parts[0]);
+      await write(1);
+      await send(result('d'));
+      await write(2);
+      await send(result('a'));
+      await send(use('e', 'Bash', {}));
+      expect(liveBody()[4].content).toBe(parts.slice(0, 3).join(''));
+      expect(liveBody()[5].header.title.content).toContain("color='blue'");
+      await send(result('e'));
+      await send(use('f'));
+      await write(3);
+      await send(result('f'));
+      await send(use('g'));
+      await write(4);
+      await send(result('g'));
+      const snapshot = liveBody();
+      expect(snapshot).toHaveLength(8);
+      expect(snapshot[4]).toMatchObject({ tag: 'markdown', content: parts.join('') });
+      for (const [id, index] of Object.entries({ a: 0, b: 1, c: 2, d: 3, e: 5, f: 6, g: 7 })) {
+        expect(stream.toolCalls.get(id).elementIndex).toBe(index);
+        expect(snapshot[index].header.title.content).toContain("color='green'");
+      }
+      await send(text('Done.', 2));
+      await send({ ...envelope, type: 'response', success: true });
+      const body = mockFeishuHandler.finalizeStreamingMessage.mock.calls.at(-1)[1];
+      expect(body.map((element: any) => element.content).filter(Boolean)).toEqual([parts.join(''), 'Done.']);
+      expect(body[8].content).toBe('Done.');
+    });
+
+    it('keeps legacy text contiguous on label and result updates but respects a newly appended row', async () => {
+      const { send } = await connect();
+      await send(use('earlier'));
+      await send(text('Con'));
+      await send(use('earlier', 'Read', { file_path: 'example.md' }));
+      await send(text('tin'));
+      await send(result('earlier'));
+      await send(text('ue'));
+      await send(use('later'));
+      await send(text('Next'));
+      await send(result('later'));
+      expect(liveBody().map((element: any) => element.content ?? element.tag))
+        .toEqual(['collapsible_panel', 'Continue', 'collapsible_panel', 'Next']);
+    });
+
+    it('does not split anonymous text on a late item update or whitespace awaiting its first visible character', async () => {
+      const { send } = await connect();
+      await send(text('Ear', 1));
+      await send(text('An'));
+      await send(text('lier', 1));
+      await send(text('on'));
+      await send(text(' ', 2));
+      await send(text('ymous'));
+      await send(text('Next', 2));
+      await send({ ...envelope, type: 'response', success: true });
+      expect(mockFeishuHandler.finalizeStreamingMessage.mock.calls.at(-1)[1].map((row: any) => row.content))
+        .toEqual(['Earlier', 'Anonymous', ' Next']);
+    });
+
+    it('updates independent item positions during a slow patch, including the last throttled delta', async () => {
+      const { send } = await connect();
+      const patch = mockFeishuHandler.updateStreamingMessage;
+      let release!: () => void;
+      patch.mockImplementationOnce(() => new Promise<void>(resolve => { release = resolve; }));
+      const first = send(text('Pro', 1));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(liveBody()[0].content).toBe('Pro');
+      const rest = [send(use('call')), send(text('Later', 2)), send(text('gress', 1)), send(result('call'))];
+      await vi.advanceTimersByTimeAsync(0);
+      expect(patch).toHaveBeenCalledOnce();
+      release();
+      await Promise.all([first, ...rest]);
+      expect(patch.mock.calls[0][1][0].content).toBe('Pro');
+      expect(liveBody().map((element: any) => element.content ?? element.tag))
+        .toEqual(['Progress', 'collapsible_panel', 'Later']);
+      const patches = patch.mock.calls.length;
+      await send(text('123456789', 2));
+      expect(patch).toHaveBeenCalledTimes(patches);
+      await send(text('0', 2));
+      expect(patch).toHaveBeenCalledTimes(patches + 1);
+      expect(liveBody()[2].content).toBe('Later1234567890');
+      await send(text('.', 1));
+      await send({ ...envelope, type: 'response', success: true });
+      expect(mockFeishuHandler.finalizeStreamingMessage.mock.calls.at(-1)[1][0].content).toBe('Progress.');
+    });
+
+    it('retains leading whitespace and formats original Markdown after a tool, without reusing sanitized output', async () => {
+      const { send } = await connect();
+      await send(text('  ', 1));
+      await send(text('![chart]', 1));
+      await send(use('image'));
+      expect(liveBody()[0].content).toBe('  <raw>chart</raw>');
+      await send(text('(img_fixture)', 1));
+      await send(result('image'));
+      expect(liveBody()[0].content).toBe('  ![chart](img_fixture)');
+      await send(text('  ', 2));
+      await send(text('Done', 3));
+      await send({ ...envelope, type: 'response', success: true });
+      const body = mockFeishuHandler.finalizeStreamingMessage.mock.calls.at(-1)[1];
+      expect(body.map((element: any) => element.content ?? element.tag))
+        .toEqual(['  ![chart](img_fixture)', 'collapsible_panel', 'Done']);
+    });
+
+    it('treats malformed text item IDs as anonymous and bounds editable history without dropping text', async () => {
+      const { send, stream } = await connect();
+      await send({ ...text(''), chunk: { invalid: true } });
+      await send(text('', 1));
+      expect(stream.textItems).toBeUndefined();
+      for (const id of [0, -1, 0.5, '1', {}, Number.MAX_SAFE_INTEGER + 1]) await send(text('a', id));
+      await send(use('call'));
+      await send(text('b', 0));
+      await send(text('first', 1));
+      await send(text('!', 1));
+      for (let id = 2; id <= 34; id++) await send(text('row', id));
+      expect(stream.textItems.size).toBeLessThan(34);
+      await send(text('last', 1));
+      await send({ ...envelope, type: 'response', success: true });
+      const body = mockFeishuHandler.finalizeStreamingMessage.mock.calls.at(-1)[1];
+      expect(body.map((element: any) => element.content ?? element.tag))
+        .toEqual(['aaaaaa', 'collapsible_panel', 'b', 'first!', ...Array(33).fill('row'), 'last']);
+    });
+
+    it('does not drop a legacy reply followed by a paired result and a separate plan', async () => {
+      const { send } = await connect();
+      await send(use('earlier'));
+      await send(text('Found the issue.'));
+      await send(result('earlier'));
+      await send({ ...envelope, streamType: 'plan_mode', planContent: 'Verify the fix' });
+      expect(liveBody()[1].content).toBe('Found the issue.');
+      await send(text('Run checks'));
+      await send({ ...envelope, streamType: 'plan_mode', planContent: 'Run checks' });
+      expect(JSON.stringify(liveBody()).match(/Run checks/g)).toHaveLength(1);
+      await send(text('Next step. '));
+      await send(text('Inspect code'));
+      await send({ ...envelope, streamType: 'plan_mode', planContent: 'Inspect code' });
+      expect(liveBody().slice(-3)).toMatchObject([
+        { tag: 'markdown', content: 'Next step. ' }, { tag: 'hr' }, { tag: 'collapsible_panel' },
+      ]);
+      expect(JSON.stringify(liveBody()).match(/Inspect code/g)).toHaveLength(1);
+      await send(text('Second step'));
+      await send({ ...envelope, streamType: 'plan_mode', planContent: 'First step\nSecond step' });
+      expect(JSON.stringify(liveBody()).match(/Second step/g)).toHaveLength(1);
+    });
 
     it('updates the original tool row while retaining surrounding assistant text', async () => {
       const { send, stream } = await connect();
@@ -215,9 +377,9 @@ describe('RouterServer', () => {
       expect(stream.elements[index].header.title.content).toContain("<font color='blue'>•</font>");
       await send({ ...envelope, streamType: 'text', chunk: 'After tool' });
       await send(result('read-1'));
-      expect(stream.elements).toHaveLength(3);
-      expect(stream.elements[0].content).toBe('Before tool');
-      expect(stream.elements[2].content).toBe('After tool');
+      expect(liveBody()).toHaveLength(3);
+      expect(liveBody()[0].content).toBe('Before tool');
+      expect(liveBody()[2].content).toBe('After tool');
       expect(stream.elements[index].header.title.content).toContain("<font color='green'>•</font>");
       expect(stream.elements[index].expanded).toBe(false);
       expect(JSON.stringify(stream.elements[index])).toContain('/project/example.ts');
@@ -235,12 +397,12 @@ describe('RouterServer', () => {
       await send({ ...envelope, streamType: 'text', chunk: 'While tools are running' });
       await send(result('read-full-identifier'));
       await send(result('bash-full-identifier', 'Test failed', true));
-      expect(stream.elements).toHaveLength(3);
+      expect(liveBody()).toHaveLength(3);
       expect(stream.elements[0].header.title.content).toBe("<font color='green'>•</font> <raw>Read</raw> · <raw>config.ts</raw>");
       expect(stream.elements[1].header.title.content).toBe("<font color='red'>•</font> <raw>Bash</raw> · <raw>Run tests</raw>");
       expect(JSON.stringify(stream.elements[0].elements)).toContain('read-full-identifier');
       expect(JSON.stringify(stream.elements[1].elements)).toContain('bash-full-identifier');
-      expect(stream.elements[2].content).toBe('While tools are running');
+      expect(liveBody()[2].content).toBe('While tools are running');
       await send(use('bash-full-identifier', 'Bash', { command: 'npm run build' }));
       expect(stream.elements[3].header.title.content).toBe("<font color='blue'>•</font> <raw>Bash</raw>");
       expect(stream.toolCalls.get('bash-full-identifier').summary).toBeUndefined();
@@ -272,15 +434,15 @@ describe('RouterServer', () => {
       const index = stream.toolCalls.get('codex-call').elementIndex;
       await send({ ...envelope, streamType: 'text', chunk: 'Between start and result' });
       await send({ ...start, toolUse: { ...start.toolUse, description: 'Read config.ts' } });
-      expect(stream.elements).toHaveLength(2);
+      expect(liveBody()).toHaveLength(2);
       expect(stream.toolCalls.get('codex-call').elementIndex).toBe(index);
       expect(stream.elements[index].header.title.content).toContain('Read config.ts');
       await send(result('codex-call', 'First result'));
       await send(result('codex-call', 'Updated failure', true));
-      expect(stream.elements).toHaveLength(2);
+      expect(liveBody()).toHaveLength(2);
       expect(stream.elements[index].header.title.content).toBe("<font color='red'>•</font> <raw>Bash</raw> · <raw>Read config.ts</raw>");
       expect(stream.elements[index].header.title.content).not.toContain('synthetic-private-argument');
-      expect(JSON.stringify(stream.elements[1])).toContain('Between start and result');
+      expect(liveBody()[1].content).toBe('Between start and result');
     });
 
     it.each([undefined, 'pending', 'completed'])('keeps one ACP result-first row after a late identity and repeated terminal title (status=%s)', async status => {
@@ -900,16 +1062,18 @@ describe('RouterServer', () => {
       expect(mockFeishuHandler.finalizeStreamingMessage.mock.calls.at(-1)[0]).toBe('execution-card');
     });
 
-    it('isolates interrupted Markdown from the recovery notice and resumed text when adopting a card', async () => {
+    it.each([undefined, 1])('isolates interrupted Markdown from the recovery notice and resumed text (item %s)', async textItemId => {
       const { send } = await connect();
       await mockFeishuHandler.setOnStartStreaming.mock.calls[0][0](resume.messageId, 'user-1', 'old-card', 'device-1', 'thread-1');
-      await send({ type: 'stream', messageId: resume.messageId, openId: 'user-1', chunk: '```ts\nconst before = 1;' });
+      const frame = { type: 'stream', messageId: resume.messageId, openId: 'user-1', textItemId };
+      await send({ ...frame, chunk: '```ts\nconst before = 1' });
+      await send({ ...frame, chunk: ';' });
       await send(resume);
       await send(resume);
-      await send({ type: 'stream', messageId: resume.messageId, openId: 'user-1', chunk: 'tail\n```\n</raw>' });
+      await send({ ...frame, chunk: 'tail\n```\n</raw>' });
       await send({ type: 'stream', messageId: resume.messageId, openId: 'user-1', streamType: 'tool_use',
         toolUse: { id: 'boundary', name: 'Read', input: { file_path: '/workspace/file' } } });
-      await send({ type: 'stream', messageId: resume.messageId, openId: 'user-1', chunk: '**New segment**' });
+      await send({ ...frame, chunk: '**New segment**' });
       await send({ type: 'response', messageId: resume.messageId, openId: 'user-1', success: true });
       const elements = mockFeishuHandler.finalizeStreamingMessage.mock.calls[0][1];
       expect(elements[0].content).toBe('```ts\nconst before = 1;');

@@ -150,18 +150,45 @@ describe('CodexAppServerExecutor', () => {
     expect((executor as any).settingsBlocked).toBe(false);
   });
 
-  it('keeps a completed-only answer after an earlier assistant delta without an item ID', async () => {
+  it('tags assistant deltas and their completion suffix with one opaque identity across tool events', async () => {
+    const onStream = vi.fn();
+    const onDisplayText = vi.fn();
+    const pending = executor.execute('Continue', { onStream, onDisplayText });
+    await vi.waitFor(() => expect(transport.requests.some(request => request.method === 'turn/start')).toBe(true));
+    const params = { threadId: 'codex-thread-1', turnId: 'turn-1' };
+    const emit = (method: string, extra: object) => transport.emit({ method, params: { ...params, ...extra } });
+    const item = { type: 'agentMessage', id: 'native-commentary', phase: 'commentary' };
+    emit('item/started', { item });
+    emit('item/agentMessage/delta', { itemId: item.id, delta: 'Con' });
+    expect(onStream).toHaveBeenCalledOnce();
+    emit('item/started', { item: { type: 'commandExecution', id: 'tool', command: 'echo ok' } });
+    emit('item/agentMessage/delta', { itemId: item.id, delta: 'tin' });
+    emit('item/completed', { item: { type: 'commandExecution', id: 'tool', aggregatedOutput: 'ok' } });
+    emit('item/completed', { item: { ...item, text: 'Continue.' } });
+    emit('item/completed', { item: { ...item, text: 'Continue.' } });
+    emit('item/completed', { item: { type: 'agentMessage', id: 'native-final', text: 'Done.' } });
+    emit('turn/completed', { turn: { id: 'turn-1', status: 'completed' } });
+    await expect(pending).resolves.toMatchObject({ success: true, output: 'Continue.Done.' });
+    const id = onStream.mock.calls[0][1];
+    expect(Number.isSafeInteger(id) && id > 0).toBe(true);
+    expect(onStream.mock.calls).toEqual([['Con', id], ['tin', id], ['ue.', id], ['Done.', expect.any(Number)]]);
+    expect(onStream.mock.calls[3][1]).not.toBe(id);
+    expect(onDisplayText.mock.calls).toEqual([['Con'], ['tin'], ['ue.'], ['Done.']]);
+  });
+
+  it.each(['Progress. ', 'Pro'])('keeps a completed-only answer after an anonymous delta of %j', async prefix => {
     const onStream = vi.fn();
     const pending = executor.execute('Continue', { onStream });
     await vi.waitFor(() => expect(transport.requests.some(request => request.method === 'turn/start')).toBe(true));
     const params = { threadId: 'codex-thread-1', turnId: 'turn-1' };
-    transport.emit({ method: 'item/agentMessage/delta', params: { ...params, delta: 'Progress. ' } });
+    transport.emit({ method: 'item/agentMessage/delta', params: { ...params, delta: prefix } });
     for (const [id, text] of [['first', 'Progress. '], ['second', 'Done.']]) {
       transport.emit({ method: 'item/completed', params: { ...params, item: { id, type: 'agentMessage', text } } });
     }
     transport.emit({ method: 'turn/completed', params: { ...params, turn: { id: 'turn-1', status: 'completed' } } });
     await expect(pending).resolves.toMatchObject({ success: true, output: 'Progress. Done.' });
-    expect(onStream.mock.calls).toEqual([['Progress. '], ['Done.']]);
+    const tail = 'Progress. '.slice(prefix.length);
+    expect(onStream.mock.calls).toEqual([[prefix], ...(tail ? [[tail]] : []), ['Done.', expect.any(Number)]]);
   });
 
   it('registers scheduling MCP separately from delegation and preserves the native thread on reconfiguration', async () => {

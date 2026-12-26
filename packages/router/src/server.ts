@@ -68,6 +68,14 @@ const DELEGATION_PROGRESS_TERMINAL_PHASES = new Set<DelegationProgressInfo['phas
   'succeeded', 'failed', 'cancelled', 'timed_out', 'interrupted',
 ]);
 const DELEGATION_PROGRESS_EVENT_LIMIT = 5;
+// Keep only recent assistant items editable. Eviction never removes a rendered row.
+const EDITABLE_TEXT_ITEM_LIMIT = 32;
+
+interface StreamTextItem {
+  text: string;
+  elementIndex?: number;
+  dirty: boolean;
+}
 
 interface StreamingMessageState {
   messageId: string;
@@ -82,6 +90,7 @@ interface StreamingMessageState {
   /** Includes continuation routes until this execution completes. */
   deliveredCardIds?: Set<string>;
   elements: FeishuCardElement[];
+  textItems?: Map<number, StreamTextItem>;
   currentTextContent: string;
   /** Mutable shell state, never transcript content or a completion signal. */
   activity?: ActivityProgressInfo;
@@ -113,7 +122,7 @@ interface StreamingMessageState {
   imageAttempts?: number;
   imageHashes?: Set<string>;
   imageDrainDeadline?: number;
-  lastRenderedTextLength: number;
+  pendingTextLength: number;
   receivedFrames?: number;
   lastFrameAt?: number;
   lastProgressLogAt?: number;
@@ -503,7 +512,7 @@ export class RouterServer {
         queueCardId,
         updatePending: false,
         finalizing: false,
-        lastRenderedTextLength: 0,
+        pendingTextLength: 0,
         delegationProgress: new Map(),
         toolCalls: new Map(),
       });
@@ -1587,7 +1596,7 @@ export class RouterServer {
                     }
                     break;
                   case 'text':
-                    progress = this.handleTextChunk(deviceId!, message.messageId, message.openId, message.chunk || '');
+                    progress = this.handleTextChunk(deviceId!, message.messageId, message.openId, message.chunk, message.textItemId);
                     break;
                   case 'tool_use':
                     if (message.toolUse) {
@@ -1971,7 +1980,8 @@ export class RouterServer {
   /**
    * Handle text streaming chunk
    */
-  private async handleTextChunk(deviceId: string, messageId: string, openId: string, chunk: string): Promise<void> {
+  private async handleTextChunk(deviceId: string, messageId: string, openId: string, chunk: unknown, textItemId?: unknown): Promise<void> {
+    if (typeof chunk !== 'string' || !chunk) return;
     console.log(`[RouterServer] Received text chunk for ${messageId}, chunk length: ${chunk.length}`);
     const streamData = this.streamingMessages.get(executionKey(deviceId, messageId));
 
@@ -1980,18 +1990,21 @@ export class RouterServer {
       console.log(`[RouterServer] No streaming session found for ${messageId}, ignoring chunk`);
       return;
     }
-    if (streamData.finalizing || !chunk) return;
+    if (streamData.finalizing) return;
 
-    // Accumulate text content
-    streamData.currentTextContent += chunk;
+    // The first fragment after a connection gap may be inside lost Markdown.
+    if (!streamData.recoveryPlainText && typeof textItemId === 'number' && Number.isSafeInteger(textItemId) && textItemId > 0) {
+      this.appendTextItem(streamData, textItemId, chunk);
+    } else {
+      streamData.currentTextContent += chunk;
+    }
+    streamData.pendingTextLength += chunk.length;
     streamData.createdAt = Date.now(); // Update activity timestamp
 
     // Determine if we should update the card now
     const now = Date.now();
     const lastUpdate = this.lastStreamUpdateTime.get(executionKey(deviceId, messageId)) || 0;
     const timeSinceLastUpdate = now - lastUpdate;
-    const contentLength = streamData.currentTextContent.length;
-    const pendingLength = contentLength - streamData.lastRenderedTextLength;
 
     // Update if:
     // 1. We have a feishuMessageId
@@ -2001,13 +2014,53 @@ export class RouterServer {
     //    c. Enough time has passed since last update
     const shouldUpdate = streamData.feishuMessageId && (
       !streamData.hasUpdated || // First content - always show immediately
-      (pendingLength >= this.STREAM_UPDATE_MIN_LENGTH) || // Enough new content
+      (streamData.pendingTextLength >= this.STREAM_UPDATE_MIN_LENGTH) || // Enough new content
       (timeSinceLastUpdate >= this.STREAM_UPDATE_INTERVAL_MS) // Time-based
     );
 
     if (shouldUpdate && streamData.feishuMessageId) {
       await this.updateStreamingCard(messageId, openId, streamData);
     }
+  }
+
+  /** Reserve one stable Markdown position before any later tool or worker rows. */
+  private appendTextItem(stream: StreamingMessageState, id: number, chunk: string): void {
+    const items = stream.textItems ??= new Map<number, StreamTextItem>();
+    let item = items.get(id);
+    if (!item) {
+      if (items.size >= EDITABLE_TEXT_ITEM_LIMIT) {
+        this.renderTextItems(stream);
+        items.delete(items.keys().next().value!);
+      }
+      item = { text: '', dirty: false };
+      items.set(id, item);
+    }
+    item.text += chunk;
+    if (item.elementIndex !== undefined) {
+      item.dirty = true;
+    } else if (chunk.trim()) {
+      this.flushAnonymousText(stream);
+      item.elementIndex = stream.elements.length;
+      stream.elements.push(createMarkdownElement(item.text));
+    }
+  }
+
+  /** Reformat complete, unsanitized source only at snapshot time, never per token. */
+  private renderTextItems(stream: StreamingMessageState): void {
+    if (!stream.textItems) return;
+    for (const item of stream.textItems.values()) {
+      if (item.dirty && item.elementIndex !== undefined) {
+        stream.elements[item.elementIndex] = createMarkdownElement(item.text);
+        item.dirty = false;
+      }
+    }
+  }
+
+  private flushAnonymousText(stream: StreamingMessageState): void {
+    if (!stream.currentTextContent.trim()) return;
+    stream.elements.push(...this.renderCurrentText(stream));
+    stream.currentTextContent = '';
+    stream.recoveryPlainText = false;
   }
 
   /**
@@ -2045,12 +2098,13 @@ export class RouterServer {
         return;
       }
 
+      this.renderTextItems(streamData);
       const elements = [...streamData.elements];
       if (streamData.currentTextContent.trim()) {
         elements.push(...this.renderCurrentText(streamData));
       }
 
-      streamData.lastRenderedTextLength = streamData.currentTextContent.length;
+      streamData.pendingTextLength = 0;
       // A metadata-only patch must not delay the first actual text token.
       if (elements.length > 0) streamData.hasUpdated = true;
       else elements.push(createMarkdownElement('🤔 Processing...'));
@@ -2079,18 +2133,12 @@ export class RouterServer {
       return;
     }
 
-    // Flush current text content to elements if any
-    if (streamData.currentTextContent.trim()) {
-      streamData.elements.push(...this.renderCurrentText(streamData));
-      streamData.currentTextContent = '';
-      streamData.recoveryPlainText = false;
-      streamData.lastRenderedTextLength = 0;
-    }
     const id = this.toolCallId(toolUse.id);
     let state = id ? streamData.toolCalls.get(id) : undefined;
     // A new start after a received result is another call, even if an adapter
     // reuses its ID. A result-first placeholder can still acquire its identity.
     if (!state || (state.inputElements !== undefined && state.resultElements !== undefined)) {
+      this.flushAnonymousText(streamData);
       state = { elementIndex: streamData.elements.length, id };
       if (id) streamData.toolCalls.set(id, state);
     }
@@ -2115,16 +2163,10 @@ export class RouterServer {
       return;
     }
 
-    // Flush current text content to elements if any
-    if (streamData.currentTextContent.trim()) {
-      streamData.elements.push(...this.renderCurrentText(streamData));
-      streamData.currentTextContent = '';
-      streamData.recoveryPlainText = false;
-      streamData.lastRenderedTextLength = 0;
-    }
     const id = this.toolCallId(toolResult.tool_use_id);
     let state = id ? streamData.toolCalls.get(id) : undefined;
     if (!state) {
+      this.flushAnonymousText(streamData);
       state = { elementIndex: streamData.elements.length, id };
       if (id) streamData.toolCalls.set(id, state);
     }
@@ -2299,12 +2341,7 @@ export class RouterServer {
       && progress.waitingForInput !== false) return;
 
     if (!state) {
-      if (streamData.currentTextContent.trim()) {
-        streamData.elements.push(...this.renderCurrentText(streamData));
-        streamData.currentTextContent = '';
-        streamData.recoveryPlainText = false;
-        streamData.lastRenderedTextLength = 0;
-      }
+      this.flushAnonymousText(streamData);
       state = {
         taskId: progress.taskId,
         backend: progress.backend,
@@ -2426,13 +2463,9 @@ export class RouterServer {
       return;
     }
 
-    // Flush current text content to elements if any
-    if (streamData.currentTextContent.trim()) {
-      streamData.elements.push(...this.renderCurrentText(streamData));
-      streamData.currentTextContent = '';
-      streamData.recoveryPlainText = false;
-      streamData.lastRenderedTextLength = 0;
-    }
+    this.renderTextItems(streamData);
+    this.flushAnonymousText(streamData);
+    streamData.pendingTextLength = 0;
     streamData.updatePending = false;
 
     // Add redacted thinking notification elements
@@ -2459,6 +2492,7 @@ export class RouterServer {
    * Execution is auto-approved; this handler renders the plan for user visibility.
    */
   private async handlePlanMode(deviceId: string, messageId: string, openId: string, planContent: string): Promise<void> {
+    if (typeof planContent !== 'string' || !planContent.trim()) return;
     console.log(`[RouterServer] Received plan_mode for ${messageId}, plan length=${planContent.length}`);
 
     const streamData = this.streamingMessages.get(executionKey(deviceId, messageId));
@@ -2467,10 +2501,18 @@ export class RouterServer {
       return;
     }
 
-    // Flush current text content (the plan text was already streamed inline,
-    // so we reset the text buffer to avoid duplication in the card)
+    // Claude may have streamed the plan inline. Only remove the matching suffix:
+    // a paired tool result can now leave earlier, unrelated prose in the buffer.
+    const tail = streamData.currentTextContent;
+    if (tail.endsWith(planContent)) {
+      streamData.currentTextContent = tail.slice(0, -planContent.length);
+    } else if (planContent.endsWith(tail)) {
+      streamData.currentTextContent = '';
+    }
+    this.flushAnonymousText(streamData);
     streamData.currentTextContent = '';
-    streamData.lastRenderedTextLength = 0;
+    this.renderTextItems(streamData);
+    streamData.pendingTextLength = 0;
     streamData.updatePending = false;
 
     // Add plan mode elements (collapsible panel showing the plan)
@@ -2572,12 +2614,7 @@ export class RouterServer {
       publish: async key => {
         if (!current()) return;
         const stream = route.stream!;
-        if (stream.currentTextContent.trim()) {
-          stream.elements.push(...this.renderCurrentText(stream));
-          stream.currentTextContent = '';
-          stream.recoveryPlainText = false;
-          stream.lastRenderedTextLength = 0;
-        }
+        this.flushAnonymousText(stream);
         stream.elements.push(createImageElement(key));
         stream.createdAt = Date.now();
         await this.refreshStreamCard(messageId, stream);
@@ -2668,11 +2705,13 @@ export class RouterServer {
         if (!isCurrent() || this.streamingMessages.get(executionKey(deviceId, messageId)) !== previous || previous.finalizing) return false;
         // Seal the old Markdown component before adding the gap notice. Later
         // output may begin inside a lost code fence or table and stays plain.
+        this.renderTextItems(previous);
+        previous.textItems = undefined;
         if (previous.currentTextContent.trim()) previous.elements.push(...this.renderCurrentText(previous));
         previous.currentTextContent = '';
         previous.elements.push(createMarkdownElement('🔄 **Connection restored** — output during the interruption may be missing.'));
         previous.recoveryPlainText = true;
-        previous.lastRenderedTextLength = 0;
+        previous.pendingTextLength = 0;
         previous.recoveryId = info.recoveryId;
         previous.recoveryCardPending = true;
         previous.recoveryCwd = info.cwd;
@@ -2682,9 +2721,10 @@ export class RouterServer {
         previous.createdAt = Date.now();
       }
       if (previous.recoveryCardPending) {
+        this.renderTextItems(previous);
         const elements = [...previous.elements];
         if (previous.currentTextContent.trim()) elements.push(...this.renderCurrentText(previous));
-        const textLength = previous.currentTextContent.length;
+        const pending = previous.pendingTextLength;
         const updated = await this.feishuLongConnHandler.updateStreamingMessage(
           previous.feishuMessageId!, elements, openId, previous.threadName, previous.cwd, undefined,
           async () => isCurrent() && await this.canDispatchStreamOutput(messageId, previous)
@@ -2694,7 +2734,7 @@ export class RouterServer {
         // without appending a duplicate notice or acknowledging a failed patch.
         previous.recoveryCardPending = false;
         previous.hasUpdated = true;
-        previous.lastRenderedTextLength = textLength;
+        previous.pendingTextLength = Math.max(0, previous.pendingTextLength - pending);
         this.lastStreamUpdateTime.set(executionKey(deviceId, messageId), Date.now());
       }
       await this.registerCardThread(previous.feishuMessageId!, { threadId, deviceId, openId, epoch: previous.selectionFence?.epoch ?? this.selections.capture(openId, deviceId).epoch, expiresAt: Date.now() + this.CARD_THREAD_MAP_TTL_MS },
@@ -2721,7 +2761,7 @@ export class RouterServer {
       this.streamingMessages.set(executionKey(deviceId, messageId), {
         messageId, openId, deviceId, threadId, threadName: info.threadName, cwd: info.cwd, feishuMessageId: cardId,
         elements: [createMarkdownElement(intro)], currentTextContent: '', hasUpdated: false,
-        createdAt: Date.now(), updatePending: false, finalizing: false, lastRenderedTextLength: 0,
+        createdAt: Date.now(), updatePending: false, finalizing: false, pendingTextLength: 0,
         delegationProgress: new Map(),
         toolCalls: new Map(),
         recoveryId: info.recoveryId, recoveryPlainText: true, recoveryCwd: info.cwd, selectionFence,
@@ -2836,7 +2876,7 @@ Directory: \`${escape(info.cwd)}\` · Remaining: ${info.remainingCount}</font>`;
         createdAt: Date.now(),
         updatePending: false,
         finalizing: false,
-        lastRenderedTextLength: 0,
+        pendingTextLength: 0,
         delegationProgress: new Map(),
         toolCalls: new Map(),
         queueStarted: info,
@@ -3015,6 +3055,8 @@ Directory: \`${escape(info.cwd)}\` · Remaining: ${info.remainingCount}</font>`;
       stage = 'route';
       if (deliveryCurrent && !await deliveryCurrent()) return false;
       stage = 'card';
+      this.renderTextItems(streamData);
+      streamData.textItems = undefined;
       const { feishuMessageId, openId } = streamData;
       const failure = reason ? error || 'Request ended.' : `❌ **Error:** ${error || 'Command failed'}`;
 

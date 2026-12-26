@@ -1,6 +1,6 @@
 {
   "name": "remote-cli-monorepo",
-  "version": "1.6.357",
+  "version": "1.6.358",
   "description": "Remote control Claude Code CLI via Feishu bot",
   "private": true,
   "workspaces": [
