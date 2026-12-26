@@ -757,6 +757,21 @@ or an in-flight addition, check completed work and continue manually.
 Informational commands remain bounded native CLI helpers, never slash text sent to
 inference. Images are forwarded as ACP content; model support remains native-dependent.
 
+From CLI 1.6.357, if AGY appends to its transcript while a live hook is
+reading it, the CLI can verify the original bytes and read the addition once.
+If the relay fails, check any work already performed. Send a new text message
+in the original Feishu thread to resume the same idle chat. The CLI must verify
+the original session and stop the previous process group first. A timer cannot
+trigger this recovery and the interrupted message is never sent again.
+If an earlier command may still be running, wait for the host to exit or use
+`/abort` to stop it before sending a new message. Completed actions remain.
+
+The CLI waits up to 60 seconds for AGY to create a worker conversation.
+A timeout sends no prompt and the CLI never repeats the creation request.
+If setup fails after the session is saved but before the first prompt,
+a new assignment can reuse it once the CLI verifies its identity, history
+and process group exit. The failed assignment keeps its original outcome.
+
 A new assignment on a reused AGY worker lane can load the same native
 conversation after an interrupted task. Remote CLI verifies the identity of
 the saved conversation and the exit of the previous managed process group.
@@ -1939,6 +1954,19 @@ Controls require both peers to advertise `workerContextReset`; old
 peers retain their existing behavior. Card controls expire on Router restart,
 after 24 hours, or when their bounded cache is evicted; use a newer card or the
 existing thread-scoped `/delegation reset [backend]` command when idle.
+
+From CLI 1.6.357, if a cleared AGY worker has incomplete archives, the CLI
+can select another ready AGY worker in the same pool. It reports the change
+and preserves the old files. Starting an independent worker requires verified
+ownership and exit evidence. If creating a replacement session after Clear
+times out, the CLI leaves that worker untouched. Only a separate, verified
+AGY session in the same pool can take a new assignment in this case.
+A restored selection or conflicting ownership still blocks the operation.
+
+If an older process exit remains uncertain, **Clear context** can detach the
+current AGY worker after verifying its session, closed policy and process
+exit. The CLI retires that worker and keeps its native history. This does
+not confirm the older exit or authorize deletion.
 
 From CLI 1.6.356, **Clear context** also archives the AGY worker's continuation
 proof. If an earlier CLI acknowledged the clear but left that proof behind,

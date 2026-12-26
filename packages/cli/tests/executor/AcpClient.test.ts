@@ -345,17 +345,37 @@ describe('AcpClient', () => {
     } finally { saved.destroy(); }
   });
 
-  it.each(['default load', 'extended load', 'new', 'settings'] as const)(
+  it('waits for one slow worker allocation and runs setup only once', async () => {
+    vi.useFakeTimers();
+    const worker = new AcpClient('agy', ['acp'], process.cwd(), callbacks, false, { sessionCreateTimeoutMs: 60_000 });
+    try {
+      const setup = vi.fn(async () => {});
+      const creating = worker.newSessionWithSetup(process.cwd(), [], setup);
+      const result = expect(creating).resolves.toMatchObject({ sessionId: 'fresh' });
+      await vi.advanceTimersByTimeAsync(15_000);
+      expect(setup).not.toHaveBeenCalled();
+      fake.process.push({ jsonrpc: '2.0', id: request(fake.lines, 'session/new').id, result: { sessionId: 'fresh' } });
+      await result;
+      expect(fake.lines).toHaveLength(1);
+      expect(setup).toHaveBeenCalledOnce();
+      expect(worker.sessionAdmission('fresh')).toBeDefined();
+      expect(vi.getTimerCount()).toBe(0);
+    } finally { worker.destroy(); }
+  });
+
+  it.each(['default load', 'extended load', 'new', 'extended new', 'settings'] as const)(
     'keeps a finite deadline and ignores late replies for %s', async operation => {
       vi.useFakeTimers();
       const transport = operation === 'default load' ? client
-        : new AcpClient('agy', ['acp'], process.cwd(), callbacks, false, { sessionLoadTimeoutMs: 60_000 });
+        : new AcpClient('agy', ['acp'], process.cwd(), callbacks, false, {
+          sessionLoadTimeoutMs: 60_000, sessionCreateTimeoutMs: operation === 'new' ? undefined : 60_000,
+        });
       try {
         const setup = vi.fn(async () => {});
-        const pending = operation === 'new' ? transport.newSessionWithSetup(process.cwd(), [], setup)
+        const pending = operation === 'new' || operation === 'extended new' ? transport.newSessionWithSetup(process.cwd(), [], setup)
           : operation === 'settings' ? transport.setConfigOption('saved', 'model', 'synthetic')
             : transport.loadSessionWithSetup('saved', process.cwd(), [], setup);
-        const limit = operation === 'extended load' ? 60_000 : 10_000;
+        const limit = operation.startsWith('extended') ? 60_000 : 10_000;
         const result = expect(pending).rejects.toThrow(`timed out after ${limit}ms`);
         await vi.advanceTimersByTimeAsync(limit - 1);
         if (operation === 'extended load') {

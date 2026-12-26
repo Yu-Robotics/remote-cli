@@ -1,5 +1,5 @@
 import fs from 'fs/promises';
-import { archiveClearedAgyWorkerPolicy, detachAgySelection, shouldRetainAgyWorkerLaneFiles } from '../executor/agy/AgySessionSelection';
+import { archiveClearedAgyWorkerPolicy, detachAgySelection, retireSelectedAgyWorker, shouldRetainAgyWorkerLaneFiles } from '../executor/agy/AgySessionSelection';
 import os from 'os';
 import path from 'path';
 import type { DelegatedWorkerLane } from './DelegatedWorkerSessionStore';
@@ -74,6 +74,13 @@ export async function cleanupDelegatedWorkerLane(lane: DelegatedWorkerLane, home
 export async function clearDelegatedWorkerContext(lane: DelegatedWorkerLane, home?: string): Promise<void> {
   if (!isWorkerLaneExecutorId(lane.executorThreadId)) throw new Error('Invalid delegated worker executor ID');
   const homes = home ? [home] : [...new Set([process.env.HOME, os.homedir()].filter((value): value is string => Boolean(value)))];
+  if (lane.backend === 'agy' && lane.nativeHistoryExitUnconfirmed) {
+    // Historical exit uncertainty permits only a receipt-bound detach. Never
+    // fall back to unlinking an unverified pointer or clearing a second home.
+    const roots = [...new Set(homes.map(candidate => path.resolve(candidate)))];
+    if (roots.length !== 1) throw new Error('AGY worker continuation proof has ambiguous home ownership.');
+    return retireSelectedAgyWorker(lane, roots[0]);
+  }
   // Live lane admission and exact-exit checks belong to the caller. Old AGY
   // recovery records are archived alongside the detached selection.
   for (const candidate of homes) {

@@ -31,8 +31,9 @@ const TRANSCRIPT_ERRORS = new Map<string, FailureCode>([
   ['Output root changed.', 'transcript-changed'],
 ]);
 
-async function readTranscriptContents(expected: string, current: () => boolean): Promise<TranscriptRecord[]> {
-  const file = openVerifiedFile(expected, current, checkTranscriptSize);
+async function readTranscriptContents(expected: string, current: () => boolean, mode: 'strict' | 'live' | 'unprompted' = 'strict'): Promise<TranscriptRecord[]> {
+  const file = openVerifiedFile(expected, current, checkTranscriptSize,
+    mode === 'live' ? { verifyLineAppendOnce: true } : mode === 'unprompted' ? { allowEmpty: true } : undefined);
   try {
     return await readTranscriptChunks(file.chunks());
   } finally { file.close(); }
@@ -81,9 +82,10 @@ export class AgyHookRelay {
     await new Promise<void>(resolve => this.server.close(() => resolve()));
     await this.chain;
   }
-  readCheckpointTranscript(session = this.session): Promise<TranscriptRecord[]> {
+  /** Only a worker whose initial setup failed before any prompt may lack its first row. */
+  readCheckpointTranscript(session = this.session, unpromptedWorker = false): Promise<TranscriptRecord[]> {
     if (!session || !/^[a-zA-Z0-9_-]{1,128}$/.test(session)) throw new Error('Invalid AGY transcript session.');
-    return this.read(this.transcriptPath(session), 'Stop', session);
+    return this.read(this.transcriptPath(session), unpromptedWorker ? 'unprompted' : 'Stop', session);
   }
   /** After group exit, confirm the native transcript still matches the last authenticated hook. */
   async confirmsTerminal(records: TranscriptRecord[]): Promise<boolean> {
@@ -119,11 +121,16 @@ export class AgyHookRelay {
       const hookEvent = AGY_HOOK_EVENTS.find(name => name === body?.event);
       event = hookEvent;
       const payload = body?.payload;
+      const session = this.session;
       if (!hookEvent || !payload || typeof payload !== 'object'
-        || !this.session || payload.conversationId !== this.session) throw new Error('Invalid AGY hook envelope.');
+        || !session || payload.conversationId !== session) throw new Error('Invalid AGY hook envelope.');
+      const live = () => !this.closed && this.session === session && !request.aborted
+        && !response.destroyed && !response.socket?.destroyed;
       const next = this.chain.then(async () => {
         stage = 'transcript-read';
-        const records = await this.read(payload.transcriptPath, hookEvent);
+        if (!live()) throw new Error('AGY hook is no longer active.');
+        const records = await this.read(payload.transcriptPath, hookEvent, session, live);
+        if (!live()) throw new Error('AGY hook is no longer active.');
         stage = 'accept-callback';
         return this.accept(hookEvent, payload, records);
       });
@@ -172,7 +179,7 @@ export class AgyHookRelay {
       console.warn(DIAGNOSTIC_LABEL, { stage, status, ...(event ? { event } : {}), code });
     } catch { /* Diagnostics must never change fence or response behavior. */ }
   }
-  private async read(locator: unknown, event: string, session = this.session): Promise<TranscriptRecord[]> {
+  private async read(locator: unknown, event: string, session = this.session, live?: () => boolean): Promise<TranscriptRecord[]> {
     const expected = this.transcriptPath(session);
     if (typeof locator !== 'string' || path.resolve(locator) !== expected) throw new Error('AGY transcript locator mismatch.');
     // Check every component, not just the basename. Refuse shared/redirected brain
@@ -182,7 +189,7 @@ export class AgyHookRelay {
       current = path.join(current, part);
       try { if ((await fs.lstat(current)).isSymbolicLink()) throw new Error('AGY transcript symlink is not allowed.'); }
       catch (error) {
-        if ((error as NodeJS.ErrnoException).code === 'ENOENT' && event === 'SessionStart') return [];
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT' && (event === 'SessionStart' || event === 'unprompted')) return [];
         throw error;
       }
     }
@@ -191,7 +198,8 @@ export class AgyHookRelay {
     // ancestor revalidation and native size/mtime checks. No path-read fallback
     // when the platform helper is missing. A replaced directory cannot redirect
     // the read after the locator check above.
-    return readTranscriptContents(expected, () => !this.closed);
+    // Checkpoint and terminal reads share this path, but only authenticated live hooks may follow an append.
+    return readTranscriptContents(expected, live ?? (() => !this.closed), live ? 'live' : event === 'unprompted' ? 'unprompted' : 'strict');
   }
 }
 

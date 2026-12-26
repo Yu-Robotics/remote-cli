@@ -149,13 +149,16 @@ export class AgyExecutor implements IExecutor {
   private nativeObserver?: (target: AgyDeletionTarget) => Promise<void>;
   private nativeCaptureFailure?: () => Promise<void>;
   private workerProof?: { sessionId: string; policy: string; settled: boolean; closed: boolean; claim?: string; recoveredGeneration?: number;
-    checksTranscriptPreflight?: true; interrupted?: { binding: string; store: string; prefix: AgyVerifiedHistory } };
+    checksTranscriptPreflight?: true; setupHistory?: AgyVerifiedHistory; interrupted?: { binding: string; store: string; prefix: AgyVerifiedHistory } };
   private scheduleOwner?: { sessionId: string; hostId: string; retired: boolean };
   private resumeCurrent = false;
   private allocationUnconfirmed = false;
   private hostGeneration?: string;
   private ownedPointer?: fs.BigIntStats;
   private awaitingManualRecovery = false;
+  // Keep the timer fence across failed human recovery attempts, even if the
+  // retired runtime has already been detached or its replacement failed load.
+  private relayRecoveryRequired = false;
   private retiringSelection = false;
   private unpromptedReconnect?: { sessionId: string; generation: string; history: string };
 
@@ -312,6 +315,7 @@ export class AgyExecutor implements IExecutor {
   }
   checkHostScheduleSession(id: string, recordedModel?: string, boundHostSchedule = false): void {
     this.assertHostScheduleOwner(id);
+    if (this.relayRecoveryRequired) throw new AgyManualResumeScheduleSkip('required', true);
     const pointer = this.hostSelection(id);
     const mainGeneration = this.threadId && this.agyHome && pointer.retired === false
       && typeof pointer.hostGeneration === 'string' && (!this.hostGeneration || this.hostGeneration === pointer.hostGeneration)
@@ -485,7 +489,7 @@ export class AgyExecutor implements IExecutor {
   }
 
   needsAgyHumanRecovery(originalMessageId: string): boolean {
-    if ((this.acp && !this.acp.exitedBetweenTurns) || this.resumeCurrent || !this.conversationId || this.legacy || this.delegationWorker) return false;
+    if ((this.acp && !this.acp.canRecoverForHuman) || this.resumeCurrent || !this.conversationId || this.legacy || this.delegationWorker) return false;
     const file = path.join(fs.realpathSync(os.homedir()), '.remote-cli', 'agy-confirmations.json');
     const key = createHash('sha256').update(originalMessageId).digest('hex');
     if (Object.hasOwn(this.readRecoveryReceipts(file, Date.now()).receipts, key)) throw new Error('This Feishu message already resumed AGY.');
@@ -599,6 +603,9 @@ export class AgyExecutor implements IExecutor {
     this.unpromptedReconnect = undefined;
     const savedWorker = this.workerProof;
     const interrupted = savedWorker?.interrupted;
+    const setupHistory = savedWorker?.setupHistory;
+    if (setupHistory !== undefined && (!recoverWorkerAssignment || !isAgyVerifiedHistory(setupHistory, true)
+      || interrupted || savedWorker?.settled !== false)) throw new Error('AGY worker setup history is unconfirmed.');
     let binding: string | undefined;
     let workerDatabase: string | undefined;
     let workerLoadStore: string | undefined;
@@ -633,9 +640,11 @@ export class AgyExecutor implements IExecutor {
       sessionId: original ?? undefined, worker: this.delegationWorker,
       managedCoordinator: !!this.delegationConnection && this.delegationConnection.groups?.includes('delegation') !== false,
       hostScheduleChat, commandCheckpoint: savedCheckpoint?.commands, toolErrorDigest: savedCheckpoint?.toolErrorDigest,
+      onMainRelayFault: () => { this.relayRecoveryRequired = true; },
       verifiedHistory: savedCheckpoint?.verifiedHistory ?? pinnedContext?.pointer.hostScheduleCheckpoint?.verifiedHistory,
       validatedChatLoad: !!cleanGeneration || !!pinnedContext, recoverPinnedContext: !!pinnedContext,
-      workerHistory: interrupted?.prefix,
+      workerHistory: interrupted?.prefix ?? setupHistory,
+      emptyWorkerSetup: setupHistory?.count === 0,
       ...(recoverWorkerAssignment && { recoverWorkerAssignment: true }),
       prepareWorkerLoad: original && this.delegationWorker ? () => {
         binding = this.workerBinding(original);
@@ -658,6 +667,7 @@ export class AgyExecutor implements IExecutor {
         }
         this.agyAssignment = undefined;
         this.workerProof = { sessionId: original, policy: 'hook-denial-v2', settled: false, closed: false, claim: randomUUID(),
+          ...(setupHistory && { setupHistory }),
           ...(recoverWorkerAssignment && { recoveredGeneration: assignment!.generation, checksTranscriptPreflight: true }) };
         this.saveWorkerProof();
       } : undefined,
@@ -667,6 +677,16 @@ export class AgyExecutor implements IExecutor {
           throw new Error('Original AGY worker database is unavailable.');
         }
         if (interrupted && workerLoadStore !== agyHostScheduleHistory(this.agyHome!, original)) throw new Error('AGY worker history changed.');
+      } : undefined,
+      closeUnpromptedWorker: this.delegationWorker && (original ? target : this.nativeObserver) ? (id, history) => {
+        // The manager must still authorize the next assignment. Preserve a checked
+        // prefix even when the second transcript read failed before admission.
+        const proof = this.workerProof;
+        if (this.retiringSelection || !proof || proof.closed || proof.sessionId !== id || this.conversationId !== id) return;
+        verifyWorkerBinding(id);
+        if (!workerDatabase || databaseIdentity(id) !== workerDatabase) throw new Error('Original AGY worker database is unavailable.');
+        this.workerProof = { ...proof, closed: true, settled: false, setupHistory: history };
+        this.saveWorkerProof();
       } : undefined,
       consumeManualConfirmation: manual ? () => this.consumeConfirmation(manual.source) : undefined,
       beforeManualLoad: manual && original ? () => {
@@ -778,6 +798,7 @@ export class AgyExecutor implements IExecutor {
         }
         if (this.workerProof) {
           verifyWorkerBinding(this.workerProof.sessionId);
+          delete this.workerProof.setupHistory;
           this.workerProof.settled = false; this.saveWorkerProof();
         }
       },
@@ -1061,7 +1082,7 @@ export class AgyExecutor implements IExecutor {
       throw new Error('AGY recovery requires one fresh human text message on the original idle chat.');
     }
     const id = this.conversationId;
-    if (this.acp && !this.acp.exitedBetweenTurns) {
+    if (this.acp && !this.acp.canRecoverForHuman) {
       throw new Error('The live AGY host does not require cold recovery.');
     }
     this.assertHostScheduleOwner(id);
@@ -1104,16 +1125,21 @@ export class AgyExecutor implements IExecutor {
     try {
       const history = agyHostScheduleHistory(this.agyHome!, id);
       if (this.acp) {
+        const relayRecovery = !this.acp.exitedBetweenTurns;
         if (this.acp.sessionId !== id || selection.pointer.hostGeneration !== this.hostGeneration
+          || relayRecovery && !selection.pointer.mainContextBinding
           || selection.dev !== this.ownedPointer?.dev || selection.ino !== this.ownedPointer?.ino
           || selection.ctime !== this.ownedPointer?.ctimeNs) throw new Error('The exited AGY host no longer owns this selection.');
         // Keep this runtime attached until both the exact group join and hook restoration succeed.
         await this.acp.close();
         if (!isDeepStrictEqual(this.manualSelection(id), selection)) throw new Error('The selected AGY conversation changed during retirement.');
+        // A lost route must preserve a relay fence. A normally exited host
+        // keeps its previous cold timer and deferred tool behavior.
+        if (relayRecovery) this.checkConfirmation(source);
         this.acp = undefined;
         this.awaitingManualRecovery = true;
         this.applyPendingDelegationConnection();
-        this.checkConfirmation(source);
+        if (!relayRecovery) this.checkConfirmation(source);
       }
       const runtime = await this.runtime(false, { selection, history, source });
       questionRuntime = runtime;
@@ -1121,6 +1147,7 @@ export class AgyExecutor implements IExecutor {
       try {
         const result = await runtime.execute(message, { ...turn, attachments: undefined }, undefined, questionAuth);
         completed = result.success || runtime.lastTurnSettledNormally;
+        if (completed && !runtime.observationRestricted) this.relayRecoveryRequired = false;
         return result;
       } finally {
         if (!completed && !runtime.needsHumanContinuation) {
@@ -1174,7 +1201,11 @@ export class AgyExecutor implements IExecutor {
           return resolve?.(id) ?? prompt;
         } };
       }
-      return await runtime.execute(prompt, { ...options, inactivityTimeout: options.inactivityTimeout ?? this.inactivityTimeoutMs });
+      const result = await runtime.execute(prompt, { ...options, inactivityTimeout: options.inactivityTimeout ?? this.inactivityTimeoutMs });
+      if (pinned === undefined && !runtime.observationRestricted && (result.success || runtime.lastTurnSettledNormally)) {
+        this.relayRecoveryRequired = false;
+      }
+      return result;
     } finally { this.isProcessing = false; }
   }
   async configureManagedTools(connection?: DelegationConnection): Promise<void> { await this.configureDelegation(connection); }
@@ -1195,7 +1226,7 @@ export class AgyExecutor implements IExecutor {
         if (!id || !this.ownedPointerCurrent()) throw new Error('The original AGY conversation changed.');
         this.checkHostScheduleSession(id);
       }
-      if (this.acp.exitedBetweenTurns || this.acp.needsHumanContinuation || this.acp.reusable || this.acp.canDeferForegroundTools || verifiedError) {
+      if (this.acp.canRecoverForHuman || this.acp.needsHumanContinuation || this.acp.reusable || this.acp.canDeferForegroundTools || verifiedError) {
         this.pendingDelegationConnection = { connection };
         return;
       }
@@ -1235,6 +1266,7 @@ export class AgyExecutor implements IExecutor {
         if (!detachAgySelection(this.sessionFilePath)) throw new Error('AGY selection changed; clear was refused.');
       } else fs.rmSync(this.sessionFilePath, { force: true });
       this.settingsBlocked = false; this.conversationId = null; this.legacy = false; this.acpLeaseUnconfirmed = false; this.awaitingManualRecovery = false; this.resumeCurrent = false;
+      this.relayRecoveryRequired = false;
       this.hostGeneration = undefined;
       this.ownedPointer = undefined;
       this.unpromptedReconnect = undefined;
@@ -1264,13 +1296,15 @@ export class AgyExecutor implements IExecutor {
       return;
     }
     this.shutdownUncertain = false;
-    if (this.acp === runtime) {
+    // Keep the retired relay fence attached until a fresh human confirmation.
+    // Detaching here could let a bound timer use ordinary cold recovery.
+    if (this.acp === runtime && !(runtime.canRecoverForHuman && !runtime.exitedBetweenTurns)) {
       this.acp = undefined;
       if (this.conversationId) this.awaitingManualRecovery = true;
     }
   }
   async abort(reason?: 'cancelled' | 'timed_out'): Promise<boolean> {
-    if (this.acp && !this.delegationWorker && (this.shutdownUncertain || this.acp.canRetireUnsettledRequest)) {
+    if (this.acp && !this.delegationWorker && (this.shutdownUncertain || this.acp.canRetireUnsettledRequest || this.acp.canAbortRelayCommands)) {
       if (reason === 'timed_out') return false;
       if (this.isProcessing || this.transitioning) return false;
       await this.retireUnsettledRuntime(this.acp);

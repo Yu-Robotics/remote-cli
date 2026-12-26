@@ -4,6 +4,20 @@ import { describe, expect, it } from 'vitest';
 import { AgyAcpStartupError, describeAgyAcpFailure } from '../../src/executor/agy/AgyAcpDiagnostics';
 
 describe('AGY ACP startup diagnostics', () => {
+  it('distinguishes a worker creation timeout from loading a saved conversation', () => {
+    const failure = new AgyAcpStartupError('session-create', new Error('ACP session/new timed out after 60000ms'));
+    const wrapped = new AgyAcpStartupError('startup', failure);
+    expect(wrapped.message).toBe(failure.message);
+    expect(wrapped.message).toContain('stage=session-create, reason=timeout');
+    expect(wrapped.message).toContain('60 seconds for a new conversation');
+    expect(wrapped.message).toContain('No prompt was sent');
+    expect(wrapped.message).not.toContain('Verify AGY');
+    const remote = new AgyAcpStartupError('session-create', new Error('Synthetic remote timeout'));
+    expect(remote.message).toContain('Creating the conversation timed out');
+    expect(remote.message).not.toContain('60 seconds');
+    expect(remote.message).not.toContain('Synthetic');
+  });
+
   it('gives safe same-thread retry guidance when a saved session load times out', () => {
     const failure = new AgyAcpStartupError('session-load', new Error('ACP session/load timed out after 60000ms'));
     const wrapped = new AgyAcpStartupError('startup', failure, new Error('Synthetic cleanup timeout'));

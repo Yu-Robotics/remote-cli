@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import fsSync from 'fs';
 import fs from 'fs/promises';
 import path from 'path';
 import os from 'os';
@@ -6,6 +7,7 @@ import http from 'http';
 import { AgyHookRelay, installAgyScheduleHooks, readAgyScheduleTranscript } from '../../src/scheduling/agy/AgyHookRelay';
 import { MAX_TRANSCRIPT, readTranscriptChunks } from '../../src/scheduling/agy/transcript';
 import { AgyAcpStartupError } from '../../src/executor/agy/AgyAcpDiagnostics';
+import { nativeBindings } from '../../src/native/NativeBindings';
 import { openOutputFile } from '../../src/output/OutputSnapshots';
 import { relayHook } from '../../src/scheduling/agy/hookClient';
 
@@ -34,14 +36,26 @@ describe('private AGY event relay and hook overlay', () => {
   const diagnostics = () => vi.mocked(console.warn).mock.calls;
   const hookBody = (event: string, locator = target, session = 'synthetic-session') =>
     Buffer.from(JSON.stringify({ event, payload: JSON.parse(payload(locator, session)) }));
-  const deliver = async (chunks: readonly (Buffer | Error)[]) => {
+  const row = (step_index: number, content = 'Synthetic append') =>
+    JSON.stringify({ step_index, source: 'MODEL', type: 'GENERIC', status: 'DONE', content }) + '\n';
+  // Mutate only after the native read returned its bytes, never by racing a timer.
+  const afterRead = (change: (call: number) => void) => {
+    const native = nativeBindings(), read = native.readChunk;
+    let calls = 0;
+    return vi.spyOn(native, 'readChunk').mockImplementation((handle, offset, length) => {
+      const bytes = read(handle, offset, length);
+      change(++calls);
+      return bytes;
+    });
+  };
+  const deliver = async (chunks: readonly (Buffer | Error)[], socket = { destroyed: false }) => {
     const request = {
       method: 'POST', url: '/hook', headers: { authorization: `Bearer ${descriptor.token}` },
       destroy: vi.fn(),
       async *[Symbol.asyncIterator]() { for (const chunk of chunks) { if (chunk instanceof Error) throw chunk; yield chunk; } },
     };
     const response = {
-      status: 0, body: undefined as string | undefined,
+      socket, status: 0, body: undefined as string | undefined,
       writeHead(status: number) { this.status = status; return this; },
       end(body?: string) { this.body = body; return this; },
     };
@@ -54,6 +68,141 @@ describe('private AGY event relay and hook overlay', () => {
     expect(await relayHook(descriptorFile, 'PreToolUse', payload(target))).toEqual({ decision: 'allow' });
     expect(accept).toHaveBeenCalledWith('PreToolUse', expect.any(Object), [expect.objectContaining({ content: 'Synthetic result' })]);
     expect(fault).not.toHaveBeenCalled();
+  });
+  it('verifies a multi-chunk append on the pinned handle and accepts each serialized hook once', async () => {
+    const original = row(0, 'x'.repeat(70000)), suffix = row(1, '\u20ac');
+    await fs.writeFile(target, original);
+    let queued: ReturnType<typeof deliver> | undefined;
+    const reads = afterRead(call => {
+      if (call !== 1) return;
+      fsSync.appendFileSync(target, suffix);
+      queued = deliver([hookBody('Stop')]);
+    });
+    expect((await deliver([hookBody('PostToolUse')])).response.status).toBe(200);
+    expect((await queued)?.response.status).toBe(200);
+    const first = reads.mock.calls.slice(0, 5);
+    expect(first.map(([, offset]) => offset)).toEqual([0, 65536, 0, 65536, Buffer.byteLength(original)]);
+    expect(new Set(first.map(([handle]) => handle)).size).toBe(1);
+    expect(reads).toHaveBeenCalledTimes(7);
+    const records = [JSON.parse(original), JSON.parse(suffix)];
+    expect(accept).toHaveBeenCalledTimes(2);
+    expect(accept).toHaveBeenNthCalledWith(1, 'PostToolUse', expect.any(Object), records);
+    expect(accept).toHaveBeenNthCalledWith(2, 'Stop', expect.any(Object), records);
+    expect(fault).not.toHaveBeenCalled(); expect(diagnostics()).toEqual([]);
+  });
+  it('accepts a separated append after a complete unterminated record', async () => {
+    await fs.writeFile(target, row(0).trimEnd());
+    afterRead(call => { if (call === 1) fsSync.appendFileSync(target, '\r\n' + row(1)); });
+    expect((await deliver([hookBody('PostToolUse')])).response.status).toBe(200);
+    expect(accept).toHaveBeenCalledOnce(); expect(fault).not.toHaveBeenCalled();
+    expect(accept).toHaveBeenCalledWith('PostToolUse', expect.any(Object), [JSON.parse(row(0)), JSON.parse(row(1))]);
+  });
+  it.each(['same size', 'truncation', 'changed prefix', 'second growth', 'oversize'] as const)(
+    'fences %s without accepting an unverified transcript', async mutation => {
+      const original = row(0).replace('{', '{ ');
+      await fs.writeFile(target, original);
+      const reads = afterRead(call => {
+        if (mutation === 'second growth' && call <= 2) fsSync.appendFileSync(target, row(call));
+        if (call !== 1) return;
+        // A whitespace-only change parses identically but must fail raw-prefix verification.
+        const changed = original.replace('{ ', '{\t');
+        if (mutation === 'same size') {
+          fsSync.writeFileSync(target, changed);
+          fsSync.utimesSync(target, 1000000000, 1000000000);
+        }
+        if (mutation === 'truncation') fsSync.truncateSync(target, original.length - 1);
+        if (mutation === 'changed prefix') fsSync.writeFileSync(target, changed + row(1));
+        if (mutation === 'oversize') fsSync.truncateSync(target, MAX_TRANSCRIPT + 1);
+      });
+      expect((await deliver([hookBody('PostToolUse')])).response.status).toBe(409);
+      expect(reads).toHaveBeenCalledTimes(mutation === 'second growth' ? 3 : mutation === 'changed prefix' ? 2 : 1);
+      expect(fault).toHaveBeenCalledOnce(); expect(accept).not.toHaveBeenCalled();
+      expect(diagnostics()[0][1].code).toBe(mutation === 'oversize' ? 'transcript-limit-snapshot' : 'transcript-changed');
+    });
+  it.each([
+    ['logs', 1], ['transcript_full.jsonl', 1], ['logs', 3], ['transcript_full.jsonl', 3],
+  ] as const)('rejects a replaced %s after read %i during append verification', async (name, replaceAt) => {
+    // Redirect just the anchored rewalk to a different real entry, even where an open directory cannot be renamed.
+    const native = nativeBindings(), open = native.openOutputChild;
+    const parent = name === 'logs' ? path.dirname(path.dirname(target)) : path.dirname(target);
+    if (name === 'logs') await fs.mkdir(path.join(parent, 'replacement'));
+    else await fs.writeFile(path.join(parent, 'replacement'), (await fs.readFile(target, 'utf8')) + row(1));
+    let replaced = false;
+    vi.spyOn(native, 'openOutputChild').mockImplementation((handle, component, directory) =>
+      open(handle, replaced && component === name ? 'replacement' : component, directory));
+    const reads = afterRead(call => {
+      if (call === 1) fsSync.appendFileSync(target, row(1));
+      if (call === replaceAt) replaced = true;
+    });
+    expect((await deliver([hookBody('PostToolUse')])).response.status).toBe(409);
+    expect(diagnostics()[0][1].code).toBe('transcript-changed');
+    expect(reads).toHaveBeenCalledTimes(replaceAt); expect(accept).not.toHaveBeenCalled(); expect(fault).toHaveBeenCalledOnce();
+  });
+  it('rejects an added hard link even when the file only grew', async () => {
+    const reads = afterRead(call => {
+      if (call === 1) {
+        fsSync.appendFileSync(target, row(1));
+        fsSync.linkSync(target, path.join(home, 'alias'));
+      }
+    });
+    expect((await deliver([hookBody('PostToolUse')])).response.status).toBe(409);
+    expect(diagnostics()[0][1].code).toBe('transcript-changed');
+    expect(reads).toHaveBeenCalledOnce(); expect(accept).not.toHaveBeenCalled(); expect(fault).toHaveBeenCalledOnce();
+  });
+  it.each(['partial original', 'malformed original', 'duplicate suffix', 'malformed suffix'] as const)(
+    'does not recover a parser error for %s', async kind => {
+      if (kind === 'partial original') await fs.writeFile(target, row(0).slice(0, -2));
+      if (kind === 'malformed original') await fs.writeFile(target, '{\n');
+      const reads = afterRead(call => {
+        if (call === 1) fsSync.appendFileSync(target, kind === 'partial original' ? '}\n' + row(1)
+          : kind === 'duplicate suffix' ? row(0) : kind === 'malformed suffix' ? '{\n' : row(1));
+      });
+      expect((await deliver([hookBody('PostToolUse')])).response.status).toBe(409);
+      expect(reads).toHaveBeenCalledTimes(kind === 'malformed original' ? 1 : 3);
+      expect(accept).not.toHaveBeenCalled(); expect(fault).toHaveBeenCalledOnce();
+    });
+  it('does not replay the decision when the callback throws a snapshot-like error after verified growth', async () => {
+    const reads = afterRead(call => { if (call === 1) fsSync.appendFileSync(target, row(1)); });
+    accept.mockImplementationOnce(() => { throw new Error('Output changed during snapshot.'); });
+    expect((await deliver([hookBody('PostToolUse')])).response.status).toBe(409);
+    expect(reads).toHaveBeenCalledTimes(3); expect(accept).toHaveBeenCalledOnce(); expect(fault).toHaveBeenCalledOnce();
+    expect(diagnostics()[0][1].code).toBe('accept-callback-failed');
+  });
+  it.each([1, 2, 3])('never accepts a closing relay after read %i', async closeAt => {
+    let closing: Promise<void> | undefined;
+    const reads = afterRead(call => {
+      if (call === 1) fsSync.appendFileSync(target, row(1));
+      if (call === closeAt) closing = relay.close();
+    });
+    expect((await deliver([hookBody('PostToolUse')])).response.status).toBe(409);
+    await closing;
+    expect(reads).toHaveBeenCalledTimes(closeAt); expect(accept).not.toHaveBeenCalled(); expect(fault).toHaveBeenCalledOnce();
+  });
+  it('does not deliver the verified transcript to a disconnected hook', async () => {
+    const socket = { destroyed: false };
+    const native = nativeBindings(), close = native.close;
+    const reads = afterRead(call => { if (call === 1) fsSync.appendFileSync(target, row(1)); });
+    vi.spyOn(native, 'close').mockImplementation(handle => {
+      close(handle);
+      if (handle === reads.mock.calls[0]?.[0]) socket.destroyed = true;
+    });
+    expect((await deliver([hookBody('PostToolUse')], socket)).response.status).toBe(409);
+    expect(socket.destroyed).toBe(true);
+    expect(reads).toHaveBeenCalledTimes(3); expect(accept).not.toHaveBeenCalled(); expect(fault).toHaveBeenCalledOnce();
+  });
+  it.each(['checkpoint', 'terminal', 'cold', 'output'] as const)('keeps %s reads strict on identical growth', async reader => {
+    const records = [JSON.parse(await fs.readFile(target, 'utf8')), JSON.parse(row(1))];
+    const reads = afterRead(call => { if (call === 1) fsSync.appendFileSync(target, row(1)); });
+    if (reader === 'terminal') await expect(relay.confirmsTerminal(records)).resolves.toBe(false);
+    else if (reader === 'output') {
+      const file = openOutputFile(target);
+      try { await expect(readTranscriptChunks(file.chunks())).rejects.toThrow('Output changed during snapshot.'); }
+      finally { file.close(); }
+    } else {
+      const result = reader === 'checkpoint' ? relay.readCheckpointTranscript() : readAgyScheduleTranscript(home, 'synthetic-session');
+      await expect(result).rejects.toThrow('Output changed during snapshot.');
+    }
+    expect(reads).toHaveBeenCalledOnce(); expect(accept).not.toHaveBeenCalled(); expect(fault).not.toHaveBeenCalled();
   });
   it('requires the exact transcript observed at the terminal for clean host retirement', async () => {
     const records = [JSON.parse(await fs.readFile(target, 'utf8'))];
@@ -78,6 +227,40 @@ describe('private AGY event relay and hook overlay', () => {
     expect(diagnostics().at(-1)?.[1]).toMatchObject({ stage: 'transcript-read', code: 'transcript-location' });
     expect(() => relay.bindSession('other')).toThrow('rebound');
   });
+  it('accepts absent and empty history only for an unprompted worker with an empty saved prefix', async () => {
+    await fs.unlink(target);
+    await expect(relay.readCheckpointTranscript()).rejects.toThrow();
+    await expect(relay.readCheckpointTranscript('synthetic-session', true)).resolves.toEqual([]);
+    await fs.writeFile(target, '');
+    await expect(relay.readCheckpointTranscript()).rejects.toThrow();
+    expect(() => openOutputFile(target)).toThrow();
+    await expect(relay.readCheckpointTranscript('synthetic-session', true)).resolves.toEqual([]);
+    await fs.writeFile(target, 'invalid');
+    await expect(relay.readCheckpointTranscript('synthetic-session', true)).rejects.toThrow();
+    expect(accept).not.toHaveBeenCalled();
+  });
+
+  it('rejects a redirected ancestor even when a new worker has no transcript yet', async () => {
+    const parent = path.dirname(target);
+    const held = path.join(home, 'held');
+    await fs.rename(parent, held);
+    await fs.unlink(path.join(held, path.basename(target)));
+    try { await fs.symlink(held, parent, process.platform === 'win32' ? 'junction' : 'dir'); }
+    catch (error) {
+      if (process.platform === 'win32' && ['EPERM', 'EACCES'].includes((error as NodeJS.ErrnoException).code ?? '')) return;
+      throw error;
+    }
+    await expect(relay.readCheckpointTranscript('synthetic-session', true)).rejects.toThrow('symlink');
+    expect(accept).not.toHaveBeenCalled();
+  });
+
+  it('refuses a second link to an empty worker transcript', async () => {
+    await fs.writeFile(target, '');
+    await fs.link(target, path.join(home, 'other-link'));
+    await expect(relay.readCheckpointTranscript('synthetic-session', true)).rejects.toThrow();
+    expect(accept).not.toHaveBeenCalled();
+  });
+
   it('rejects a symlink locator even to another synthetic file inside its HOME', async () => {
     await fs.unlink(target);
     try { await fs.symlink(descriptorFile, target); }
@@ -87,6 +270,7 @@ describe('private AGY event relay and hook overlay', () => {
       if (process.platform === 'win32' && (error as NodeJS.ErrnoException).code === 'EPERM') return;
       throw error;
     }
+    await expect(relay.readCheckpointTranscript('synthetic-session', true)).rejects.toThrow();
     expect(await relayHook(descriptorFile, 'PreInvocation', payload(target))).toEqual({ terminationBehavior: 'terminate' });
     expect(fault).toHaveBeenCalledOnce(); expect(accept).not.toHaveBeenCalled();
   });

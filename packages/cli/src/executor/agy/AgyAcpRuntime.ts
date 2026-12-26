@@ -38,6 +38,7 @@ export interface AgyAcpRuntimeOptions {
   managedCoordinator?: boolean;
   /** Main chat whose schedule tools create host timers only. */
   hostScheduleChat?: boolean;
+  onMainRelayFault?(): void;
   commandCheckpoint?: AgyCommandCheckpoint;
   toolErrorDigest?: string;
   /** Checkpointed historical prefix verified after authenticated manual recovery. */
@@ -53,6 +54,8 @@ export interface AgyAcpRuntimeOptions {
   prepareWorkerLoad?(): void;
   claimWorkerLoad?(): void;
   verifyWorkerLoad?(afterRejection?: boolean): void;
+  closeUnpromptedWorker?(sessionId: string, history: AgyVerifiedHistory): void;
+  emptyWorkerSetup?: boolean;
   workerClosed?(prefix?: AgyVerifiedHistory, interrupted?: boolean): void;
   consumeManualConfirmation?(): void;
   beforeManualLoad?(): void;
@@ -137,11 +140,24 @@ export class AgyAcpRuntime {
   private mainProcessExited = false;
   /** Main transport exit observed. An interrupted turn must unwind before recovery. Group and lease still require close(). */
   get exitedBetweenTurns(): boolean { return this.mainProcessExited; }
+  /** A failed relay can retire only for a new authenticated message, never for a timer. */
+  get canRecoverForHuman(): boolean {
+    return this.exitedBetweenTurns || this.idleAfterRelayFault && (this.processExited || this.closed || !this.commands?.pending);
+  }
+  private get idleAfterRelayFault(): boolean {
+    return this.relayInterruptedMain && !this.busy && !this.retained && !this.pendingMutation
+      && !this.permissions.waiting && !this.answerQuestion;
+  }
+  /** Never stop a potentially live command just because another message arrived. */
+  get canAbortRelayCommands(): boolean {
+    return this.idleAfterRelayFault && !this.processExited && !this.closed && !!this.commands?.pending;
+  }
   private lastTurnSettled = false;
   get lastTurnSettledNormally(): boolean { return this.lastTurnSettled; }
   private allocationStarted = false;
   get allocationUnconfirmed(): boolean { return this.allocationStarted && !this.allocatedSessionId; }
   private relayFault = false;
+  private relayInterruptedMain = false;
   private continuityUnsafe = false;
   private manualTurnPending: boolean;
   private humanQueryAdmission?: { open?: () => void };
@@ -155,6 +171,7 @@ export class AgyAcpRuntime {
   private workerAbort?: { prefix: AgyVerifiedHistory; confirmed: boolean };
   private workerFault = false;
   private workerLoadRejected = false;
+  private unpromptedWorker?: { id: string; history?: AgyVerifiedHistory };
   private retiredWorkerCommands = new Set<number>();
   private lastArchivedToolStep = -1;
   private workerLoadRows?: TranscriptRecord[];
@@ -564,6 +581,10 @@ export class AgyAcpRuntime {
       this.reportCommandState();
       return idleDecision?.terminationBehavior && !this.blocked ? idleDecision : decision;
     }, limit => {
+      if (!this.relayFault) {
+        this.relayInterruptedMain = !!this.chat && !!this.options.hostScheduleChat && !this.options.worker && !this.blocked;
+        if (this.options.hostScheduleChat && !this.options.worker) this.options.onMainRelayFault?.();
+      }
       this.relayFault = true;
       this.chat?.fence(limit ?? 'AGY hook relay failed; chat state is unconfirmed.');
       this.host?.schedules.fence(limit ?? 'AGY hook relay failed; native schedule state is unconfirmed.');
@@ -612,7 +633,7 @@ export class AgyAcpRuntime {
       // Claiming replaces the saved abort prefix. Validate it under the HOME
       // lease before that write so a failed read cannot discard the boundary.
       setStage('session-load');
-      const rows = await this.relay.readCheckpointTranscript(this.options.sessionId);
+      const rows = await this.relay.readCheckpointTranscript(this.options.sessionId, this.options.emptyWorkerSetup);
       if (!this.options.worker || !workerHistoryPrefix(rows, this.options.workerHistory)) {
         throw new Error('The aborted AGY worker history changed before load.');
       }
@@ -632,8 +653,9 @@ export class AgyAcpRuntime {
     if (this.options.autoApprove) args.push('--dangerously-skip-permissions');
     setStage('process');
     this.client = this.restore.run(() => new AcpClient(this.options.command, args, this.options.cwd, this.callbacks, true,
-      // AGY authenticates and refreshes its model catalog inside the cold load RPC.
-      { env: this.options.env, delegationWorker: true, sessionLoadTimeoutMs: 60_000, onStderr: () => {} }));
+      // AGY can refresh its catalog inside a cold load or a new worker allocation.
+      { env: this.options.env, delegationWorker: true, sessionLoadTimeoutMs: 60_000,
+        sessionCreateTimeoutMs: this.options.worker ? 60_000 : undefined, onStderr: () => {} }));
     setStage('initialize');
     const agent = (await this.client.initialize() as { agentInfo?: { version?: unknown } } | undefined)?.agentInfo;
     this.nativeVersion = typeof agent?.version === 'string' ? agent.version : undefined;
@@ -650,6 +672,12 @@ export class AgyAcpRuntime {
         } else await this.options.saveSession(session.sessionId);
       }
       catch { throw new Error('AGY ACP session identity could not be persisted. No prompt was sent.'); }
+      // Only a successful save of the expected identity can cross this boundary.
+      // A malformed reply or failed creation receipt must keep its original fence.
+      if (this.options.worker && this.options.closeUnpromptedWorker
+        && (!this.options.sessionId || session.sessionId === this.options.sessionId)) {
+        this.unpromptedWorker = { id: session.sessionId, history: archived && workerBoundary(archived) };
+      }
       if (this.closing) throw new Error('AGY startup was retired.');
       setStage('session-settings');
       // A loaded session can report its last override as the current model.
@@ -704,14 +732,22 @@ export class AgyAcpRuntime {
           return setup(loaded, configure);
         } : setup);
       this.workerLoadRejected = false;
-      if (session.sessionId !== this.options.sessionId) throw new Error('AGY loaded a different session; no prompt was sent.');
+      if (session.sessionId !== this.options.sessionId) {
+        this.unpromptedWorker = undefined;
+        throw new Error('AGY loaded a different session; no prompt was sent.');
+      }
       if (archived && this.commands) {
         if (this.options.recoverWorkerAssignment) {
-          const loaded = await this.relay.readCheckpointTranscript(this.options.sessionId);
+          const loaded = await this.relay.readCheckpointTranscript(this.options.sessionId, this.options.emptyWorkerSetup);
+          // A temporary read error may retry against the old prefix. A proven
+          // history mismatch must not be reclassified as a setup failure.
+          const setupWorker = this.unpromptedWorker;
+          this.unpromptedWorker = undefined;
           const archive = loadWorkerArchive(archived, loaded, this.options.sessionId, this.commands);
           this.retiredWorkerCommands = archive.retired;
           this.lastArchivedToolStep = archive.lastToolStep;
           this.workerHistory = workerBoundary(loaded);
+          if (setupWorker) this.unpromptedWorker = { id: setupWorker.id, history: this.workerHistory };
           this.workerLoadRows = loaded;
         } else {
           this.workerHistory = this.options.workerHistory;
@@ -728,12 +764,14 @@ export class AgyAcpRuntime {
       session = await this.client.newSessionWithSetup(this.options.cwd, this.options.mcpServers, setup);
     }
     if (this.closing) throw new Error('AGY startup was retired.');
+    if (session.sessionId !== this.allocatedSessionId) this.unpromptedWorker = undefined;
     if (!session.sessionId) throw new Error('AGY ACP returned no session identity.');
     if (this.allocatedSessionId !== session.sessionId) throw new Error('AGY ACP initial session setup was not confirmed.');
     setStage('host-admission');
     if (this.relayFault) throw new Error('AGY hook relay failed before session admission.');
     if (this.options.worker || this.options.sessionId || this.options.hostScheduleChat) {
       this.chat = new AgyChatHost(this.client, session.sessionId, this.options.cwd, this.options.threadId, [], restoredErrors, this.nativeVersion, !this.options.worker);
+      this.unpromptedWorker = undefined;
       if (this.options.hostScheduleChat || this.options.worker) {
         this.commands ??= new AgyCommandTasks(session.sessionId, this.options.home, this.options.commandCheckpoint);
       }
@@ -1249,12 +1287,26 @@ export class AgyAcpRuntime {
     if (!this.workerAbort && this.workerHistory && this.reusable && await this.relay?.confirmsTerminal(this.latestRecords)) {
       workerPrefix = workerBoundary(this.latestRecords);
     }
+    if (this.unpromptedWorker && !this.options.sessionId && this.relay) {
+      // A fresh worker may fail settings before its first transcript exists.
+      // Only passive startup rows can precede the very first prompt.
+      const startup = this.unpromptedWorker;
+      try {
+        const rows = await this.relay.readCheckpointTranscript(startup.id, true);
+        startup.history = rows.every(row => row.source === 'SYSTEM' && row.type === 'SYSTEM_MESSAGE'
+          && row.status === 'DONE' && !row.tool_calls?.length && !nativeWake(row) && !foreignMessage(row))
+          ? workerBoundary(rows) : undefined;
+      } catch { startup.history = undefined; }
+    }
     await this.relay?.close();
     try {
       if (this.options.worker && this.chat && this.restore) {
         if (!this.reusable || this.workerFault) this.options.settledPrompt?.(false);
         this.restore.run(() => this.options.workerClosed?.(this.relayFault || this.workerFault ? undefined : workerPrefix,
           !!this.workerAbort && !!workerPrefix));
+      } else if (this.unpromptedWorker?.history && !this.prompted && this.restore && this.client) {
+        const { id, history } = this.unpromptedWorker;
+        this.restore.run(() => this.options.closeUnpromptedWorker?.(id, history));
       } else if (this.workerLoadRejected && this.restore && this.client) {
         // The group has exited, but no chat or prompt was admitted. Close only
         // the original load claim under its lease, without settling the task.

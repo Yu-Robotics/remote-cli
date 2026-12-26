@@ -1200,6 +1200,10 @@ export class DelegationManager {
               excluded: new Set([...this.maintenanceLanes, ...(source ? await this.workspaceManager.unavailableLanes() : [])]) });
           });
           task.lane = acquired.lane;
+          if (acquired.skippedClearedAgyLanes) {
+            const destination = acquired.reused ? 'another ready AGY worker' : 'a fresh independent AGY worker';
+            notify(() => parent.onNotice(`AGY skipped cleared worker contexts with retained evidence (${acquired.skippedClearedAgyLanes}). Using ${destination}. No earlier task was replayed.`));
+          }
           task.workspacePreparationStarted = false;
           task.preserveUnstartedLane = Boolean(acquired.reused && (source || backend === 'agy' && acquired.lane.nativeSession));
           if (task.settled || task.quarantineWorkspace) {

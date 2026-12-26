@@ -60,8 +60,12 @@ vi.mock('../../src/scheduling/agy/AgyHookRelay', () => ({
     constructor(private home: string, accept: any, fault: any) { native.accept = accept; native.fault = fault; }
     async start() { return { url: 'http://127.0.0.1:1/hook', token: 'synthetic-token' }; }
     bindSession = native.bind;
-    async readCheckpointTranscript() {
-      return parseTranscript(await fs.readFile(transcriptPath(this.home, native.sessionId), 'utf8'));
+    async readCheckpointTranscript(id = native.sessionId, unpromptedWorker = false) {
+      try { return parseTranscript(await fs.readFile(transcriptPath(this.home, id), 'utf8')); }
+      catch (error) {
+        if (unpromptedWorker && (error as NodeJS.ErrnoException).code === 'ENOENT') return [];
+        throw error;
+      }
     }
     confirmsTerminal = native.confirmTranscript;
     async close() {}
@@ -2006,6 +2010,7 @@ describe('AGY production fresh-session entry (synthetic native records)', () => 
     await expect(resume('fresh human after idle exit')).resolves.toMatchObject({ success: true });
     expect(last().session).toBe(id);
     expect(last().launch.sessionLoadTimeoutMs).toBe(60_000);
+    expect(last().launch.sessionCreateTimeoutMs).toBeUndefined();
     expect(last().prompts).toEqual(['fresh human after idle exit']);
     expect(last().launch.env.REMOTE_CLI_TOOL_GROUPS).toBe('["scheduling"]');
     expect(executor.hasDeferredManagedTools()).toBe(false);
@@ -5442,6 +5447,187 @@ describe('AGY production fresh-session entry (synthetic native records)', () => 
     await expect(executor.execute('later')).rejects.toThrow('relay failed');
     expect(last().prompts).toHaveLength(1);
   });
+  it.each(['live', 'exited', 'exit pending', 'restore pending', 'route changed', 'pointer changed', 'database changed'] as const)(
+    'retires a relay-fenced main host only for a fresh authenticated message (%s)', async scenario => {
+      const { id, pointer, db } = await savedManualChat();
+      const previous = humanConfirmation();
+      await executor.resumeAgyChat('original message', {}, previous);
+      const client = last();
+      await saveTranscript(client, id);
+      native.loadedRows = structuredClone(client.rows);
+      const next = humanConfirmation();
+      native.fault();
+      if (scenario === 'exited') { client.onExit(); await Promise.resolve(); }
+      expect(executor.needsAgyHumanRecovery(next.originalMessageId)).toBe(true);
+      expect(() => executor.needsAgyHumanRecovery(previous.originalMessageId)).toThrow('already resumed');
+      expect(() => executor.checkHostScheduleSession(id, undefined, true)).toThrow();
+      await expect(executor.execute('unverified')).rejects.toThrow('relay failed');
+      await expect(executor.resumeAgyChat('timer', { hostScheduleSessionId: id }, next)).rejects.toThrow();
+      await executor.configureManagedTools({ url: 'http://127.0.0.1:1', token: 'synthetic', groups: ['scheduling'] });
+      expect(executor.hasDeferredManagedTools()).toBe(true);
+      if (scenario === 'pointer changed' || scenario === 'database changed') {
+        const file = scenario === 'pointer changed' ? pointer : db;
+        await fs.rename(file, file + '.old');
+        await fs.copyFile(file + '.old', file);
+        await expect(executor.resumeAgyChat('withheld', {}, next)).rejects.toThrow();
+        expect(native.clients).toHaveLength(1);
+        return;
+      }
+      if (scenario === 'exit pending') native.exitConfirmed = false;
+      if (scenario === 'restore pending') native.restore.mockRejectedValueOnce(new Error('Unconfirmed lease'));
+      if (scenario === 'route changed') {
+        let current = true;
+        native.restore.mockImplementationOnce(async () => { current = false; });
+        await expect(executor.resumeAgyChat('expired', {}, { ...next, current: () => current })).rejects.toThrow('route changed');
+        expect(native.clients).toHaveLength(1);
+        expect(() => executor.checkHostScheduleSession(id, undefined, true)).toThrow();
+      }
+      if (scenario === 'exit pending' || scenario === 'restore pending') {
+        await expect(executor.resumeAgyChat('withheld', {}, next)).rejects.toThrow();
+        expect(native.clients).toHaveLength(1);
+        expect(executor.needsAgyHumanRecovery(next.originalMessageId)).toBe(true);
+        expect(() => executor.checkHostScheduleSession(id, undefined, true)).toThrow();
+        native.exitConfirmed = true;
+      }
+      await expect(executor.resumeAgyChat('new message', {}, next)).resolves.toMatchObject({ success: true });
+      expect(client.prompts).toEqual(['original message']);
+      expect(client.closed).toBe(true);
+      expect(native.clients).toHaveLength(2);
+      expect(last().session).toBe(id);
+      expect(last().prompts).toEqual(['new message']);
+      expect(last().launch.env.REMOTE_CLI_TOOL_GROUPS).toBe('["scheduling"]');
+    });
+
+  it.each(['initialize', 'load', 'relay during recovery'])('keeps timers fenced after failed human relay recovery at %s', async stage => {
+    const { id } = await savedManualChat();
+    await resume('first chat');
+    await saveTranscript(last(), id);
+    native.loadedRows = structuredClone(last().rows);
+    if (stage === 'relay during recovery') {
+      last().onExit();
+      await Promise.resolve();
+      native.duringLoad = async () => { native.fault(); };
+    } else {
+      native.fault();
+      const fail = async () => { throw new AcpResponseError(-32603, 'Synthetic failure'); };
+      if (stage === 'initialize') native.duringInitialize = fail;
+      else native.duringLoad = fail;
+    }
+    await expect(resume('withheld')).rejects.toThrow();
+    expect(() => executor.checkHostScheduleSession(id, undefined, true)).toThrow();
+    await expect(executor.execute('timer', { hostScheduleSessionId: id,
+      resolvePrompt: () => 'timer', beforeHostScheduleDispatch: () => {} })).rejects.toThrow();
+    native.duringInitialize = undefined;
+    native.duringLoad = undefined;
+    await expect(resume('fresh confirmation')).resolves.toMatchObject({ success: true });
+    expect(native.clients.flatMap(client => client.prompts)).toEqual(['first chat', 'fresh confirmation']);
+    executor.checkHostScheduleSession(id, undefined, true);
+  });
+
+  it('waits for interrupted AGY input to unwind before recovering a relay fault', async () => {
+    const { id } = await savedManualChat();
+    await resume('first chat');
+    const work = executor.execute('hold');
+    await vi.waitFor(() => expect(last()?.release).toBeDefined());
+    const client = last();
+    const next = humanConfirmation();
+    native.fault();
+    expect(executor.needsAgyHumanRecovery(next.originalMessageId)).toBe(false);
+    await expect(executor.resumeAgyChat('busy', {}, next)).rejects.toThrow();
+    await saveTranscript(client, id);
+    native.loadedRows = structuredClone(client.rows);
+    client.release({ stopReason: 'end_turn' });
+    await expect(work).rejects.toThrow('relay failed');
+    expect(executor.needsAgyHumanRecovery(next.originalMessageId)).toBe(true);
+    await expect(executor.resumeAgyChat('new message', {}, next)).resolves.toMatchObject({ success: true });
+    expect(client.prompts).toEqual(['first chat', 'hold']);
+    expect(last().prompts).toEqual(['new message']);
+  });
+
+  it.each(['abort', 'exit'])('never stops a live command on a new message after relay failure (%s)', async kind => {
+    const { id } = await savedManualChat();
+    await resume('first chat');
+    const work = executor.execute('hold');
+    await vi.waitFor(() => expect(last()?.release).toBeDefined());
+    const client = last();
+    client.row('PLANNER_RESPONSE', '');
+    client.rows.at(-1).tool_calls = [{ name: 'run_command', args: {} }];
+    yieldCommand(client);
+    native.fault();
+    client.release({ stopReason: 'end_turn' });
+    await expect(work).rejects.toThrow('relay failed');
+    await saveTranscript(client, id);
+    native.loadedRows = structuredClone(client.rows);
+    const next = humanConfirmation();
+    expect(executor.needsAgyHumanRecovery(next.originalMessageId)).toBe(false);
+    await expect(executor.resumeAgyChat('withheld', {}, next)).rejects.toThrow();
+    expect(await executor.abort('timed_out')).toBe(false);
+    expect(client.closed).toBe(false);
+    if (kind === 'abort') {
+      native.exitConfirmed = false;
+      expect(await executor.abort('cancelled')).toBe(false);
+      expect(executor.hasUncertainShutdown()).toBe(true);
+      await expect(executor.resumeAgyChat('withheld', {}, next)).rejects.toThrow();
+      native.exitConfirmed = true;
+      expect(await executor.abort('cancelled')).toBe(true);
+    } else { client.onExit(); await Promise.resolve(); }
+    expect(executor.needsAgyHumanRecovery(next.originalMessageId)).toBe(true);
+    expect(() => executor.checkHostScheduleSession(id, undefined, true)).toThrow();
+    await expect(executor.resumeAgyChat('new message', {}, next)).resolves.toMatchObject({ success: true });
+    expect(last().session).toBe(id);
+    expect(last().prompts).toEqual(['new message']);
+  });
+
+  it.each(['retained', 'previous fence', 'worker'])('keeps a separate %s restriction after a relay fault', async scenario => {
+    const { runtime } = initialRuntime({ worker: scenario === 'worker', hostScheduleChat: true });
+    await runtime.execute('hello', {});
+    if (scenario === 'retained') runtime['retained'] = true;
+    if (scenario === 'previous fence') runtime['chat']!.fence('Synthetic prior fault');
+    native.fault();
+    expect(runtime.canRecoverForHuman).toBe(false);
+    expect(runtime.canAbortRelayCommands).toBe(false);
+    last().onExit();
+    await Promise.resolve();
+    expect(runtime.canRecoverForHuman).toBe(false);
+  });
+
+  it('routes a fresh Feishu message to the original chat after a relay fault', async () => {
+    const config = { type: 'agy' as const };
+    const threads = await ThreadManager.initialize(home);
+    const threadId = threads.getDefaultThread().id;
+    await threads.updateThread(threadId, { workingDirectory: cwd, delegation: false });
+    const { id } = await savedManualChat(threadId);
+    const guard = new DirectoryGuard([cwd]);
+    const pool = new ThreadExecutorPool(threads, guard, config);
+    const send = vi.fn();
+    const cli = new MessageHandler({ send, trackTask: vi.fn(), onTaskResultAck: () => () => {}, onClose: () => () => {},
+      isConnected: () => true } as any, pool, threads, guard, {
+      get: (key: string) => key === 'executor' ? config : key === 'deviceId' ? 'device' : undefined, getConfigDir: () => home,
+    } as any);
+    const message = async (content: string) => {
+      const messageId = randomUUID();
+      await cli.handleMessage({ type: 'command', messageId, threadId, content, openId: 'owner', timestamp: Date.now(),
+        humanSource: { threadId, deviceId: 'device', bindingEpoch: 'binding', registrationId: 'registered',
+          createdAt: Date.now(), originalMessageId: messageId } });
+      expect(send.mock.calls.filter(([r]) => r.type === 'response' && r.messageId === messageId).map(([r]) => r))
+        .toEqual([expect.objectContaining({ success: true })]);
+    };
+    try {
+      await cli.handleMessage({ type: 'binding_confirm', data: { success: true, registrationId: 'registered',
+        scheduleBinding: { openId: 'owner', deviceId: 'device', epoch: 'binding' },
+        capabilities: { scheduleResultsV1: true, hostSchedulesV1: true } } } as any);
+      await message('previous request');
+      const client = last();
+      await saveTranscript(client, id);
+      native.loadedRows = structuredClone(client.rows);
+      native.fault();
+      await message('fresh request');
+      expect(native.clients).toHaveLength(2);
+      expect(client.prompts).toEqual(['previous request']);
+      expect(last().session).toBe(id);
+      expect(last().prompts).toEqual(['fresh request']);
+    } finally { await cli.destroy(); }
+  });
   it('loads only the supplied worker identity without granting schedule admission', async () => {
     const { runtime, saveSession } = initialRuntime({ worker: true, sessionId: 'synthetic-retained' });
     await runtime.start(); expect(saveSession).toHaveBeenCalledWith('synthetic-retained'); expect(last().token).toBeUndefined();
@@ -5468,8 +5654,8 @@ describe('AGY production fresh-session entry (synthetic native records)', () => 
       await fs.writeFile(pointer, JSON.stringify({ id: native.sessionId, transport: 'acp', retired: false }));
       await fs.writeFile(policy, JSON.stringify({ sessionId: native.sessionId, policy: 'hook-denial-v2', settled: false, closed: true }));
       const target = await captureAgyDeletionTarget({ sessionId: native.sessionId, executorThreadId: workerLane, home, cwd, command: 'agy' });
-      const assign = (generation: number, previousExitGeneration?: number) => new AgyExecutor(new DirectoryGuard([cwd]), {
-        delegationWorker: true, initialWorkingDirectory: cwd, threadId: workerLane, agyAssignment: { target, generation, previousExitGeneration },
+      const assign = (generation: number, previousExitGeneration?: number, model?: string) => new AgyExecutor(new DirectoryGuard([cwd]), {
+        delegationWorker: true, initialWorkingDirectory: cwd, threadId: workerLane, agyAssignment: { target, generation, previousExitGeneration }, model,
       });
       const proof = async () => JSON.parse(await fs.readFile(policy, 'utf8'));
       executor = assign(2);
@@ -5741,6 +5927,146 @@ describe('AGY production fresh-session entry (synthetic native records)', () => 
       expect(last().token).toBeUndefined();
       expect(last().prompts).toEqual(['next objective']);
     });
+
+    it.each(['settings', 'late exit', 'relay', 'temporary read', 'prefix changed', 'changed during load'])(
+      'recovers only a verified worker after a pre-prompt setup failure (%s)', async kind => {
+        const { assign, proof, transcript } = await failedLoadFixture();
+        executor = assign(2, 1, 'synthetic-model');
+        const replacement = JSON.stringify({ ...native.loadedRows![0], content: 'Different task' });
+        native.duringLoad = async () => {
+          if (kind === 'relay') native.fault();
+          else if (kind === 'temporary read') await fs.rename(transcript, transcript + '.held');
+          else if (kind === 'changed during load') await fs.writeFile(transcript, replacement);
+          else native.settingError = new AcpResponseError(-32602, 'Unknown model');
+          if (kind === 'late exit') native.exitConfirmed = false;
+        };
+        await expect(executor.execute('withheld objective')).rejects.toThrow();
+        expect(last().prompts).toEqual([]);
+        if (kind === 'late exit') {
+          expect(await proof()).toMatchObject({ closed: false, settled: false });
+          await expect(executor.waitForManagedProcessGroupExit()).rejects.toThrow('unconfirmed');
+          await expect(assign(3, 2).execute('blocked')).rejects.toThrow('pending work is unconfirmed');
+          native.exitConfirmed = true;
+        }
+        await executor.destroy();
+        await executor.waitForManagedProcessGroupExit();
+        native.duringLoad = undefined;
+        native.settingError = undefined;
+        if (kind === 'changed during load') {
+          expect(await proof()).toMatchObject({ closed: false, settled: false });
+          await expect(assign(3, 2).execute('blocked')).rejects.toThrow('pending work is unconfirmed');
+          return;
+        }
+        const closed = await proof();
+        expect(closed).toMatchObject({ closed: true, settled: false, recoveredGeneration: 2,
+          setupHistory: { count: 1, lastStep: 0, digest: expect.any(String) } });
+        if (kind === 'temporary read') await fs.rename(transcript + '.held', transcript);
+        await expect(assign(2).execute('stale')).rejects.toThrow('assignment no longer matches');
+        await expect(makeWorker().execute('unassigned')).rejects.toThrow('pending work is unconfirmed');
+        executor = assign(3, 2);
+        if (kind === 'prefix changed') {
+          await fs.writeFile(transcript, replacement);
+          await expect(executor.execute('blocked')).rejects.toThrow('session-load');
+          expect(await proof()).toEqual(closed);
+          expect(native.clients).toHaveLength(1);
+          return;
+        }
+        await expect(executor.execute('new objective')).resolves.toMatchObject({ success: true });
+        expect(last().session).toBe(native.sessionId);
+        expect(native.clients.flatMap(client => client.prompts)).toEqual(['new objective']);
+        expect(await proof()).not.toHaveProperty('setupHistory');
+      });
+
+    it.each(['claim', 'pointer', 'database'])('does not close a setup claim after the %s changed before group exit', async kind => {
+      const { assign, policy, pointer, db, proof } = await failedLoadFixture();
+      executor = assign(2, 1, 'synthetic-model');
+      native.settingError = new AcpResponseError(-32602, 'Unknown model');
+      native.exitConfirmed = false;
+      await expect(executor.execute('withheld objective')).rejects.toThrow('startup');
+      expect(last().prompts).toEqual([]);
+      if (kind === 'claim') await fs.writeFile(policy, JSON.stringify({ ...await proof(), claim: randomUUID() }));
+      else {
+        const file = kind === 'pointer' ? pointer : db;
+        await fs.rename(file, file + '.original');
+        await fs.copyFile(file + '.original', file);
+      }
+      const original = await proof();
+      expect(original).toMatchObject({ closed: false, settled: false, recoveredGeneration: 2 });
+      native.exitConfirmed = true;
+      await expect(executor.destroy()).rejects.toThrow();
+      expect(await proof()).toEqual(original);
+      await expect(assign(3, 2).execute('blocked')).rejects.toThrow();
+      expect(native.clients).toHaveLength(1);
+    });
+
+    it.each(['missing', 'empty', 'existing', 'relay', 'corrupt', 'read error', 'input', 'tool', 'notification'])(
+      'requires passive verified history after fresh AGY worker setup fails (%s)', async kind => {
+        const { DelegatedWorkerSessionStore } = await import('../../src/delegation/DelegatedWorkerSessionStore');
+        const directory = path.join(home, 'lanes');
+        const identity = { threadId: 'parent', backend: 'agy' as const, workingDirectory: cwd, workspaceGeneration: 0 };
+        const store = new DelegatedWorkerSessionStore(directory);
+        const { lane: { id, executorThreadId: threadId } } = await store.acquire(identity, { pooled: true });
+        const root = path.join(home, '.remote-cli', 'agy-homes', threadId);
+        const policy = path.join(home, '.remote-cli', 'agy-sessions', threadId + '.json.worker-policy');
+        native.sessionId = randomUUID();
+        const db = path.join(root, '.gemini', 'antigravity-cli', 'conversations', native.sessionId + '.db');
+        const transcript = transcriptPath(root, native.sessionId);
+        await store.markRunning(id);
+        const options = { delegationWorker: true, initialWorkingDirectory: cwd, threadId };
+        executor = new AgyExecutor(new DirectoryGuard([cwd]), { ...options, model: 'synthetic-model' });
+        const failure = vi.fn(async () => {});
+        executor.observeNativeSessionCreation(async target => store.captureNativeSession(id, 0, target), failure);
+        native.duringInitialize = async () => {
+          await fs.mkdir(path.dirname(db), { recursive: true });
+          await fs.writeFile(db, 'synthetic original database');
+          if (kind !== 'missing' && kind !== 'relay') {
+            await fs.mkdir(path.dirname(transcript), { recursive: true });
+            if (kind === 'existing') native.loadedRows = [
+              { step_index: 0, source: 'SYSTEM', type: 'SYSTEM_MESSAGE', status: 'DONE', content: 'Synthetic startup' },
+            ];
+            const row = { step_index: 0, source: 'SYSTEM', type: 'SYSTEM_MESSAGE', status: 'DONE' };
+            if (kind === 'read error') await fs.mkdir(transcript);
+            else if (kind === 'corrupt') await fs.writeFile(transcript, '{');
+            else if (kind === 'input') await fs.writeFile(transcript, JSON.stringify({ ...row, source: 'USER_EXPLICIT', type: 'USER_INPUT' }));
+            else if (kind === 'tool') await fs.writeFile(transcript, JSON.stringify({ ...row, tool_calls: [{ name: 'schedule' }] }));
+            else if (kind === 'notification') await fs.writeFile(transcript, JSON.stringify({ ...row, content: 'sender=synthetic/task-1' }));
+            else await fs.writeFile(transcript, native.loadedRows ? JSON.stringify(native.loadedRows[0]) : '');
+          }
+          if (kind === 'relay') native.fault();
+          else native.settingError = new AcpResponseError(-32602, 'Unknown model');
+        };
+        await expect(executor.execute('withheld objective')).rejects.toThrow();
+        expect(last().launch.sessionCreateTimeoutMs).toBe(60_000);
+        expect(failure).not.toHaveBeenCalled();
+        expect(last().prompts).toEqual([]);
+        expect((await store.getLane(id))?.nativeSession?.sessionId).toBe(native.sessionId);
+        await executor.destroy();
+        await executor.waitForManagedProcessGroupExit();
+        await store.markShutdownConfirmed(id, 0, true);
+        await store.markReady(id);
+        native.settingError = undefined;
+        native.duringInitialize = undefined;
+        const trusted = ['missing', 'empty', 'existing', 'relay'].includes(kind);
+        const saved = JSON.parse(await fs.readFile(policy, 'utf8'));
+        expect(saved).toMatchObject(trusted ? { closed: true, settled: false } : { closed: false });
+        if (!trusted) {
+          expect(saved.setupHistory).toBeUndefined();
+          if (kind === 'read error') await fs.rmdir(transcript);
+          await fs.writeFile(transcript, '');
+        }
+        const next = new DelegatedWorkerSessionStore(directory);
+        expect((await next.acquire(identity, { pooled: true })).lane.id).toBe(id);
+        const agyAssignment = await next.claimAgyAssignment(id, 1);
+        executor = new AgyExecutor(new DirectoryGuard([cwd]), { ...options, agyAssignment });
+        if (!trusted) {
+          await expect(executor.execute('withheld again')).rejects.toThrow();
+          expect(native.clients.flatMap(client => client.prompts)).toEqual([]);
+          return;
+        }
+        await expect(executor.execute('new objective')).resolves.toMatchObject({ success: true });
+        expect(last().session).toBe(native.sessionId);
+        expect(native.clients.flatMap(client => client.prompts)).toEqual(['new objective']);
+      });
 
     it('does not release the claim when worker setup receives another session identity', async () => {
       const { proof, assign } = await failedLoadFixture();

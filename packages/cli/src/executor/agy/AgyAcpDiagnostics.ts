@@ -62,6 +62,13 @@ export class AgyAcpStartupError extends Error {
           : 'The saved conversation timed out during loading.';
         guidance += ' No prompt was sent. Retry in the same thread.';
       }
+    } else if (primary.startsWith('AGY ACP startup failed (stage=session-create, reason=timeout')) {
+      if (stage === 'session-create') {
+        guidance = field(error, 'message') === 'ACP session/new timed out after 60000ms'
+          ? 'The CLI waited 60 seconds for a new conversation.'
+          : 'Creating the conversation timed out.';
+        guidance += ' No prompt was sent. The CLI did not repeat the creation request.';
+      }
     } else if (!primary.startsWith('AGY ACP startup failed (stage=session-settings,')) {
       guidance = 'Verify AGY 1.5.10 or newer and the remote-cli native helper for your platform. No legacy transport fallback is available.';
     }

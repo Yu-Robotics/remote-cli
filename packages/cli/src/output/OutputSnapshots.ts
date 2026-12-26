@@ -18,6 +18,9 @@ function inside(root: string, file: string): boolean {
   return relative !== '' && !path.isAbsolute(relative) && relative !== '..' && !relative.startsWith(`..${path.sep}`);
 }
 function same(a: NativeStat, b: NativeStat): boolean { return a.dev === b.dev && a.ino === b.ino && a.kind === b.kind; }
+function sameVersion(a: NativeStat, b: NativeStat): boolean {
+  return same(a, b) && a.size === b.size && a.mtime === b.mtime && b.nlink === '1';
+}
 
 /** No-follow, handle-relative traversal on POSIX and Windows; no absolute-path read fallback. */
 export function openOutputFile(filename: string, allowed: () => boolean = () => true) {
@@ -26,16 +29,20 @@ export function openOutputFile(filename: string, allowed: () => boolean = () => 
   });
 }
 
-/** Read through pinned native handles. Each consumer checks its own byte budget before reading. */
-export function openVerifiedFile(filename: string, allowed: () => boolean, checkSize: (size: number) => void): { identity: string; version: string; size: number; chunks(): AsyncGenerator<Buffer>; close(): void } {
+/** The receipt describes the opening version. Only a live line stream may opt into verified growth. */
+export function openVerifiedFile(filename: string, allowed: () => boolean, checkSize: (size: number) => void,
+  options?: { verifyLineAppendOnce?: true; allowEmpty?: true }): {
+  identity: string; version: string; size: number; chunks(): AsyncGenerator<Buffer>; close(): void;
+} {
   const native = nativeBindings();
   if (!native.readChunk) throw new Error('Output file handle support unavailable.');
   const handles: NativeHandle[] = [], stats: NativeStat[] = [];
   const volume = path.parse(filename).root;
   const components = filename.slice(volume.length).split(path.sep).filter(Boolean);
   const close = () => { for (const handle of handles.splice(0).reverse()) native.close(handle); };
+  const checkAllowed = () => { if (!allowed()) throw new Error('Output permission changed.'); };
   try {
-    if (!allowed()) throw new Error('Output permission changed.');
+    checkAllowed();
     let current = native.openRoot(volume); handles.push(current); stats.push(native.stat(current));
     for (let i = 0; i < components.length; i++) {
       current = native.openOutputChild(current, components[i], i < components.length - 1);
@@ -43,28 +50,72 @@ export function openVerifiedFile(filename: string, allowed: () => boolean, check
     }
     const before = stats[stats.length - 1];
     const size = Number(before.size);
-    if (before.kind !== 'file' || before.nlink !== '1' || !Number.isSafeInteger(size) || size <= 0) throw new Error('Output file is unavailable or exceeds the limit.');
+    if (before.kind !== 'file' || before.nlink !== '1' || !Number.isSafeInteger(size)
+      || size < 0 || size === 0 && !options?.allowEmpty) throw new Error('Output file is unavailable or exceeds the limit.');
     checkSize(size);
+    const readChunk = (offset: number, end: number) => {
+      checkAllowed();
+      const length = Math.min(65536, end - offset);
+      const bytes = native.readChunk(current, offset, length);
+      if (!bytes.length || (options?.verifyLineAppendOnce && bytes.length !== length)) throw new Error('Output changed during snapshot.');
+      return bytes;
+    };
+    // Rewalk through new anchored handles to reject replacement of any scope before advertising.
+    const verifyScope = (version: NativeStat) => {
+      const checked: NativeHandle[] = [];
+      try {
+        let next = native.openRoot(volume); checked.push(next);
+        if (!same(stats[0], native.stat(next))) throw new Error('Output root changed.');
+        for (let i = 0; i < components.length; i++) {
+          next = native.openOutputChild(next, components[i], i < components.length - 1); checked.push(next);
+          const entry = native.stat(next);
+          if (!same(stats[i + 1], entry)) throw new Error('Output scope changed.');
+          if (options && i === components.length - 1 && !sameVersion(version, entry)) {
+            throw new Error('Output changed during snapshot.');
+          }
+        }
+      } finally { for (const handle of checked.reverse()) native.close(handle); }
+    };
     return { identity: `${before.dev}:${before.ino}`, version: `${before.dev}:${before.ino}:${before.size}:${before.mtime}`, size, close,
       async *chunks() {
+        const observed = options?.verifyLineAppendOnce ? createHash('sha256') : undefined;
+        let endsWithLF = false;
         for (let offset = 0; offset < size;) {
-          if (!allowed()) throw new Error('Output permission changed.');
-          const bytes = native.readChunk(current, offset, Math.min(65536, size - offset));
-          if (!bytes.length) throw new Error('Output changed during snapshot.');
+          const bytes = readChunk(offset, size);
+          if (observed) {
+            observed.update(bytes);
+            endsWithLF = bytes[bytes.length - 1] === 10;
+          }
           offset += bytes.length; yield bytes; await yieldIO();
         }
+        if (options) checkAllowed();
         const after = native.stat(current);
-        if (!same(before, after) || before.size !== after.size || before.mtime !== after.mtime || after.nlink !== '1') throw new Error('Output changed during snapshot.');
-        // Rewalk through new anchored handles to reject replacement of any scope before advertising.
-        const checked: NativeHandle[] = [];
-        try {
-          let next = native.openRoot(volume); checked.push(next);
-          if (!same(stats[0], native.stat(next))) throw new Error('Output root changed.');
-          for (let i = 0; i < components.length; i++) {
-            next = native.openOutputChild(next, components[i], i < components.length - 1); checked.push(next);
-            if (!same(stats[i + 1], native.stat(next))) throw new Error('Output scope changed.');
+        if (sameVersion(before, after)) return verifyScope(after);
+        const grown = Number(after.size);
+        if (!observed || !same(before, after) || after.nlink !== '1' || !Number.isSafeInteger(grown) || grown <= size) {
+          throw new Error('Output changed during snapshot.');
+        }
+        checkSize(grown);
+        verifyScope(after);
+        // One more bounded pass on the original handle. Feed only the suffix to the same parser.
+        const prefix = createHash('sha256');
+        for (let offset = 0; offset < size;) {
+          const bytes = readChunk(offset, size);
+          prefix.update(bytes);
+          offset += bytes.length; await yieldIO();
+        }
+        if (!prefix.digest().equals(observed.digest())) throw new Error('Output changed during snapshot.');
+        for (let offset = size; offset < grown;) {
+          const bytes = readChunk(offset, grown);
+          // An append must not repair a partial record at the original EOF.
+          if (offset === size && !endsWithLF && bytes[0] !== 10 && !(bytes[0] === 13 && bytes[1] === 10)) {
+            throw new Error('Output changed during snapshot.');
           }
-        } finally { for (const handle of checked.reverse()) native.close(handle); }
+          offset += bytes.length; yield bytes; await yieldIO();
+        }
+        checkAllowed();
+        if (!sameVersion(after, native.stat(current))) throw new Error('Output changed during snapshot.');
+        verifyScope(after);
       } };
   } catch (error) { close(); throw error; }
 }

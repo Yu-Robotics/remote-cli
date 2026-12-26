@@ -5,6 +5,7 @@ import path from 'path';
 import { DELEGATION_LIMITS, DELEGATION_TEXT_PROGRESS, DelegationManager, type DelegationParent } from '../../src/delegation/DelegationManager';
 import { BackendRegistry, type BackendAvailability } from '../../src/delegation/BackendRegistry';
 import { captureAgyDeletionTarget } from '../../src/delegation/AgySessionDeletion';
+import { detachAgySelection } from '../../src/executor/agy/AgySessionSelection';
 import { DelegationStore } from '../../src/delegation/DelegationStore';
 import { DelegatedWorkerSessionStore } from '../../src/delegation/DelegatedWorkerSessionStore';
 import type { WorkspaceArtifactSummary } from '../../src/delegation/DelegatedWorkspaceManager';
@@ -353,6 +354,50 @@ describe('managed agent delegation', () => {
     expect(parent.onToolResult).toHaveBeenCalledTimes(1);
     const record = JSON.parse(fs.readFileSync(path.join(home, '.remote-cli', 'delegation', `${started.taskId}.json`), 'utf8'));
     expect(record).toMatchObject({ threadId: 'owner', parentMessageId: 'message-1', state: 'succeeded' });
+  });
+
+  it.each([true, false])('reports a retained AGY review lane and starts just one independent task (peer: %s)', async withPeer => {
+    const identity = { threadId: parent.thread.id, workingDirectory: home, workspaceGeneration: 0, backend: 'agy' as const };
+    const store = manager.laneStore;
+    const { lane } = await store.acquire(identity, { parallelReview: true });
+    const peer = withPeer && await store.acquire(identity, { parallelReview: true });
+    const sessionId = 'aaaaaaaa-1111-4111-8111-111111111111';
+    const sessions = path.join(home, '.remote-cli', 'agy-sessions');
+    const selection = path.join(sessions, lane.executorThreadId + '.json');
+    const histories = path.join(home, '.remote-cli', 'agy-homes', lane.executorThreadId, '.gemini', 'antigravity-cli', 'conversations');
+    for (const directory of [sessions, histories]) fs.mkdirSync(directory, { recursive: true });
+    const proof = JSON.stringify({ sessionId, policy: 'hook-denial-v1', settled: false, closed: true });
+    fs.writeFileSync(selection, JSON.stringify({ id: sessionId, transport: 'acp', retired: false }));
+    fs.writeFileSync(selection + '.worker-policy', proof);
+    fs.writeFileSync(path.join(histories, sessionId + '.db'), 'synthetic database');
+    await store.markRunning(lane.id);
+    await store.captureNativeSession(lane.id, 0, await captureAgyDeletionTarget({
+      sessionId, executorThreadId: lane.executorThreadId, home, cwd: home, command: 'synthetic-never-spawn',
+    }));
+    await store.markShutdownConfirmed(lane.id, 0, true);
+    await store.markReady(lane.id);
+    if (peer) await store.markReady(peer.lane.id);
+    await store.clearContext(lane.id, 0, identity, async () => { expect(detachAgySelection(selection)).toBe(true); });
+    const retained = await store.getLane(lane.id);
+    const scope = manager.begin(parent);
+    try {
+      const task: any = await scope.invoke('remote_cli_delegate', {
+        backend: 'agy', objective: 'Review once', parallelReview: true,
+      }, 'start');
+      await expect(scope.invoke('remote_cli_result', { taskId: task.taskId }, 'result'))
+        .resolves.toMatchObject({ state: 'succeeded', backend: 'agy' });
+      expect(factory).toHaveBeenCalledOnce();
+      expect(worker.execute).toHaveBeenCalledOnce();
+      expect(factory.mock.calls[0][3]).not.toBe(lane.executorThreadId);
+      if (peer) expect(factory.mock.calls[0][3]).toBe(peer.lane.executorThreadId);
+      expect(factory.mock.calls[0][6].agyAssignment).toBeUndefined();
+      const destination = peer ? 'another ready AGY worker' : 'a fresh independent AGY worker';
+      expect(parent.onNotice).toHaveBeenCalledWith(
+        `AGY skipped cleared worker contexts with retained evidence (1). Using ${destination}. No earlier task was replayed.`);
+      expect(await store.getLane(lane.id)).toEqual(retained);
+      expect(fs.readFileSync(selection + '.worker-policy', 'utf8')).toBe(proof);
+      expect(fs.existsSync(selection)).toBe(false);
+    } finally { await scope.close(); }
   });
 
   it.each([true, false])('passes same-lane AGY recovery authority only after a confirmed shared group exit (%s)', async confirmed => {

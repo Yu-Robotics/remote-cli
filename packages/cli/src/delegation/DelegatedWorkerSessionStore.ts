@@ -75,6 +75,7 @@ export interface DelegatedWorkerLaneIdentity {
 export interface DelegatedWorkerLaneAcquireResult {
   lane: DelegatedWorkerLane;
   reused: boolean;
+  skippedClearedAgyLanes?: number;
 }
 
 /** In-memory authority for one manager-owned acquisition after the previous group exited. */
@@ -270,6 +271,7 @@ export class DelegatedWorkerSessionStore {
       const ready = (this.quarantinedRecords.size ? [] : [...this.lanes.values()])
         .filter(lane => lane.state === 'ready' && !lane.nativeDeleteRequested && !lane.contextRetired && !lane.workspaceDiscarded && !discarded.has(lane.id)
           && sameIdentity(lane, identity) && (lane.parallelReview === true) === (options.parallelReview === true)
+          && (identity.backend !== 'agy' || (lane.pooled === true) === pooled)
           && !options.excluded?.has(lane.id))
         .sort((a, b) => b.updatedAt - a.updatedAt);
 
@@ -279,16 +281,31 @@ export class DelegatedWorkerSessionStore {
         for (const duplicate of ready) await this.writeAndRemember({ ...duplicate,
           state: 'dirty', cleanupPending: false, updatedAt: Date.now(),
           cleanupError: 'Multiple delegated worker lanes matched one identity.' });
-      } else if (ready.length >= 1) {
+        ready.length = 0;
+      }
+      let skippedClearedAgyLanes = 0;
+      let peerRequired: 'peer-only' | 'verified-peer-only' | undefined;
+      for (const prior of ready) {
+        if (peerRequired === 'verified-peer-only') {
+          const { verifiedAgyWorkerPeer } = await import('../executor/agy/AgySessionSelection');
+          const pointer = path.join(os.homedir(), '.remote-cli', 'agy-sessions', prior.executorThreadId + '.json');
+          if (!prior.nativeSession || !await this.isNativeIdentityExclusive(prior.id, prior.nativeSession)
+            || !await verifiedAgyWorkerPeer(prior, pointer)) continue;
+        }
         // Older Worker cards detached the selection but left its proof live.
         // Complete only a recorded clear, while the idle generation is locked.
-        const prior = ready[0];
         if (prior.backend === 'agy' && prior.lastClearedGeneration !== undefined && !prior.nativeSession) {
           const target = prior.nativeSessionHistory?.at(-1);
-          if (target?.backend === 'agy' && await this.isNativeIdentityExclusive(prior.id, target)) {
-            const { archiveClearedAgyWorkerPolicy } = await import('../executor/agy/AgySessionSelection');
-            const pointer = path.join(os.homedir(), '.remote-cli', 'agy-sessions', prior.executorThreadId + '.json');
-            await archiveClearedAgyWorkerPolicy(prior, pointer, 'repair');
+          if (target && !await this.isNativeIdentityExclusive(prior.id, target)) {
+            throw new Error('AGY worker continuation proof has conflicting owners. Inspect the retained worker history before retrying.');
+          }
+          const { archiveClearedAgyWorkerPolicy } = await import('../executor/agy/AgySessionSelection');
+          const pointer = path.join(os.homedir(), '.remote-cli', 'agy-sessions', prior.executorThreadId + '.json');
+          const held = await archiveClearedAgyWorkerPolicy(prior, pointer, pooled ? 'pool' : 'repair');
+          if (held) {
+            skippedClearedAgyLanes++;
+            if (held !== 'independent') peerRequired = held;
+            continue;
           }
         }
         const generation = prior.contextGeneration ?? 0;
@@ -307,9 +324,13 @@ export class DelegatedWorkerSessionStore {
           && prior.nativeGroupExitGeneration === prior.contextGeneration && shutdownConfirmed(prior)) {
           this.previousAgyExits.set(lane, prior.contextGeneration);
         }
-        return { lane: clone(lane), reused: true };
+        return { lane: clone(lane), reused: true, ...(skippedClearedAgyLanes && { skippedClearedAgyLanes }) };
       }
 
+      if (peerRequired) {
+        throw new Error('No independent AGY worker is ready. A cleared worker has unconfirmed exit or ownership. '
+          + 'Wait for another AGY worker to finish or ask the device operator to inspect retained evidence.');
+      }
       const now = Date.now();
       const id = randomUUID();
       const lane: DelegatedWorkerLane = {
@@ -324,7 +345,7 @@ export class DelegatedWorkerSessionStore {
       };
       await this.writeAndRemember(lane);
       this.allocatedLanes.add(id);
-      return { lane: clone(lane), reused: false };
+      return { lane: clone(lane), reused: false, ...(skippedClearedAgyLanes && { skippedClearedAgyLanes }) };
     });
   }
 
@@ -679,7 +700,7 @@ export class DelegatedWorkerSessionStore {
     await this.mutate(async () => {
       this.assertCompleteInventory();
       this.assertContextReady(identity.threadId, identity.workspaceGeneration);
-      await this.clearContextLocked(id, generation, identity, clear);
+      await this.clearContextLocked(id, generation, identity, clear, true);
     });
   }
 
@@ -767,7 +788,7 @@ export class DelegatedWorkerSessionStore {
 
   private async clearContextLocked(id: string, generation: number,
     identity: Omit<DelegatedWorkerLaneIdentity, 'backend'>,
-    clear: (lane: DelegatedWorkerLane) => Promise<void>): Promise<void> {
+    clear: (lane: DelegatedWorkerLane) => Promise<void>, workerCard = false): Promise<void> {
     const lane = this.lanes.get(id);
     if (!lane || lane.threadId !== identity.threadId || lane.workingDirectory !== identity.workingDirectory
       || lane.workspaceGeneration !== identity.workspaceGeneration) {
@@ -788,13 +809,22 @@ export class DelegatedWorkerSessionStore {
         (!!lane.nativeSession || !!lane.nativeSessionHistory?.length) && lane.nativeGroupExitGeneration !== current,
       updatedAt: Date.now() };
     await this.writeAndRemember(pending);
+    // A current exit can authorize an explicit detach only. Never transfer it
+    // to the older writer or use it for parent reset, reuse or erasure.
+    const retainAgyHistory = pending.backend === 'agy' && pending.nativeHistoryExitUnconfirmed === true;
+    if (retainAgyHistory && (!workerCard || !shutdownConfirmed(pending) || pending.nativeGroupExitGeneration !== current
+      || pending.cleanupPending || pending.nativeSessionConflict || pending.nativeMaintenanceExitUnconfirmed
+      || pending.workspaceDiscarded || pending.nativeSession?.backend !== 'agy'
+      || !await this.isNativeIdentityExclusive(id, pending.nativeSession))) {
+      throw new Error('AGY worker continuation proof or current process exit is unconfirmed. Verify ownership and retry Worker Clear.');
+    }
     await clear(clone(pending));
     // A failed reset can be superseded by a new shared-directory lane. Clearing
     // the old pointer must not revive it or authorize deleting its replacement.
     // Legacy lanes have no mode; preserve them conservatively when ambiguous.
     const superseded = lane.pooled !== true && [...this.lanes.values()].some(other =>
       other.id !== lane.id && !other.parallelReview && sameIdentity(other, lane) && other.state !== 'dirty');
-    const retired = superseded || recoveryHeld;
+    const retired = superseded || recoveryHeld || retainAgyHistory;
     await this.writeAndRemember({ ...pending, state: retired ? 'dirty' : 'ready', contextGeneration: current + 1,
       shutdownConfirmedGeneration: recoveryHeld ? current + 1 : undefined,
       contextResetPending: false, lastClearedGeneration: generation, initializedPrompt: undefined,

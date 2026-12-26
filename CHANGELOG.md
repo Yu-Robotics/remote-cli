@@ -13,6 +13,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 - Corrected deployment, protocol, security, backend-switching, and release instructions; marked superseded plans and test reports as historical.
 
+## [1.6.357] - 2026-12-26
+
+### Fixed
+- Accept one verified append during an authenticated live AGY hook read. Recheck the file, ancestors and original bytes before consuming the suffix. Keep ordinary output, saved history and checkpoint reads strict.
+- Allow a fresh authenticated Feishu message to retire a relay-fenced idle AGY main host and resume its original conversation after group exit and hook restoration. Do not retry the old request or grant timer recovery.
+- Allow up to 60 seconds for a single AGY worker session creation request. Keep the existing defaults for main sessions, settings and other ACP backends. Preserve unconfirmed allocations after Clear and require a separately verified AGY peer for a new assignment.
+- Close an AGY worker's unprompted setup claim after exact process-group exit. Preserve the checked transcript prefix and require a new managed assignment to load the original session.
+- Preserve cleared AGY worker lanes with incomplete recovery evidence and report when a different eligible AGY worker handles the new assignment. Require verified current ownership and exit for a worker card to retire a session with unresolved historical exit evidence. Retain the native files and deletion restrictions.
+
 ## [1.6.356] - 2026-12-25
 
 ### Fixed
